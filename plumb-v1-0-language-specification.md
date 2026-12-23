@@ -1,0 +1,329 @@
+# Plumb (`.plmb`) — v1.0 Language Specification
+
+## 1. Overview
+
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Plumb v1.0**.
+
+Plumb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/plumb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
+
+---
+
+## 2. Lexical Structure
+
+### 2.1 File Format & Comments
+
+* **Extension:** `.plmb` (UTF-8 encoded).
+* **Line Comments:** `// ...` until newline. (No block comments in v1.0 to keep lexing unambiguous.)
+* **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required.
+
+### 2.2 Reserved Keywords
+
+```text
+fn       let      if       else     return
+requires ensures  result   true     false
+match    ok       err
+int      f32      bool     str
+Tensor   Weights  ToolResult
+```
+
+### 2.3 Literals & Identifiers
+
+* **Identifiers:** `[a-zA-Z_][a-zA-Z0-9_]*`
+* **Integer Literals:** `[0-9]+` — a signed 64-bit `int` literal; the literal's value must lie in `[-2^63, 2^63 - 1]` (a leading unary `-` is an operator, so `9223372036854775808` alone is out of range). Out-of-range literals are a compile-time error.
+* **Float Literals:** `[0-9]+\.[0-9]+` (`f32`)
+* **String Literals:** `"..."` with standard escapes (`\n`, `\t`, `\"`, `\\`)
+* **Boolean Literals:** `true`, `false`
+
+### 2.4 Operators & Precedence (Highest to Lowest)
+
+1. **Postfix / Access:** `f(args...)`, `x.rows`, `x.cols`, `w.size`
+2. **Unary:** `!`, `-`
+3. **Multiplicative:** `*`, `/`, `%`
+4. **Additive:** `+`, `-`
+5. **Relational:** `<`, `<=`, `>`, `>=`
+6. **Equality:** `==`, `!=`
+7. **Logical AND:** `&&`
+8. **Logical OR:** `||`
+
+---
+
+## 3. Formal Grammar (EBNF)
+
+```ebnf
+Program        ::= { FunctionDecl }
+
+FunctionDecl   ::= "fn" Ident "(" [ ParamList ] ")" Type
+                   { ContractClause }
+                   Block
+
+ParamList      ::= Param { "," Param }
+Param          ::= Ident Type
+
+ContractClause ::= ("requires" | "ensures") Expr
+
+Type           ::= "int"
+                 | "f32"
+                 | "bool"
+                 | "str"
+                 | "Weights"
+                 | "Tensor" "<" DType "," "[" DimList "]" ">"
+                 | "ToolResult" "<" Type ">"
+
+DType          ::= "f32" | "i8" | "q4"
+DimList        ::= DimExpr { "," DimExpr }
+DimExpr        ::= Ident | IntLit
+
+Block          ::= "{" { Stmt } "}"
+
+Stmt           ::= LetStmt
+                 | ReturnStmt
+                 | IfStmt
+                 | MatchStmt
+                 | ExprStmt
+
+LetStmt        ::= "let" Ident [ Type ] "=" Expr
+ReturnStmt     ::= "return" Expr
+IfStmt         ::= "if" Expr Block [ "else" ( IfStmt | Block ) ]
+MatchStmt      ::= "match" Expr "{"
+                     "ok" "(" Ident ")" "=>" Block
+                     "err" "(" Ident ")" "=>" Block
+                   "}"
+ExprStmt       ::= Expr
+```
+
+---
+
+## 4. Static Type System
+
+Plumb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
+
+### 4.1 Scalar Types
+
+| Type | Semantics | Z3 Mapping | C99 Mapping |
+| :--- | :--- | :--- | :--- |
+| `int` | Signed 64-bit integer; overflow is a proof failure, never wraparound (see below) | `z3.Int` constrained to `[-2^63, 2^63 - 1]` | `int64_t` (`<stdint.h>`) |
+| `f32` | 32-bit IEEE 754 float | Opaque / Real approx. (bounds checked via int dims) | `float` |
+| `bool` | Boolean (`true` / `false`) | `z3.Bool` | `bool` (`<stdbool.h>`) |
+| `str` | Immutable UTF-8 string | Abstract `len >= 0` | `PlumbStr { const char *data; int64_t len; }` |
+
+**`int` overflow rule (normative):** Plumb `int` is exactly C99 `int64_t` — it is a bounded 64-bit type, not an unbounded integer. The Stage 3 Z3 verifier must prove, for every arithmetic operation (`+`, `-`, `*`, unary `-`, `/`, `%`, and every derived quantity such as `rows * cols * 4` or `offset + (rows * cols * 4)`), that the mathematical result stays inside `[-2^63, 2^63 - 1]`; the corner case `INT64_MIN / -1` is an overflow obligation too. If overflow cannot be proven (`sat`/`unknown`), the build aborts before code generation. Generated C99 therefore never relies on signed-overflow undefined behavior.
+
+### 4.2 AI-Native & Tool Types
+
+* **`Tensor<DType, [R, C]>`**
+  * Represents a 2D numeric buffer (1D vectors are represented as `[1, N]` or `[N, 1]` in v1.0 for simplicity).
+  * Carries compile-time-accessible integer properties: `.rows` and `.cols` (both implicitly guaranteed `> 0`).
+  * `DType` is one of `f32` (4 bytes/elem), `i8` (1 byte/elem), or `q4` (4-bit quantized, 0.5 bytes/elem, requires even element count).
+  * C99 mapping: `PlumbTensor { int64_t id; int64_t rows; int64_t cols; }`, a handle into the fixed arena in `runtime/plumb_kernels.c`.
+* **`Weights`**
+  * Represents a read-only, memory-mapped (`mmap`) binary weight file.
+  * Carries compile-time-accessible integer property: `.size` (total file size in bytes, guaranteed `>= 0`).
+  * C99 mapping: `PlumbWeights { int64_t id; int64_t size; }`.
+* **`ToolResult<T>`**
+  * Discriminated union: either `ok(value: T)` or `err(message: str)`.
+  * Must be explicitly unwrapped using `match`—unhandled errors are a compile-time error.
+  * C99 mapping: a tagged struct, e.g. `typedef struct { bool is_ok; T value; PlumbStr err; } PlumbToolResult_T;`, matched by the generated `if (res.is_ok) { ... } else { ... }`.
+
+---
+
+## 5. Contract & Verification Semantics
+
+### 5.1 Preconditions (`requires`) and Postconditions (`ensures`)
+
+* A function may have zero or more `requires` clauses (logically conjoined with `&&`).
+* A function may have zero or more `ensures` clauses (logically conjoined with `&&`).
+* Inside `ensures`, the reserved identifier `result` refers to the function's return value.
+* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `.rows`, `.cols`, `.size`) are permitted inside `requires` and `ensures`.
+
+### 5.2 Modular Verification Obligations
+
+For every function `f`:
+
+1. **Call-Site Obligation:** At every call `g(args...)` inside `f`, Z3 must prove that `f`'s `requires` + current `if`/`else` path conditions + prior `ensures` facts imply `g`'s `requires`.
+2. **Return Obligation:** On every return path of `f`, Z3 must prove that `f`'s `requires` + path conditions + called functions' `ensures` imply `f`'s `ensures`.
+3. **Division Safety:** For any `/` or `%` expression `a / b`, Z3 automatically enforces an implicit obligation `b != 0`.
+4. **Overflow Safety:** For every arithmetic operation, Z3 must prove the result stays within the `int64_t` range `[-2^63, 2^63 - 1]` (Section 4.1), including derived byte counts such as `rows * cols * 4` and the `INT64_MIN / -1` corner case.
+
+### 5.3 Hard Build Gates (Z3 → C99 → `angr`)
+
+The build has three fail-closed gates; no binary survives a failure at any of them.
+
+**Gate 1 — Source-level Z3 proof (Stage 3, before any C is generated):**
+
+* **`unsat`:** Verification passes; C99 code generation may proceed.
+* **`sat`:** Verification fails. `plumbc` prints the exact file, line number, violated contract, and Z3 counter-example model, then exits with status code `1`. No C file is generated.
+* **`unknown`:** Solver timed out. `plumbc` prints a timeout diagnostic and exits with status code `1`.
+
+**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile the generated C99 together with `runtime/plumb_kernels.c` using `-O3 -mavx2 -Wall -Werror`. Any diagnostic fails the build and no binary is promoted.
+
+**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Plumb function's real instructions, with `plumb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. If the machine code violates an `ensures`, reaches a crash/invalid path, or cannot be fully confirmed within budget, `plumbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered.
+
+---
+
+## 6. Standard Built-in Primitives (v1.0)
+
+All built-in primitives are implemented in `runtime/plumb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Plumb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
+
+### 6.1 Weights & Tensor Primitives
+
+```go
+// Opens and memory-maps a binary weight file (read-only).
+fn weights_open(path str) ToolResult<Weights>
+    requires str_len(path) > 0
+
+// Creates a zero-copy f32 Tensor view into a mapped Weights file.
+fn weights_slice_f32(w Weights, offset int, rows int, cols int) Tensor<f32, [rows, cols]>
+    requires offset >= 0
+    requires rows > 0 && cols > 0
+    requires offset + (rows * cols * 4) <= w.size
+    ensures  result.rows == rows && result.cols == cols
+
+// Dequantizes a 4-bit quantized weight slice into an f32 Tensor.
+fn weights_dequant_q4(w Weights, offset int, rows int, cols int) Tensor<f32, [rows, cols]>
+    requires offset >= 0
+    requires rows > 0 && cols > 0
+    requires (rows * cols) % 2 == 0
+    requires offset + ((rows * cols) / 2) <= w.size
+    ensures  result.rows == rows && result.cols == cols
+
+// AVX2-accelerated matrix multiplication: [M, K] * [K, N] -> [M, N].
+fn matmul(a Tensor<f32, [M, K]>, b Tensor<f32, [K, N]>) Tensor<f32, [M, N]>
+    requires a.cols == b.rows
+    ensures  result.rows == a.rows && result.cols == b.cols
+
+// Element-wise tensor addition.
+fn tensor_add(a Tensor<f32, [M, N]>, b Tensor<f32, [M, N]>) Tensor<f32, [M, N]>
+    requires a.rows == b.rows && a.cols == b.cols
+    ensures  result.rows == a.rows && result.cols == a.cols
+
+// Element-wise ReLU activation.
+fn relu(x Tensor<f32, [M, N]>) Tensor<f32, [M, N]>
+    ensures result.rows == x.rows && result.cols == x.cols
+
+// Row-wise Softmax activation.
+fn softmax(x Tensor<f32, [M, N]>) Tensor<f32, [M, N]>
+    ensures result.rows == x.rows && result.cols == x.cols
+```
+
+### 6.2 AI Coding-Tool & OS Primitives
+
+```go
+fn str_len(s str) int
+    ensures result >= 0
+
+fn fs_read(path str) ToolResult<str>
+    requires str_len(path) > 0
+
+fn fs_write(path str, content str) ToolResult<bool>
+    requires str_len(path) > 0
+
+fn exec_cmd(cmd str) ToolResult<str>
+    requires str_len(cmd) > 0
+
+fn print(msg str) int
+    ensures result == 0
+```
+
+---
+
+## 7. Reference Examples
+
+### 7.1 Verified AI Linear Layer (`examples/linear_layer.plmb`)
+
+```go
+fn linear_relu(
+    x Tensor<f32, [M, K]>,
+    w Weights,
+    offset int,
+    out_dim int
+) Tensor<f32, [M, out_dim]>
+    requires offset >= 0
+    requires out_dim > 0
+    requires offset + (x.cols * out_dim * 4) <= w.size
+    ensures  result.rows == x.rows && result.cols == out_dim
+{
+    let w_mat = weights_slice_f32(w, offset, x.cols, out_dim)
+    let prod = matmul(x, w_mat)
+    return relu(prod)
+}
+```
+
+### 7.2 Failing Shape Proof (`examples/broken_shape.plmb`)
+
+```go
+fn broken_linear(
+    x Tensor<f32, [M, K]>,
+    w Weights,
+    offset int,
+    out_dim int
+) Tensor<f32, [M, out_dim]>
+    requires offset >= 0
+    requires out_dim > 0
+    requires offset + (out_dim * x.cols * 4) <= w.size
+{
+    // BUG: rows and cols are swapped. matmul requires x.cols == w_mat.rows.
+    let w_mat = weights_slice_f32(w, offset, out_dim, x.cols)
+    return matmul(x, w_mat)
+}
+```
+
+**Expected `plumbc` Output:**
+
+```text
+[VERIFY FAILED] examples/broken_shape.plmb:12 in broken_linear
+  Violated contract: matmul requires a.cols == b.rows
+  Counter-example:
+    x.cols  = 4
+    out_dim = 8
+Build aborted at Stage 3 (Z3). No C generated. No binary emitted.
+```
+
+### 7.3 Verified AI Agent File Tool (`examples/safe_file_tool.plmb`)
+
+```go
+fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>
+    requires max_bytes > 0
+    requires str_len(path) > 0
+    requires str_len(code) <= max_bytes
+{
+    return fs_write(path, code)
+}
+
+fn main() int {
+    let res = write_generated_code("hello.txt", "verified by plumb", 1024)
+    match res {
+        ok(saved) => {
+            print("File written successfully.")
+            return 0
+        }
+        err(msg) => {
+            print(msg)
+            return 1
+        }
+    }
+}
+```
+
+### 7.4 Machine-Code Confirmation Failure (`angr`, Stage 6)
+
+Stage 6 exists to catch a hypothetical codegen/compiler defect: source-level Z3 proof passed, C compiled, but the ELF's real instructions disagree with the contract. Example output:
+
+```text
+[BINARY VERIFY FAILED] build/safe_file_tool: write_generated_code
+  Stage 6 (angr): path violates ensures (result mentions uninitialized err message)
+  ...
+Binary deleted. Build aborted. No binary emitted.
+```
+
+`plumbc build` then exits with status code `1`; the `-o` output path does not exist afterwards.
+
+---
+
+## 8. Explicitly Deferred Features (Post-v1.0)
+
+To keep v1.0 auditable and fast to build on 12 GB RAM, the following are deferred to v1.1+:
+
+* `for` / `while` loops with explicit `invariant` blocks (v1.1)
+* User-defined `struct` types and generic functions (v1.2)
+* 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.3)
+* Self-hosted `plumbc` compiler written in Plumb (v2.0)
