@@ -9,10 +9,13 @@ from .ast_nodes import (
     Expr,
     ExprStmt,
     FieldAccess,
+    FieldAssignStmt,
     FloatLit,
     FunctionDecl,
     Ident,
     IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
     IntLit,
     LetStmt,
     MatchStmt,
@@ -20,9 +23,13 @@ from .ast_nodes import (
     Program,
     ReturnStmt,
     ScalarType,
+    SliceType,
     Span,
     StrLit,
     Stmt,
+    StructDecl,
+    StructLit,
+    StructType,
     TensorType,
     ToolResultType,
     Type,
@@ -46,6 +53,10 @@ def format_type(type_: Type) -> str:
         return type_.name
     if isinstance(type_, WeightsType):
         return "Weights"
+    if isinstance(type_, SliceType):
+        return f"Slice<{format_type(type_.elem)}>"
+    if isinstance(type_, StructType):
+        return type_.name
     if isinstance(type_, TensorType):
         dims = ", ".join(
             dim.name if isinstance(dim, Ident) else str(dim.value) for dim in type_.dims
@@ -63,6 +74,10 @@ def types_equal(left: Type, right: Type) -> bool:
         return left.name == right.name
     if isinstance(left, WeightsType) and isinstance(right, WeightsType):
         return True
+    if isinstance(left, SliceType) and isinstance(right, SliceType):
+        return types_equal(left.elem, right.elem)
+    if isinstance(left, StructType) and isinstance(right, StructType):
+        return left.name == right.name
     if isinstance(left, TensorType) and isinstance(right, TensorType):
         return left.dtype == right.dtype and len(left.dims) == len(right.dims)
     if isinstance(left, ToolResultType) and isinstance(right, ToolResultType):
@@ -91,6 +106,11 @@ def _tensor(dtype: str, dims: tuple[str | int, ...], builtin: str) -> TensorType
 
 def _weights(builtin: str) -> WeightsType:
     return WeightsType(_builtin_span(builtin))
+
+
+def _slice(elem_name: str, builtin: str) -> SliceType:
+    span = _builtin_span(builtin)
+    return SliceType(ScalarType(elem_name, span), span)
 
 
 def _tool(inner: Type, builtin: str) -> ToolResultType:
@@ -253,6 +273,24 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             _scalar("int", "print"),
             [("ensures", "result == 0")],
         ),
+        _builtin(
+            "slice_zeros_int",
+            [_param("n", _scalar("int", "slice_zeros_int"), "slice_zeros_int")],
+            _slice("int", "slice_zeros_int"),
+            [("requires", "n >= 0"), ("ensures", "result.len == n")],
+        ),
+        _builtin(
+            "slice_zeros_f32",
+            [_param("n", _scalar("int", "slice_zeros_f32"), "slice_zeros_f32")],
+            _slice("f32", "slice_zeros_f32"),
+            [("requires", "n >= 0"), ("ensures", "result.len == n")],
+        ),
+        _builtin(
+            "slice_zeros_bool",
+            [_param("n", _scalar("int", "slice_zeros_bool"), "slice_zeros_bool")],
+            _slice("bool", "slice_zeros_bool"),
+            [("requires", "n >= 0"), ("ensures", "result.len == n")],
+        ),
     ]
     return {decl.name: decl for decl in decls}
 
@@ -289,6 +327,8 @@ class TypeChecker:
     def __init__(self, program: Program):
         self.program = program
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
+        self.structs: dict[str, StructDecl] = {}
+        self.struct_fields: dict[str, dict[str, Type]] = {}
         self.scopes: list[Scope] = []
         self.symbolic_dims: set[str] = set()
         self.return_type: Type | None = None
@@ -351,6 +391,17 @@ class TypeChecker:
         if isinstance(type_, ToolResultType):
             self.validate_type(type_.inner, introduce_dims=introduce_dims, non_int_names=non_int_names)
             return
+        if isinstance(type_, SliceType):
+            if not isinstance(type_.elem, ScalarType) or type_.elem.name not in ("int", "f32", "bool"):
+                self.fail(
+                    type_.span,
+                    f"Slice<T> only supports int, f32, or bool elements, got {format_type(type_)}",
+                )
+            return
+        if isinstance(type_, StructType):
+            if type_.name not in self.structs:
+                self.fail(type_.span, f"unknown type '{type_.name}'")
+            return
         if isinstance(type_, TensorType):
             if len(type_.dims) != 2:
                 self.fail(type_.span, f"Tensor type must have exactly 2 dimensions, got {format_type(type_)}")
@@ -378,14 +429,55 @@ class TypeChecker:
     # Entry point
 
     def check_program(self):
+        for decl in self.program.structs:
+            if decl.name in BUILTINS:
+                self.fail(decl.span, f"struct '{decl.name}' redefines a built-in")
+            if decl.name in self.structs:
+                self.fail(decl.span, f"duplicate struct '{decl.name}'")
+            self.structs[decl.name] = decl
+            fields: dict[str, Type] = {}
+            for field in decl.fields:
+                if field.name in fields:
+                    self.fail(field.span, f"duplicate field '{field.name}' in struct '{decl.name}'")
+                fields[field.name] = field.type
+            self.struct_fields[decl.name] = fields
+        for decl in self.program.structs:
+            for field in decl.fields:
+                self.validate_type(field.type)
+        self._check_struct_cycles()
         for function in self.program.functions:
             if function.name in BUILTINS:
                 self.fail(function.span, f"function '{function.name}' redefines a built-in")
+            if function.name in self.structs:
+                self.fail(function.span, f"function '{function.name}' collides with struct name")
             if function.name in self.functions:
                 self.fail(function.span, f"duplicate function '{function.name}'")
             self.functions[function.name] = function
         for function in self.program.functions:
             self.check_function(function)
+
+    def _check_struct_cycles(self):
+        state: dict[str, int] = {}
+
+        def visit_type(t: Type, span: Span):
+            if isinstance(t, StructType):
+                dfs(t.name, span)
+            elif isinstance(t, ToolResultType):
+                visit_type(t.inner, span)
+
+        def dfs(name: str, span: Span):
+            st = state.get(name, 0)
+            if st == 1:
+                self.fail(span, f"cyclic struct definition involving '{name}'")
+            if st == 2:
+                return
+            state[name] = 1
+            for field in self.structs[name].fields:
+                visit_type(field.type, field.span)
+            state[name] = 2
+
+        for decl in self.program.structs:
+            dfs(decl.name, decl.span)
 
     def check_function(self, function: FunctionDecl):
         self.symbolic_dims = set()
@@ -445,6 +537,14 @@ class TypeChecker:
             self.check_purity(expr.right, kind)
         elif isinstance(expr, FieldAccess):
             self.check_purity(expr.obj, kind)
+        elif isinstance(expr, IndexExpr):
+            self.fail(
+                expr.span,
+                f"slice indexing is not permitted in '{kind}' contract (use .len and struct fields)",
+            )
+        elif isinstance(expr, StructLit):
+            for _, fval in expr.fields:
+                self.check_purity(fval, kind)
 
     # Statements
 
@@ -459,6 +559,10 @@ class TypeChecker:
             self.check_let(stmt)
         elif isinstance(stmt, AssignStmt):
             self.check_assign(stmt)
+        elif isinstance(stmt, FieldAssignStmt):
+            self.check_field_assign(stmt)
+        elif isinstance(stmt, IndexAssignStmt):
+            self.check_index_assign(stmt)
         elif isinstance(stmt, ReturnStmt):
             expected = self.return_type
             assert expected is not None
@@ -526,6 +630,86 @@ class TypeChecker:
             )
         if isinstance(binding.type, ToolResultType):
             binding.pending_toolresult = True
+
+    def check_field_assign(self, stmt: FieldAssignStmt):
+        binding = self.lookup(stmt.obj_name)
+        if binding is None:
+            self.fail(stmt.span, f"undefined identifier '{stmt.obj_name}'")
+        if not binding.mutable:
+            self.fail(
+                stmt.span,
+                f"cannot assign to field of immutable variable '{stmt.obj_name}' (declare with 'let mut')",
+            )
+        if not isinstance(binding.type, StructType):
+            self.fail(
+                stmt.span,
+                f"field '.{stmt.field}' is not mutable or not defined on {format_type(binding.type)}",
+            )
+        fields = self.struct_fields[binding.type.name]
+        if stmt.field not in fields:
+            self.fail(
+                stmt.span,
+                f"struct '{binding.type.name}' has no field '{stmt.field}'",
+            )
+        expected = fields[stmt.field]
+        mode = "allow" if isinstance(expected, ToolResultType) else "defer"
+        value_type = self.check_expr(stmt.value, toolresult=mode)
+        if not types_equal(value_type, expected):
+            self.fail(
+                stmt.value.span,
+                f"type mismatch in assignment to '{stmt.obj_name}.{stmt.field}': "
+                f"expected {format_type(expected)}, got {format_type(value_type)}",
+            )
+
+    def check_index_assign(self, stmt: IndexAssignStmt):
+        if isinstance(stmt.target, Ident):
+            root_name = stmt.target.name
+            binding = self.lookup(root_name)
+            if binding is None:
+                self.fail(stmt.target.span, f"undefined identifier '{root_name}'")
+            if not binding.mutable:
+                self.fail(
+                    stmt.span,
+                    f"cannot assign to element of immutable slice '{root_name}' (declare with 'let mut')",
+                )
+            target_type = binding.type
+        elif isinstance(stmt.target, FieldAccess) and isinstance(stmt.target.obj, Ident):
+            root_name = stmt.target.obj.name
+            binding = self.lookup(root_name)
+            if binding is None:
+                self.fail(stmt.target.obj.span, f"undefined identifier '{root_name}'")
+            if not binding.mutable:
+                self.fail(
+                    stmt.span,
+                    f"cannot assign to slice element of immutable variable '{root_name}' (declare with 'let mut')",
+                )
+            if not isinstance(binding.type, StructType):
+                self.fail(
+                    stmt.target.span,
+                    f"field '.{stmt.target.field}' is not defined on {format_type(binding.type)}",
+                )
+            fields = self.struct_fields[binding.type.name]
+            if stmt.target.field not in fields:
+                self.fail(
+                    stmt.target.span,
+                    f"struct '{binding.type.name}' has no field '{stmt.target.field}'",
+                )
+            target_type = fields[stmt.target.field]
+        else:
+            raise AssertionError(stmt.target)
+
+        if not isinstance(target_type, SliceType):
+            self.fail(stmt.target.span, f"indexing requires Slice<T>, got {format_type(target_type)}")
+        idx_type = self.check_expr(stmt.index, toolresult="defer")
+        if not _is_scalar(idx_type, "int"):
+            self.fail(stmt.index.span, f"slice index must be int, got {format_type(idx_type)}")
+        val_type = self.check_expr(stmt.value, toolresult="defer")
+        if not types_equal(val_type, target_type.elem):
+            self.fail(
+                stmt.value.span,
+                f"type mismatch in slice element assignment: expected {format_type(target_type.elem)}, "
+                f"got {format_type(val_type)}",
+            )
 
     def check_while(self, stmt: WhileStmt):
         cond_type = self.check_expr(stmt.cond, toolresult="defer")
@@ -613,6 +797,10 @@ class TypeChecker:
             return self.check_binary(expr)
         if isinstance(expr, FieldAccess):
             return self.check_field(expr)
+        if isinstance(expr, StructLit):
+            return self.check_struct_lit(expr)
+        if isinstance(expr, IndexExpr):
+            return self.check_index(expr)
         if isinstance(expr, CallExpr):
             return self.check_call(expr)
         raise AssertionError(f"unknown expression {expr!r}")
@@ -683,11 +871,56 @@ class TypeChecker:
             return INT
         if isinstance(obj_type, WeightsType) and expr.field == "size":
             return INT
+        if isinstance(obj_type, SliceType) and expr.field == "len":
+            return INT
+        if isinstance(obj_type, StructType):
+            fields = self.struct_fields[obj_type.name]
+            if expr.field in fields:
+                return fields[expr.field]
+            self.fail(
+                expr.span,
+                f"struct '{obj_type.name}' has no field '{expr.field}'",
+            )
         self.fail(
             expr.span,
             f"field '.{expr.field}' is not defined on {format_type(obj_type)}",
         )
         raise AssertionError("unreachable")
+
+    def check_struct_lit(self, expr: StructLit) -> Type:
+        decl = self.structs.get(expr.name)
+        if decl is None:
+            self.fail(expr.span, f"unknown struct '{expr.name}'")
+        expected_fields = self.struct_fields[expr.name]
+        seen: set[str] = set()
+        for fname, fval in expr.fields:
+            if fname in seen:
+                self.fail(fval.span, f"duplicate field '{fname}' in '{expr.name}' literal")
+            if fname not in expected_fields:
+                self.fail(fval.span, f"struct '{expr.name}' has no field '{fname}'")
+            seen.add(fname)
+            expected = expected_fields[fname]
+            mode = "allow" if isinstance(expected, ToolResultType) else "defer"
+            val_type = self.check_expr(fval, toolresult=mode)
+            if not types_equal(val_type, expected):
+                self.fail(
+                    fval.span,
+                    f"type mismatch for field '{expr.name}.{fname}': expected {format_type(expected)}, "
+                    f"got {format_type(val_type)}",
+                )
+        for field in decl.fields:
+            if field.name not in seen:
+                self.fail(expr.span, f"missing field '{field.name}' in '{expr.name}' literal")
+        return StructType(expr.name, expr.span)
+
+    def check_index(self, expr: IndexExpr) -> Type:
+        obj_type = self.check_expr(expr.obj, toolresult="defer")
+        if not isinstance(obj_type, SliceType):
+            self.fail(expr.span, f"indexing requires Slice<T>, got {format_type(obj_type)}")
+        idx_type = self.check_expr(expr.index, toolresult="defer")
+        if not _is_scalar(idx_type, "int"):
+            self.fail(expr.index.span, f"slice index must be int, got {format_type(idx_type)}")
+        return obj_type.elem
 
     def check_call(self, expr: CallExpr) -> Type:
         decl = self.functions.get(expr.name)

@@ -19,6 +19,7 @@ class LexError(Exception):
 
 KEYWORDS = {
     "fn": "FN",
+    "struct": "STRUCT",
     "let": "LET",
     "mut": "MUT",
     "if": "IF",
@@ -42,10 +43,11 @@ KEYWORDS = {
     "Tensor": "TENSOR",
     "Weights": "WEIGHTS",
     "ToolResult": "TOOL_RESULT",
+    "Slice": "SLICE",
 }
 
 TWO_CHAR_TOKENS = {"==", "!=", "<=", ">=", "&&", "||", "=>"}
-SINGLE_CHAR_TOKENS = set("(){}[],<>=+-*/%!.")
+SINGLE_CHAR_TOKENS = set("(){}[],:<>=+-*/%!.")
 ESCAPES = {"n": "\n", "t": "\t", '"': '"', "\\": "\\"}
 
 

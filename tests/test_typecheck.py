@@ -29,6 +29,7 @@ def test_builtin_registry_has_exact_names():
         "weights_open", "weights_slice_f32", "weights_dequant_q4", "matmul",
         "tensor_add", "relu", "softmax", "tensor_print", "str_len", "fs_read",
         "fs_write", "exec_cmd", "print", "path_safe", "cmd_allowed",
+        "slice_zeros_int", "slice_zeros_f32", "slice_zeros_bool",
     }
 
 
@@ -49,6 +50,9 @@ def test_builtin_registry_signatures_exact():
         "print": (["str"], "int"),
         "path_safe": (["str", "str"], "bool"),
         "cmd_allowed": (["str", "str"], "bool"),
+        "slice_zeros_int": (["int"], "Slice<int>"),
+        "slice_zeros_f32": (["int"], "Slice<f32>"),
+        "slice_zeros_bool": (["int"], "Slice<bool>"),
     }
     for name, (param_types, return_type) in expected.items():
         decl = BUILTINS[name]
@@ -525,4 +529,65 @@ def test_while_does_not_satisfy_exhaustive_return():
         "    while n > 0 invariant n >= 0 decreases n { return 0 }\n"
         "}",
         "may finish without returning a value",
+    )
+
+
+# Structs & verified slices (v1.3)
+
+
+def test_struct_and_slice_typecheck_and_contracts_valid():
+    check(
+        "struct Box {\n"
+        "    count int\n"
+        "    buf Slice<int>\n"
+        "}\n"
+        "fn f(b Box) int\n"
+        "    requires b.count >= 0 && b.buf.len >= 0\n"
+        "    ensures result >= 0\n"
+        "{\n"
+        "    let mut m = Box { count: b.count, buf: slice_zeros_int(2) }\n"
+        "    m.count = m.count + 1\n"
+        "    m.buf[0] = 5\n"
+        "    return m.count\n"
+        "}"
+    )
+
+
+def test_struct_and_slice_errors_rejected_at_stage2():
+    check_error("fn f(x int) int { return x.weight }", "field '.weight' is not defined on int")
+    check_error("struct A { a A }\nfn f() int { return 0 }", "cyclic struct definition")
+    check_error(
+        "struct P { x int }\nfn f() P { return P { x: 1, y: 2 } }",
+        "struct 'P' has no field 'y'",
+    )
+    check_error(
+        "struct P { x int, y int }\nfn f() P { return P { x: 1 } }",
+        "missing field 'y' in 'P' literal",
+    )
+    check_error(
+        "fn f(s Slice<str>) int { return s.len }",
+        "Slice<T> only supports int, f32, or bool",
+    )
+    check_error(
+        "fn f(s Slice<int>) int requires s[0] == 0 { return 0 }",
+        "slice indexing is not permitted in 'requires' contract",
+    )
+
+
+def test_immutable_field_and_slice_mutation_rejected_at_stage2():
+    check_error(
+        "struct P { x int }\nfn f() int { let p = P { x: 1 }\n p.x = 2\n return p.x }",
+        "cannot assign to field of immutable variable 'p'",
+    )
+    check_error(
+        "struct P { x int }\nfn f(p P) int { p.x = 2\n return p.x }",
+        "cannot assign to field of immutable variable 'p'",
+    )
+    check_error(
+        "fn f() int { let s = slice_zeros_int(2)\n s[0] = 1\n return s[0] }",
+        "cannot assign to element of immutable slice 's'",
+    )
+    check_error(
+        "struct B { s Slice<int> }\nfn f() int { let b = B { s: slice_zeros_int(2) }\n b.s[0] = 1\n return 0 }",
+        "cannot assign to slice element of immutable variable 'b'",
     )

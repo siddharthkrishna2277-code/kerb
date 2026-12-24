@@ -10,15 +10,22 @@ from src.ast_nodes import (
     CallExpr,
     ExprStmt,
     FieldAccess,
+    FieldAssignStmt,
     FloatLit,
     Ident,
     IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
     IntLit,
     LetStmt,
     MatchStmt,
     ReturnStmt,
     ScalarType,
+    SliceType,
     StrLit,
+    StructDecl,
+    StructLit,
+    StructType,
     TensorType,
     ToolResultType,
     UnaryOp,
@@ -545,7 +552,7 @@ def test_ast_node_types_are_tuples_for_collections():
         "fn f() int { return }",
         "fn f() int { return 1 + }",
         "fn f() int { return (1 }",
-        "fn f() int { return x.unknown }",
+        "fn f() int { return x.123 }",
         "fn f() int { else { return 1 } }",
         "fn f() int { let x = 1 } extra",
         "let x = 1",
@@ -587,11 +594,11 @@ def test_parser_error_message_names_expected_token():
 
 
 def test_parser_error_position_is_exact_for_bad_field():
-    source = "fn f(x int) int {\n    return x.weight\n}"
+    source = "fn f(x int) int {\n    return x.123\n}"
     with pytest.raises(ParseError) as excinfo:
         parse(source, filename="field.kerb")
     assert str(excinfo.value).startswith("field.kerb:2:14: error:")
-    assert "expected field" in str(excinfo.value)
+    assert "expected field name" in str(excinfo.value)
 
 
 # v1.2: let mut, AssignStmt, WhileStmt
@@ -652,4 +659,45 @@ def test_parser_rejects_while_missing_invariant_or_decreases():
 def test_parses_v12_examples():
     for name in ("multi_layer_mlp.kerb", "retry_agent.kerb"):
         program = parse_file(EXAMPLES / name)
+        assert len(program.functions) >= 2
+
+
+# v1.3: struct, Slice<T>, indexing, field/index assignment
+
+
+def test_parse_struct_slice_and_mutations():
+    source = (
+        "struct Pair {\n"
+        "    a int\n"
+        "    buf Slice<f32>\n"
+        "}\n"
+        "fn f(p Pair) Pair {\n"
+        "    let mut q Pair = Pair { a: p.a, buf: slice_zeros_f32(2) }\n"
+        "    q.a = 7\n"
+        "    q.buf[0] = 1.5\n"
+        "    let mut s = slice_zeros_int(3)\n"
+        "    s[1] = q.a\n"
+        "    let v = s[1]\n"
+        "    return q\n"
+        "}\n"
+    )
+    program = parse(source)
+    assert len(program.structs) == 1
+    st = program.structs[0]
+    assert isinstance(st, StructDecl) and st.name == "Pair"
+    assert isinstance(st.fields[1].type, SliceType)
+    fn = program.functions[0]
+    assert isinstance(fn.params[0].type, StructType)
+    assert isinstance(fn.body[0], LetStmt)
+    assert isinstance(fn.body[0].value, StructLit)
+    assert isinstance(fn.body[1], FieldAssignStmt)
+    assert isinstance(fn.body[2], IndexAssignStmt)
+    assert isinstance(fn.body[4], IndexAssignStmt)
+    assert isinstance(fn.body[5].value, IndexExpr)
+
+
+def test_parses_v13_examples():
+    for name in ("verified_ledger.kerb", "kv_cache_step.kerb"):
+        program = parse_file(EXAMPLES / name)
+        assert len(program.structs) >= 1
         assert len(program.functions) >= 2

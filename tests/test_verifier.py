@@ -563,3 +563,58 @@ def test_while_negative_decreases_rejected():
         "loop decreases measure may be negative",
     )
     assert error.function == "bad_neg_dec"
+
+
+# Structs & verified slices (v1.3)
+
+
+def test_slice_zeros_and_store_select_verified():
+    check(
+        "fn f() int\n"
+        "    ensures result == 15\n"
+        "{\n"
+        "    let mut s = slice_zeros_int(3)\n"
+        "    s[1] = 15\n"
+        "    return s[0] + s[1]\n"
+        "}"
+    )
+    verify_file(EXAMPLES / "verified_ledger.kerb")
+    verify_file(EXAMPLES / "kv_cache_step.kerb")
+
+
+def test_slice_out_of_bounds_read_rejected():
+    error = check_error(
+        "fn bad_read(s Slice<int>, i int) int\n"
+        "    requires i >= 0\n"
+        "{\n"
+        "    return s[i]\n"
+        "}",
+        "slice index out of bounds in s[i]",
+    )
+    assert error.function == "bad_read"
+
+
+def test_slice_negative_index_write_rejected():
+    error = check_error(
+        "fn bad_write(n int, i int) int\n"
+        "    requires n > 0\n"
+        "    requires i < n\n"
+        "{\n"
+        "    let mut s = slice_zeros_int(n)\n"
+        "    s[i] = 42\n"
+        "    return 0\n"
+        "}",
+        "slice index out of bounds in s[i]",
+    )
+    assert error.function == "bad_write"
+
+
+def test_struct_field_overflow_rejected():
+    error = check_error(
+        "struct Pair { a int, b int }\n"
+        "fn bad_sum(p Pair) int {\n"
+        "    return p.a + p.b\n"
+        "}",
+        "int64 overflow",
+    )
+    assert error.function == "bad_sum"

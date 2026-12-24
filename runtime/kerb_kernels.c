@@ -607,3 +607,86 @@ void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t cou
     (void)ptrs;
     (void)count;
 }
+
+#define KERB_MAX_SLICES 1024
+
+typedef struct {
+    void *data;
+    int64_t len;
+    int64_t elem_size;
+} KerbSliceEntry;
+
+static KerbSliceEntry g_slices[KERB_MAX_SLICES];
+static int64_t g_slice_count = 0;
+
+static KerbSlice kerb_slice_alloc_zeros(int64_t n, int64_t elem_size) {
+    KerbSlice bad = {-1, 0};
+    if (n < 0 || elem_size <= 0 || g_slice_count >= KERB_MAX_SLICES) {
+        return bad;
+    }
+    if ((uint64_t)n > SIZE_MAX / (size_t)elem_size) {
+        return bad;
+    }
+    size_t count = n > 0 ? (size_t)n : 1;
+    void *buf = calloc(count, (size_t)elem_size);
+    if (buf == NULL) {
+        return bad;
+    }
+    int64_t id = g_slice_count++;
+    g_slices[id].data = buf;
+    g_slices[id].len = n;
+    g_slices[id].elem_size = elem_size;
+    KerbSlice ok = {id, n};
+    return ok;
+}
+
+static bool kerb_slice_valid(KerbSlice s, int64_t idx, int64_t elem_size) {
+    return s.id >= 0 && s.id < g_slice_count && idx >= 0 && idx < s.len &&
+           idx < g_slices[s.id].len && g_slices[s.id].elem_size == elem_size &&
+           g_slices[s.id].data != NULL;
+}
+
+KerbSlice kerb_slice_zeros_int(int64_t n) {
+    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(int64_t));
+}
+
+KerbSlice kerb_slice_zeros_f32(int64_t n) {
+    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(float));
+}
+
+KerbSlice kerb_slice_zeros_bool(int64_t n) {
+    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(bool));
+}
+
+int64_t kerb_slice_get_int(KerbSlice s, int64_t idx) {
+    return kerb_slice_valid(s, idx, (int64_t)sizeof(int64_t))
+        ? ((const int64_t *)g_slices[s.id].data)[idx] : 0;
+}
+
+void kerb_slice_set_int(KerbSlice s, int64_t idx, int64_t val) {
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(int64_t))) {
+        ((int64_t *)g_slices[s.id].data)[idx] = val;
+    }
+}
+
+float kerb_slice_get_f32(KerbSlice s, int64_t idx) {
+    return kerb_slice_valid(s, idx, (int64_t)sizeof(float))
+        ? ((const float *)g_slices[s.id].data)[idx] : 0.0f;
+}
+
+void kerb_slice_set_f32(KerbSlice s, int64_t idx, float val) {
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(float))) {
+        ((float *)g_slices[s.id].data)[idx] = val;
+    }
+}
+
+bool kerb_slice_get_bool(KerbSlice s, int64_t idx) {
+    return kerb_slice_valid(s, idx, (int64_t)sizeof(bool))
+        ? ((const bool *)g_slices[s.id].data)[idx] : false;
+}
+
+void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val) {
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(bool))) {
+        ((bool *)g_slices[s.id].data)[idx] = val;
+    }
+}

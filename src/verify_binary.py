@@ -13,17 +13,24 @@ from .ast_nodes import (
     Expr,
     ExprStmt,
     FieldAccess,
+    FieldAssignStmt,
     FloatLit,
     FunctionDecl,
     Ident,
     IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
     IntLit,
     LetStmt,
     MatchStmt,
     Program,
     ScalarType,
+    SliceType,
     Span,
     StrLit,
+    StructDecl,
+    StructLit,
+    StructType,
     TensorType,
     ToolResultType,
     Type,
@@ -57,6 +64,15 @@ KERNEL_HOOKS = [
     "kerb_path_safe",
     "kerb_cmd_allowed",
     "kerb_loop_cutpoint",
+    "kerb_slice_zeros_int",
+    "kerb_slice_zeros_f32",
+    "kerb_slice_zeros_bool",
+    "kerb_slice_get_int",
+    "kerb_slice_set_int",
+    "kerb_slice_get_f32",
+    "kerb_slice_set_f32",
+    "kerb_slice_get_bool",
+    "kerb_slice_set_bool",
 ]
 
 
@@ -115,41 +131,81 @@ class BinTensor:
 
 
 @dataclass(frozen=True)
+class BinSlice:
+    id: claripy.ast.bv.BV
+    length: claripy.ast.bv.BV
+
+
+@dataclass(frozen=True)
+class BinStruct:
+    type_name: str
+    fields: tuple[tuple[str, "BinSym"], ...]
+
+    def get_field(self, name: str) -> "BinSym":
+        for fname, sym in self.fields:
+            if fname == name:
+                return sym
+        raise AssertionError(f"missing field {name} on {self.type_name}")
+
+
+@dataclass(frozen=True)
 class BinToolResult:
     is_ok: claripy.ast.bv.BV
     value: "BinSym"
     err: BinStr
 
 
-BinSym = BinInt | BinBool | BinFloat | BinStr | BinWeights | BinTensor | BinToolResult
+BinSym = (
+    BinInt | BinBool | BinFloat | BinStr | BinWeights | BinTensor | BinSlice | BinStruct | BinToolResult
+)
 
 
 def _align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
-def _size_align(type_: Type) -> tuple[int, int]:
+def _struct_layout(name: str, structs: dict[str, StructDecl]) -> tuple[int, int, tuple[tuple[str, Type, int], ...]]:
+    decl = structs[name]
+    if not decl.fields:
+        return (1, 1, ())
+    cursor = 0
+    max_align = 1
+    offsets = []
+    for field in decl.fields:
+        fsize, falign = _size_align(field.type, structs)
+        off = _align_up(cursor, falign)
+        offsets.append((field.name, field.type, off))
+        cursor = off + fsize
+        max_align = max(max_align, falign)
+    return (_align_up(cursor, max_align), max_align, tuple(offsets))
+
+
+def _size_align(type_: Type, structs: dict[str, StructDecl] | None = None) -> tuple[int, int]:
     if isinstance(type_, ScalarType):
         return {"int": (8, 8), "bool": (1, 1), "f32": (4, 4), "str": (16, 8)}[type_.name]
-    if isinstance(type_, WeightsType):
+    if isinstance(type_, (WeightsType, SliceType)):
         return (16, 8)
     if isinstance(type_, TensorType):
         return (24, 8)
-    inner_size, inner_align = _size_align(type_.inner)
+    if isinstance(type_, StructType):
+        assert structs is not None
+        size, align, _ = _struct_layout(type_.name, structs)
+        return (size, align)
+    inner_size, inner_align = _size_align(type_.inner, structs)
     value_off = _align_up(1, inner_align)
     err_off = _align_up(value_off + inner_size, 8)
     return (_align_up(err_off + 16, 8), 8)
 
 
-def _tool_offsets(type_: ToolResultType) -> tuple[int, int, int]:
-    inner_size, inner_align = _size_align(type_.inner)
+def _tool_offsets(type_: ToolResultType, structs: dict[str, StructDecl] | None = None) -> tuple[int, int, int]:
+    inner_size, inner_align = _size_align(type_.inner, structs)
     value_off = _align_up(1, inner_align)
     err_off = _align_up(value_off + inner_size, 8)
     return (value_off, err_off, _align_up(err_off + 16, 8))
 
 
-def _is_memory_class(type_: Type) -> bool:
-    return _size_align(type_)[0] > 16
+def _is_memory_class(type_: Type, structs: dict[str, StructDecl] | None = None) -> bool:
+    return _size_align(type_, structs)[0] > 16
 
 
 def _c_name(name: str) -> str:
@@ -169,6 +225,7 @@ class BinaryVerifier:
         self.loop_infos: dict[int, LoopInfo] = {}
         self.current_base_env: dict[str, BinSym] = {}
         self.functions: dict[str, FunctionDecl] = {f.name: f for f in program.functions}
+        self.structs: dict[str, StructDecl] = {s.name: s for s in program.structs}
 
     def fail(self, function: str, detail: str):
         raise BinaryVerificationError(str(self.binary_path), function, detail)
@@ -210,6 +267,18 @@ class BinaryVerifier:
             cols = self.fresh_bv(state, f"{prefix}_cols")
             state.solver.add(tensor_id.ULE(1023), rows.SGT(0), cols.SGT(0))
             return BinTensor(tensor_id, rows, cols)
+        if isinstance(type_, SliceType):
+            slice_id = self.fresh_bv(state, f"{prefix}_id")
+            length = self.fresh_bv(state, f"{prefix}_len")
+            state.solver.add(slice_id.ULE(1023), length.SGE(0))
+            return BinSlice(slice_id, length)
+        if isinstance(type_, StructType):
+            decl = self.structs[type_.name]
+            fields = tuple(
+                (f.name, self.fresh_sym(state, f.type, f"{prefix}_{f.name}"))
+                for f in decl.fields
+            )
+            return BinStruct(type_.name, fields)
         is_ok = self.fresh_bv(state, f"{prefix}_isok", 8)
         value = self.fresh_sym(state, type_.inner, f"{prefix}_ok")
         err_data = claripy.BVV(self.scratch_addr(state), 64)
@@ -241,12 +310,22 @@ class BinaryVerifier:
             self.store_bv(state, addr, sym.id, 64)
             self.store_bv(state, addr + 8, sym.size, 64)
             return
+        if isinstance(type_, SliceType):
+            self.store_bv(state, addr, sym.id, 64)
+            self.store_bv(state, addr + 8, sym.length, 64)
+            return
         if isinstance(type_, TensorType):
             self.store_bv(state, addr, sym.id, 64)
             self.store_bv(state, addr + 8, sym.rows, 64)
             self.store_bv(state, addr + 16, sym.cols, 64)
             return
-        value_off, err_off, _ = _tool_offsets(type_)
+        if isinstance(type_, StructType):
+            _, _, offsets = _struct_layout(type_.name, self.structs)
+            assert isinstance(sym, BinStruct)
+            for fname, ftype, foff in offsets:
+                self.write_value(state, ftype, sym.get_field(fname), addr + foff)
+            return
+        value_off, err_off, _ = _tool_offsets(type_, self.structs)
         state.memory.store(addr, sym.is_ok, endness=LE)
         self.write_value(state, type_.inner, sym.value, addr + value_off)
         self.write_value(state, STR_TYPE, sym.err, addr + err_off)
@@ -263,18 +342,147 @@ class BinaryVerifier:
             return BinStr(self.load64(state, addr), self.load64(state, addr + 8))
         if isinstance(type_, WeightsType):
             return BinWeights(self.load64(state, addr), self.load64(state, addr + 8))
+        if isinstance(type_, SliceType):
+            return BinSlice(self.load64(state, addr), self.load64(state, addr + 8))
         if isinstance(type_, TensorType):
             return BinTensor(
                 self.load64(state, addr),
                 self.load64(state, addr + 8),
                 self.load64(state, addr + 16),
             )
-        value_off, err_off, _ = _tool_offsets(type_)
+        if isinstance(type_, StructType):
+            _, _, offsets = _struct_layout(type_.name, self.structs)
+            fields = tuple(
+                (fname, self.read_value(state, ftype, addr + foff))
+                for fname, ftype, foff in offsets
+            )
+            return BinStruct(type_.name, fields)
+        value_off, err_off, _ = _tool_offsets(type_, self.structs)
         return BinToolResult(
             state.memory.load(addr, 1, endness=LE),
             self.read_value(state, type_.inner, addr + value_off),
             self.read_value(state, STR_TYPE, addr + err_off),
         )
+
+    # SysV register-class struct (<= 16 bytes) eightbyte packing/unpacking
+
+    def _collect_struct_leaves(self, type_: Type, base_off: int) -> list[tuple[Type, int]]:
+        if isinstance(type_, StructType):
+            _, _, offsets = _struct_layout(type_.name, self.structs)
+            leaves: list[tuple[Type, int]] = []
+            for _, ftype, foff in offsets:
+                leaves.extend(self._collect_struct_leaves(ftype, base_off + foff))
+            return leaves
+        if isinstance(type_, ToolResultType):
+            value_off, err_off, _ = _tool_offsets(type_, self.structs)
+            return (
+                [(ScalarType("bool", _SPAN), base_off)]
+                + self._collect_struct_leaves(type_.inner, base_off + value_off)
+                + self._collect_struct_leaves(STR_TYPE, base_off + err_off)
+            )
+        return [(type_, base_off)]
+
+    def _eightbyte_classes(self, type_: StructType) -> list[str]:
+        total_size, _, _ = _struct_layout(type_.name, self.structs)
+        num_eb = 1 if total_size <= 8 else 2
+        leaves = self._collect_struct_leaves(type_, 0)
+        classes: list[str] = []
+        for eb in range(num_eb):
+            lo, hi = eb * 8, (eb + 1) * 8
+            overlapping = []
+            for ltype, loff in leaves:
+                lsize, _ = _size_align(ltype, self.structs)
+                if loff < hi and loff + lsize > lo:
+                    overlapping.append(ltype)
+            if overlapping and all(isinstance(t, ScalarType) and t.name == "f32" for t in overlapping):
+                classes.append("SSE")
+            else:
+                classes.append("INTEGER")
+        return classes
+
+    def _write_bytes_buf(self, buf: list, offset: int, type_: Type, sym: BinSym) -> None:
+        def write_le(off: int, val, nbytes: int):
+            for i in range(nbytes):
+                buf[off + i] = claripy.Extract(8 * (i + 1) - 1, 8 * i, val)
+
+        if isinstance(type_, ScalarType):
+            if type_.name == "bool":
+                buf[offset] = claripy.Extract(7, 0, sym.value)
+            elif type_.name == "f32":
+                write_le(offset, sym.value, 4)
+            elif type_.name == "int":
+                write_le(offset, sym.value, 8)
+            else:
+                write_le(offset, sym.data, 8)
+                write_le(offset + 8, sym.length, 8)
+            return
+        if isinstance(type_, (WeightsType, SliceType)):
+            write_le(offset, sym.id, 8)
+            write_le(offset + 8, sym.size if isinstance(type_, WeightsType) else sym.length, 8)
+            return
+        if isinstance(type_, StructType):
+            _, _, offsets = _struct_layout(type_.name, self.structs)
+            assert isinstance(sym, BinStruct)
+            for fname, ftype, foff in offsets:
+                self._write_bytes_buf(buf, offset + foff, ftype, sym.get_field(fname))
+            return
+        if isinstance(type_, ToolResultType):
+            value_off, err_off, _ = _tool_offsets(type_, self.structs)
+            buf[offset] = claripy.Extract(7, 0, sym.is_ok)
+            self._write_bytes_buf(buf, offset + value_off, type_.inner, sym.value)
+            self._write_bytes_buf(buf, offset + err_off, STR_TYPE, sym.err)
+            return
+        raise AssertionError(type_)
+
+    def _read_bytes_buf(self, buf: list, offset: int, type_: Type) -> BinSym:
+        def read_le(off: int, nbytes: int):
+            return claripy.Concat(*reversed(buf[off : off + nbytes]))
+
+        if isinstance(type_, ScalarType):
+            if type_.name == "bool":
+                return BinBool(buf[offset].zero_extend(56))
+            if type_.name == "f32":
+                return BinFloat(read_le(offset, 4))
+            if type_.name == "int":
+                return BinInt(read_le(offset, 8))
+            return BinStr(read_le(offset, 8), read_le(offset + 8, 8))
+        if isinstance(type_, WeightsType):
+            return BinWeights(read_le(offset, 8), read_le(offset + 8, 8))
+        if isinstance(type_, SliceType):
+            return BinSlice(read_le(offset, 8), read_le(offset + 8, 8))
+        if isinstance(type_, StructType):
+            _, _, offsets = _struct_layout(type_.name, self.structs)
+            fields = tuple(
+                (fname, self._read_bytes_buf(buf, offset + foff, ftype))
+                for fname, ftype, foff in offsets
+            )
+            return BinStruct(type_.name, fields)
+        if isinstance(type_, ToolResultType):
+            value_off, err_off, _ = _tool_offsets(type_, self.structs)
+            return BinToolResult(
+                buf[offset],
+                self._read_bytes_buf(buf, offset + value_off, type_.inner),
+                self._read_bytes_buf(buf, offset + err_off, STR_TYPE),  # type: ignore[arg-type]
+            )
+        raise AssertionError(type_)
+
+    def _pack_struct_eightbytes(self, type_: StructType, sym: BinStruct) -> list[tuple[str, claripy.ast.bv.BV]]:
+        classes = self._eightbyte_classes(type_)
+        buf = [claripy.BVV(0, 8) for _ in range(len(classes) * 8)]
+        self._write_bytes_buf(buf, 0, type_, sym)
+        return [
+            (cls, claripy.Concat(*reversed(buf[eb * 8 : (eb + 1) * 8])))
+            for eb, cls in enumerate(classes)
+        ]
+
+    def _unpack_struct_eightbytes(self, type_: StructType, ebs: list[claripy.ast.bv.BV]) -> BinStruct:
+        buf: list = []
+        for eb in ebs:
+            for i in range(8):
+                buf.append(claripy.Extract(8 * (i + 1) - 1, 8 * i, eb))
+        result = self._read_bytes_buf(buf, 0, type_)
+        assert isinstance(result, BinStruct)
+        return result
 
     # Kernel hooks
 
@@ -320,7 +528,19 @@ class BinaryVerifier:
                 return ScalarType("bool", expr.span)
             return self._infer_ast_type(expr.left, env_types)
         if isinstance(expr, FieldAccess):
+            obj_type = self._infer_ast_type(expr.obj, env_types)
+            if isinstance(obj_type, StructType):
+                for f in self.structs[obj_type.name].fields:
+                    if f.name == expr.field:
+                        return f.type
+                raise AssertionError(expr.field)
             return ScalarType("int", expr.span)
+        if isinstance(expr, StructLit):
+            return StructType(expr.name, expr.span)
+        if isinstance(expr, IndexExpr):
+            obj_type = self._infer_ast_type(expr.obj, env_types)
+            assert isinstance(obj_type, SliceType)
+            return obj_type.elem
         if isinstance(expr, CallExpr):
             if expr.name == "str_len":
                 return ScalarType("int", expr.span)
@@ -340,6 +560,13 @@ class BinaryVerifier:
             elif isinstance(stmt, AssignStmt):
                 if stmt.name in outer_names and stmt.name not in locals_here:
                     assigned.add(stmt.name)
+            elif isinstance(stmt, FieldAssignStmt):
+                if stmt.obj_name in outer_names and stmt.obj_name not in locals_here:
+                    assigned.add(stmt.obj_name)
+            elif isinstance(stmt, IndexAssignStmt):
+                root = stmt.target.name if isinstance(stmt.target, Ident) else stmt.target.obj.name
+                if root in outer_names and root not in locals_here:
+                    assigned.add(root)
             elif isinstance(stmt, IfStmt):
                 assigned |= self._assigned_vars(stmt.then_body, outer_names, locals_here)
                 if isinstance(stmt.else_body, IfStmt):
@@ -429,28 +656,34 @@ class BinaryVerifier:
             stack_off[0] += 8
             return val
 
-        def next_sse():
+        def next_sse(bits: int = 32):
             if sse_idx[0] < len(SSE_REGS):
-                val = claripy.Extract(31, 0, getattr(state.regs, SSE_REGS[sse_idx[0]]))
+                val = claripy.Extract(bits - 1, 0, getattr(state.regs, SSE_REGS[sse_idx[0]]))
                 sse_idx[0] += 1
                 return val
-            val = state.memory.load(stack_rsp + stack_off[0], 4, endness=LE)
+            val = state.memory.load(stack_rsp + stack_off[0], bits // 8, endness=LE)
             stack_off[0] += 8
             return val
 
         hidden = None
-        if _is_memory_class(callee.return_type):
+        if _is_memory_class(callee.return_type, self.structs):
             hidden = state.solver.eval(next_gp(), cast_to=int)
 
         callee_env: dict[str, BinSym] = {}
         for param in callee.params:
             t = param.type
-            if _is_memory_class(t):
+            if _is_memory_class(t, self.structs):
                 sym = self.read_value(state, t, stack_rsp + stack_off[0])
-                stack_off[0] += _align_up(_size_align(t)[0], 8)
+                stack_off[0] += _align_up(_size_align(t, self.structs)[0], 8)
+            elif isinstance(t, StructType):
+                ebs = [
+                    next_gp() if cls == "INTEGER" else next_sse(64)
+                    for cls in self._eightbyte_classes(t)
+                ]
+                sym = self._unpack_struct_eightbytes(t, ebs)
             elif isinstance(t, ScalarType):
                 if t.name == "f32":
-                    sym = BinFloat(next_sse())
+                    sym = BinFloat(next_sse(32))
                 elif t.name == "bool":
                     sym = BinBool(next_gp() & 1)
                 elif t.name == "int":
@@ -459,6 +692,8 @@ class BinaryVerifier:
                     sym = BinStr(next_gp(), next_gp())
             elif isinstance(t, WeightsType):
                 sym = BinWeights(next_gp(), next_gp())
+            elif isinstance(t, SliceType):
+                sym = BinSlice(next_gp(), next_gp())
             elif isinstance(t, ToolResultType):
                 r0, r1 = next_gp(), next_gp()
                 sym = BinToolResult(
@@ -508,6 +743,25 @@ class BinaryVerifier:
         if isinstance(rt, WeightsType):
             state.regs.rdx = result_sym.size
             return result_sym.id
+        if isinstance(rt, SliceType):
+            state.regs.rdx = result_sym.length
+            return result_sym.id
+        if isinstance(rt, StructType):
+            assert isinstance(result_sym, BinStruct)
+            gp_rets = []
+            sse_rets = []
+            for cls, bv in self._pack_struct_eightbytes(rt, result_sym):
+                if cls == "INTEGER":
+                    gp_rets.append(bv)
+                else:
+                    sse_rets.append(bv)
+            if len(gp_rets) > 1:
+                state.regs.rdx = gp_rets[1]
+            if len(sse_rets) > 0:
+                state.regs.xmm0 = sse_rets[0].zero_extend(64)
+            if len(sse_rets) > 1:
+                state.regs.xmm1 = sse_rets[1].zero_extend(64)
+            return gp_rets[0] if gp_rets else claripy.BVV(0, 64)
         if isinstance(rt, ToolResultType):
             state.regs.rdx = result_sym.value.value
             return result_sym.is_ok.zero_extend(56)
@@ -624,6 +878,25 @@ class BinaryVerifier:
         if kind in ("kerb_path_safe", "kerb_cmd_allowed"):
             pred = "path_safe" if kind == "kerb_path_safe" else "cmd_allowed"
             return self._predicate_var(state, pred, regs[0], regs[1], regs[2], regs[3])
+
+        if kind in ("kerb_slice_zeros_int", "kerb_slice_zeros_f32", "kerb_slice_zeros_bool"):
+            assume(regs[0].SGE(0))
+            state.regs.rdx = regs[0]
+            return self.hook_fresh_id(state, "slice_id", 1023)
+
+        if kind in ("kerb_slice_get_int", "kerb_slice_get_bool", "kerb_slice_get_f32"):
+            assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
+            if kind == "kerb_slice_get_f32":
+                state.regs.xmm0 = self.fresh_bv(state, "slice_elem", 32).zero_extend(96)
+                return zero64
+            val = self.fresh_bv(state, "slice_elem")
+            if kind == "kerb_slice_get_bool":
+                assume(val.ULE(1))
+            return val
+
+        if kind in ("kerb_slice_set_int", "kerb_slice_set_bool", "kerb_slice_set_f32"):
+            assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
+            return zero64
 
         if kind == "kerb_tensor_print_f32":
             # KerbTensor is passed by stack contents (SysV MEMORY class);
@@ -758,7 +1031,18 @@ class BinaryVerifier:
                 return BinInt(obj.rows if expr.field == "rows" else obj.cols)
             if isinstance(obj, BinWeights):
                 return BinInt(obj.size)
+            if isinstance(obj, BinSlice):
+                return BinInt(obj.length)
+            if isinstance(obj, BinStruct):
+                return obj.get_field(expr.field)
             self.fail(function, f"field '.{expr.field}' in contract cannot be evaluated at binary level")
+        if isinstance(expr, StructLit):
+            val_by_name = {
+                fname: self.eval_binary_expr(fexpr, env, result_sym, function, state)
+                for fname, fexpr in expr.fields
+            }
+            decl = self.structs[expr.name]
+            return BinStruct(expr.name, tuple((f.name, val_by_name[f.name]) for f in decl.fields))
         if isinstance(expr, CallExpr):
             if expr.name == "str_len":
                 arg = self.eval_binary_expr(expr.args[0], env, result_sym, function, state)
@@ -850,7 +1134,8 @@ class BinaryVerifier:
                 if self.project.is_hooked(other_sym.rebased_addr):
                     self.project.unhook(other_sym.rebased_addr)
             else:
-                self.project.hook(other_sym.rebased_addr, self.make_user_hook(other))
+                if not self.project.is_hooked(other_sym.rebased_addr):
+                    self.project.hook(other_sym.rebased_addr, self.make_user_hook(other))
         self.scratch_counter = 0
         self.predicate_cache = {}
         self.literal_addrs = {}
@@ -879,9 +1164,10 @@ class BinaryVerifier:
         gp_index = [0]
         sse_index = [0]
         return_slot = None
-        if _is_memory_class(function.return_type):
-            return_slot = alloc_down(_size_align(function.return_type)[0])
-            state.memory.store(return_slot, b"\x00" * _size_align(function.return_type)[0])
+        if _is_memory_class(function.return_type, self.structs):
+            ret_size = _size_align(function.return_type, self.structs)[0]
+            return_slot = alloc_down(ret_size)
+            state.memory.store(return_slot, b"\x00" * ret_size)
 
         def alloc_stack(size: int) -> int:
             addr = stack_arg_cursor[0]
@@ -895,12 +1181,12 @@ class BinaryVerifier:
             else:
                 state.memory.store(alloc_stack(8), value, endness=LE)
 
-        def next_sse(value32):
+        def next_sse(value, bits: int = 32):
             if sse_index[0] < len(SSE_REGS):
-                setattr(state.regs, SSE_REGS[sse_index[0]], value32.zero_extend(96))
+                setattr(state.regs, SSE_REGS[sse_index[0]], value.zero_extend(128 - bits))
                 sse_index[0] += 1
             else:
-                state.memory.store(stack_arg_cursor[0], value32, endness=LE)
+                state.memory.store(stack_arg_cursor[0], value, endness=LE)
                 stack_arg_cursor[0] += 8
 
         if return_slot is not None:
@@ -952,28 +1238,44 @@ class BinaryVerifier:
 
     def counterexample_values(self, state, function: FunctionDecl, env: dict[str, BinSym]):
         values = {}
-        for param in function.params:
-            sym = env[param.name]
+
+        def record(prefix: str, sym: BinSym):
             if isinstance(sym, BinInt):
-                values[param.name] = state.solver.eval(sym.value, cast_to=int)
+                values[prefix] = state.solver.eval(sym.value, cast_to=int)
             elif isinstance(sym, BinBool):
-                values[param.name] = bool(state.solver.eval(sym.value))
+                values[prefix] = bool(state.solver.eval(sym.value))
             elif isinstance(sym, BinTensor):
-                values[f"{param.name}.rows"] = state.solver.eval(sym.rows, cast_to=int)
-                values[f"{param.name}.cols"] = state.solver.eval(sym.cols, cast_to=int)
+                values[f"{prefix}.rows"] = state.solver.eval(sym.rows, cast_to=int)
+                values[f"{prefix}.cols"] = state.solver.eval(sym.cols, cast_to=int)
             elif isinstance(sym, BinWeights):
-                values[f"{param.name}.size"] = state.solver.eval(sym.size, cast_to=int)
+                values[f"{prefix}.size"] = state.solver.eval(sym.size, cast_to=int)
+            elif isinstance(sym, BinSlice):
+                values[f"{prefix}.len"] = state.solver.eval(sym.length, cast_to=int)
             elif isinstance(sym, BinStr):
-                values[f"{param.name}.len"] = state.solver.eval(sym.length, cast_to=int)
+                values[f"{prefix}.len"] = state.solver.eval(sym.length, cast_to=int)
+            elif isinstance(sym, BinStruct):
+                for fname, fsym in sym.fields:
+                    record(f"{prefix}.{fname}", fsym)
+
+        for param in function.params:
+            record(param.name, env[param.name])
         return values
 
     def place_arg(self, state, type_: Type, sym: BinSym, next_gp, next_sse, alloc_down, alloc_stack):
-        if _is_memory_class(type_):
+        if _is_memory_class(type_, self.structs):
             # SysV MEMORY-class arguments are passed by stack contents in
             # the stack argument area, not by pointer (only returns use
             # a hidden pointer).
-            slot = alloc_stack(_align_up(_size_align(type_)[0], 8))
+            slot = alloc_stack(_align_up(_size_align(type_, self.structs)[0], 8))
             self.write_value(state, type_, sym, slot)
+            return
+        if isinstance(type_, StructType):
+            assert isinstance(sym, BinStruct)
+            for cls, bv in self._pack_struct_eightbytes(type_, sym):
+                if cls == "INTEGER":
+                    next_gp(bv)
+                else:
+                    next_sse(bv, 64)
             return
         if isinstance(type_, ScalarType):
             if type_.name == "f32":
@@ -989,6 +1291,10 @@ class BinaryVerifier:
         if isinstance(type_, WeightsType):
             next_gp(sym.id)
             next_gp(sym.size)
+            return
+        if isinstance(type_, SliceType):
+            next_gp(sym.id)
+            next_gp(sym.length)
             return
         if isinstance(type_, ToolResultType):
             # The only register-class ToolResult in practice is
@@ -1014,6 +1320,26 @@ class BinaryVerifier:
             return BinStr(state.regs.rax, state.regs.rdx)
         if isinstance(type_, WeightsType):
             return BinWeights(state.regs.rax, state.regs.rdx)
+        if isinstance(type_, SliceType):
+            return BinSlice(state.regs.rax, state.regs.rdx)
+        if isinstance(type_, StructType):
+            classes = self._eightbyte_classes(type_)
+            gp_rets = [state.regs.rax, state.regs.rdx]
+            sse_rets = [
+                claripy.Extract(63, 0, state.regs.xmm0),
+                claripy.Extract(63, 0, state.regs.xmm1),
+            ]
+            gp_i = 0
+            sse_i = 0
+            ebs = []
+            for cls in classes:
+                if cls == "INTEGER":
+                    ebs.append(gp_rets[gp_i])
+                    gp_i += 1
+                else:
+                    ebs.append(sse_rets[sse_i])
+                    sse_i += 1
+            return self._unpack_struct_eightbytes(type_, ebs)
         if isinstance(type_, ToolResultType):
             is_ok = claripy.Extract(7, 0, state.regs.rax)
             return BinToolResult(is_ok, BinInt(state.regs.rdx), BinStr(claripy.BVV(0, 64), claripy.BVV(0, 64)))

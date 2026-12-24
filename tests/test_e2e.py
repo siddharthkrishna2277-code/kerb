@@ -758,3 +758,158 @@ def test_multi_layer_mlp_build_peak_rss_under_2gb(tmp_path):
     assert match is not None, result.stderr
     peak_kb = int(match.group(1))
     assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"
+
+
+# v1.3: user-defined structs (<=16B & >16B SysV ABI) and Z3-verified Slice<T>
+
+
+def test_verified_ledger_builds_and_runs(tmp_path):
+    binary = tmp_path / "verified_ledger"
+    result = run_kerbc("build", "examples/verified_ledger.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    run = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert "ledger verified" in run.stdout
+
+
+def test_kv_cache_step_builds_and_runs(tmp_path):
+    binary = tmp_path / "kv_cache_step"
+    result = run_kerbc("build", "examples/kv_cache_step.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    run = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert "kv cache verified" in run.stdout
+
+
+def test_small_sse_and_large_struct_stage6_confirmed_and_bad_struct_deleted(tmp_path):
+    # Small (<=16B) INTEGER + SSE structs and >16B MEMORY struct across Stage 1-6
+    src = (
+        "struct Vec2 { x f32, y f32 }\n"
+        "struct SmallPair { a int, flag bool }\n"
+        "struct LargeTriple { a int, b int, c int }\n"
+        "fn swap_pair(p SmallPair) SmallPair\n"
+        "    requires p.a >= 0 && p.a <= 100\n"
+        "    ensures result.a == p.a + 1\n"
+        "{\n"
+        "    return SmallPair { a: p.a + 1, flag: !p.flag }\n"
+        "}\n"
+        "fn bump_vec(v Vec2) Vec2 {\n"
+        "    return Vec2 { x: v.y, y: v.x }\n"
+        "}\n"
+        "fn sum_triple(t LargeTriple) LargeTriple\n"
+        "    requires t.a >= 0 && t.a <= 100\n"
+        "    requires t.b >= 0 && t.b <= 100\n"
+        "    requires t.c >= 0 && t.c <= 100\n"
+        "    ensures result.a == t.a + t.b\n"
+        "    ensures result.c == t.c\n"
+        "{\n"
+        "    return LargeTriple { a: t.a + t.b, b: t.b, c: t.c }\n"
+        "}\n"
+        "fn main() int {\n"
+        "    let p = swap_pair(SmallPair { a: 4, flag: false })\n"
+        "    let v = bump_vec(Vec2 { x: 1.0, y: 2.0 })\n"
+        "    let t = sum_triple(LargeTriple { a: p.a, b: 2, c: 3 })\n"
+        "    if v.x > 0.0 { return t.a } else { return 0 }\n"
+        "}\n"
+    )
+    src_path = tmp_path / "structs.kerb"
+    src_path.write_text(src, encoding="utf-8")
+    out_bin = tmp_path / "structs_bin"
+    ok = run_kerbc("build", str(src_path), "-o", str(out_bin))
+    assert ok.returncode == 0, ok.stderr
+    assert out_bin.is_file()
+    run = subprocess.run([str(out_bin)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 7
+
+    # Deliberately contract-violating struct ELF must be rejected and deleted at Stage 6
+    contract_src = (
+        "struct Pair { a int, b int }\n"
+        "fn f(p Pair) Pair requires p.a >= 0 && p.a <= 10 ensures result.a == p.a + 1 {\n"
+        "    return Pair { a: p.a + 1, b: p.b }\n"
+        "}\n"
+        "fn main() int { return 0 }\n"
+    )
+    program = parse(contract_src, filename="bad_struct.kerb")
+    typecheck(program)
+    bad_c = tmp_path / "bad_struct.c"
+    bad_c.write_text(
+        "#include <stdint.h>\n"
+        "typedef struct { int64_t a; int64_t b; } KerbStruct_Pair;\n"
+        "__attribute__((noinline, used)) KerbStruct_Pair f(KerbStruct_Pair p) {\n"
+        "    return (KerbStruct_Pair){ .a = p.a, .b = p.b };\n"
+        "}\n"
+        "int main(void) { return 0; }\n",
+        encoding="utf-8",
+    )
+    bad_bin = tmp_path / "bad_struct_bin"
+    compile_c(bad_c, bad_bin)
+    assert bad_bin.is_file()
+    with pytest.raises(BinaryVerificationError) as excinfo:
+        confirm_binary(bad_bin, program)
+    assert "ensures violated" in str(excinfo.value)
+    assert not bad_bin.exists()
+
+
+def test_slice_and_mut_negative_stages_leave_no_c_or_binary(tmp_path):
+    import json
+
+    # Stage 2: mutating immutable struct field
+    immut = tmp_path / "immut_field.kerb"
+    immut.write_text(
+        "struct P { x int }\n"
+        "fn main() int { let p = P { x: 1 }\n p.x = 2\n return p.x }\n",
+        encoding="utf-8",
+    )
+    out1 = tmp_path / "out_immut"
+    r1 = run_kerbc("build", "--json", str(immut), "-o", str(out1))
+    assert r1.returncode == 1
+    p1 = json.loads(r1.stdout)
+    assert p1["stage"] == 2
+    assert not out1.exists()
+
+    # Stage 3: out-of-bounds slice index
+    oob = tmp_path / "oob_slice.kerb"
+    oob.write_text(
+        "fn bad_idx(s Slice<int>, i int) int requires i >= 0 { return s[i] }\n"
+        "fn main() int { return 0 }\n",
+        encoding="utf-8",
+    )
+    out2 = tmp_path / "out_oob"
+    r2 = run_kerbc("build", "--json", str(oob), "-o", str(out2))
+    assert r2.returncode == 1
+    p2 = json.loads(r2.stdout)
+    assert p2["stage"] == 3
+    assert p2["function"] == "bad_idx"
+    assert "slice index out of bounds" in p2["violated_contract"]
+    assert p2["counter_example"] is not None
+    assert not out2.exists()
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".c"] == []
+
+
+def test_verified_ledger_build_peak_rss_under_2gb(tmp_path):
+    output = tmp_path / "verified_ledger_rss"
+    if shutil.which("time") is None or not Path("/usr/bin/time").exists():
+        pytest.skip("/usr/bin/time not available")
+    result = subprocess.run(
+        [
+            "/usr/bin/time", "-v",
+            sys.executable, str(ROOT / "kerbc.py"), "build",
+            "examples/verified_ledger.kerb", "-o", str(output),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.is_file()
+    match = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", result.stderr)
+    assert match is not None, result.stderr
+    peak_kb = int(match.group(1))
+    assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"

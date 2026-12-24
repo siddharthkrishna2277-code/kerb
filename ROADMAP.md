@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.2 Implementation Roadmap
+# Kerb (`.kerb`) — v1.3 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -234,8 +234,17 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v1.2 Milestones (Deferred)
+### v1.3.0 — User-Defined `struct`s & Z3-Verified `Slice<T>` ✅
 
-* **v1.3:** User-defined `struct` types and verified fixed-size slices.
-* **v1.4:** 3D/4D batched tensors (`[B, H, T, D]`) and OpenMP multi-threading in `kerb_kernels.c`.
+* **Frontend & Typecheck:** `struct Name { field Type ... }`, `Name { f: val }` literals, `Slice<T>` (`int`/`f32`/`bool`), `s[idx]` indexing, `x.field = expr` / `s[idx] = expr` (`let mut` enforced), pure struct field & `.len` access in contracts, and `slice_zeros_{int,f32,bool}(n)`.
+* **Stage 3 Z3 verification:** `SymStruct(type_name, fields)` with per-field invariants/overflow/havoc, `SymSlice(elem_type, len, z3.Array)` with `Select`/`Store`, `z3.K` zero-init, and automatic compile-time bounds obligation `0 <= idx && idx < s.len` on every read and write.
+* **Stage 4–6 codegen, runtime & `angr` ABI:** `KerbStruct_<Name>` C99 typedefs, `KerbSlice { int64_t id; int64_t len; }` and slice arena kernels in `runtime/kerb_kernels.{h,c}` (692 LOC), full SysV AMD64 ABI handling for both register-class (`<= 16B`) and `MEMORY`-class (`> 16B`) structs, and `kerb_slice_*` contract hooks in `verify_binary.py`; `VERSION = "1.3.0"`.
+* **Examples & Gate:** `examples/verified_ledger.kerb` (general-purpose non-AI ledger), `examples/kv_cache_step.kerb` (AI KV-cache step), Stage 2/3/6 negative tests; **280 tests passing**; `verified_ledger.kerb` build peak RSS **236,068 KiB** (< 2.0 GB) in **2.70 s**; binaries link only `libc`/`libm`.
+
+---
+
+## Post-v1.3 Milestones (Deferred)
+
+* **v1.4:** Multi-file `import` modules and standard-library basics.
+* **v1.5:** 3D/4D batched tensors (`[B, H, T, D]`) and OpenMP multi-threading in `kerb_kernels.c`.
 * **v2.0:** Self-hosted `kerbc` rewritten in Kerb.

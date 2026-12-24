@@ -1,0 +1,76 @@
+struct Entry {
+    amount int
+    credit bool
+}
+
+struct Account {
+    id int
+    balance int
+    tx_count int
+}
+
+fn apply_entry(acc Account, e Entry) Account
+    requires acc.balance >= 0 && acc.balance <= 2000000
+    requires acc.tx_count >= 0 && acc.tx_count <= 1000
+    requires e.amount >= 0 && e.amount <= 1000
+    ensures result.id == acc.id
+    ensures result.tx_count == acc.tx_count + 1
+    ensures result.balance >= 0 && result.balance <= acc.balance + e.amount
+{
+    let mut next_bal = acc.balance
+    if e.credit {
+        next_bal = acc.balance + e.amount
+    } else {
+        if acc.balance >= e.amount {
+            next_bal = acc.balance - e.amount
+        }
+    }
+    return Account {
+        id: acc.id,
+        balance: next_bal,
+        tx_count: acc.tx_count + 1,
+    }
+}
+
+fn replay_ledger(initial_balance int, entries Slice<int>, count int) Account
+    requires initial_balance >= 0 && initial_balance <= 1000000
+    requires count >= 0 && count <= entries.len && count <= 1000
+    ensures result.tx_count == count
+    ensures result.balance >= 0
+{
+    let mut acc = Account { id: 1, balance: initial_balance, tx_count: 0 }
+    let mut i = 0
+    while i < count
+        invariant i >= 0 && i <= count
+        invariant acc.id == 1
+        invariant acc.tx_count == i
+        invariant acc.balance >= 0 && acc.balance <= initial_balance + (i * 1000)
+        decreases count - i
+    {
+        let raw = entries[i]
+        let mut delta = 0
+        if raw >= 0 && raw <= 1000 {
+            delta = raw
+        }
+        let e = Entry { amount: delta, credit: true }
+        acc = apply_entry(acc, e)
+        i = i + 1
+    }
+    return acc
+}
+
+fn main() int {
+    let mut ledger = slice_zeros_int(4)
+    ledger[0] = 250
+    ledger[1] = 150
+    ledger[2] = 100
+    ledger[3] = 50
+    let final_acc = replay_ledger(500, ledger, 4)
+    if final_acc.balance == 1050 && final_acc.tx_count == 4 {
+        print("ledger verified\n")
+        return 0
+    } else {
+        print("ledger mismatch\n")
+        return 1
+    }
+}

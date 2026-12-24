@@ -6,18 +6,25 @@ from .ast_nodes import (
     Expr,
     ExprStmt,
     FieldAccess,
+    FieldAssignStmt,
     FloatLit,
     FunctionDecl,
     Ident,
     IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
     IntLit,
     LetStmt,
     MatchStmt,
     Program,
     ReturnStmt,
     ScalarType,
+    SliceType,
     StrLit,
     Stmt,
+    StructDecl,
+    StructLit,
+    StructType,
     TensorType,
     ToolResultType,
     Type,
@@ -42,6 +49,9 @@ BUILTIN_CALLS = {
     "print": "kerb_print",
     "path_safe": "kerb_path_safe",
     "cmd_allowed": "kerb_cmd_allowed",
+    "slice_zeros_int": "kerb_slice_zeros_int",
+    "slice_zeros_f32": "kerb_slice_zeros_f32",
+    "slice_zeros_bool": "kerb_slice_zeros_bool",
 }
 
 HEADER_TOOL_RESULTS = {"KerbToolResultStr", "KerbToolResultBool", "KerbToolResultWeights"}
@@ -52,6 +62,10 @@ def _inner_tag(type_: Type) -> str:
         return {"int": "Int64", "f32": "F32", "bool": "Bool", "str": "Str"}[type_.name]
     if isinstance(type_, WeightsType):
         return "Weights"
+    if isinstance(type_, SliceType):
+        return "Slice" + _inner_tag(type_.elem)
+    if isinstance(type_, StructType):
+        return "Struct" + type_.name
     if isinstance(type_, TensorType):
         return "Tensor" + type_.dtype.upper()
     return "ToolResult" + _inner_tag(type_.inner)
@@ -92,6 +106,10 @@ class CodeGen:
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         for function in program.functions:
             self.functions[function.name] = function
+        self.structs: dict[str, StructDecl] = {s.name: s for s in program.structs}
+        self.struct_fields: dict[str, dict[str, Type]] = {
+            s.name: {f.name: f.type for f in s.fields} for s in program.structs
+        }
         self.tool_results: dict[str, ToolResultType] = {}
         self.need_str_equal = False
         self.match_counter = 0
@@ -105,6 +123,10 @@ class CodeGen:
             return {"int": "int64_t", "f32": "float", "bool": "bool", "str": "KerbStr"}[type_.name]
         if isinstance(type_, WeightsType):
             return "KerbWeights"
+        if isinstance(type_, SliceType):
+            return "KerbSlice"
+        if isinstance(type_, StructType):
+            return f"KerbStruct_{type_.name}"
         if isinstance(type_, TensorType):
             return "KerbTensor"
         name = _tool_result_name(type_)
@@ -142,7 +164,16 @@ class CodeGen:
                 return self.scalar("bool", expr)
             return self.infer(expr.left)
         if isinstance(expr, FieldAccess):
+            obj_type = self.infer(expr.obj)
+            if isinstance(obj_type, StructType):
+                return self.struct_fields[obj_type.name][expr.field]
             return self.scalar("int", expr)
+        if isinstance(expr, StructLit):
+            return StructType(expr.name, expr.span)
+        if isinstance(expr, IndexExpr):
+            obj_type = self.infer(expr.obj)
+            assert isinstance(obj_type, SliceType)
+            return obj_type.elem
         if isinstance(expr, CallExpr):
             if expr.name == "str_len":
                 return self.scalar("int", expr)
@@ -164,6 +195,14 @@ class CodeGen:
             "#include <string.h>",
             "",
         ]
+        for decl in self._ordered_structs():
+            if decl.fields:
+                field_defs = " ".join(f"{self.c_type(f.type)} {f.name};" for f in decl.fields)
+            else:
+                field_defs = "uint8_t _empty;"
+            lines.append(f"typedef struct {{ {field_defs} }} KerbStruct_{decl.name};")
+        if self.program.structs:
+            lines.append("")
         emitted = []
         for name, type_ in self.tool_results.items():
             if name not in HEADER_TOOL_RESULTS:
@@ -203,6 +242,29 @@ class CodeGen:
                 "}",
             ]
         return "\n".join(lines).rstrip("\n") + "\n"
+
+    def _ordered_structs(self) -> list[StructDecl]:
+        ordered: list[StructDecl] = []
+        visited: set[str] = set()
+
+        def visit_type(t: Type):
+            if isinstance(t, StructType):
+                visit_struct(t.name)
+            elif isinstance(t, ToolResultType):
+                visit_type(t.inner)
+
+        def visit_struct(name: str):
+            if name in visited:
+                return
+            visited.add(name)
+            decl = self.structs[name]
+            for f in decl.fields:
+                visit_type(f.type)
+            ordered.append(decl)
+
+        for decl in self.program.structs:
+            visit_struct(decl.name)
+        return ordered
 
     def c_function_name(self, name: str) -> str:
         return "kerb_main" if name == "main" else name
@@ -250,6 +312,15 @@ class CodeGen:
             return lines
         if isinstance(stmt, AssignStmt):
             return [f"{pad}{stmt.name} = {self.gen_expr(stmt.value)};"]
+        if isinstance(stmt, FieldAssignStmt):
+            return [f"{pad}{stmt.obj_name}.{stmt.field} = {self.gen_expr(stmt.value)};"]
+        if isinstance(stmt, IndexAssignStmt):
+            target_type = self.infer(stmt.target)
+            assert isinstance(target_type, SliceType) and isinstance(target_type.elem, ScalarType)
+            return [
+                f"{pad}kerb_slice_set_{target_type.elem.name}("
+                f"{self.gen_expr(stmt.target)}, {self.gen_expr(stmt.index)}, {self.gen_expr(stmt.value)});"
+            ]
         if isinstance(stmt, ReturnStmt):
             return [f"{pad}return {self.gen_expr(stmt.expr)};"]
         if isinstance(stmt, ExprStmt):
@@ -354,6 +425,20 @@ class CodeGen:
             return self.gen_binary(expr)
         if isinstance(expr, FieldAccess):
             return f"(({self.gen_expr(expr.obj)}).{expr.field})"
+        if isinstance(expr, StructLit):
+            decl = self.structs[expr.name]
+            by_name = dict(expr.fields)
+            if decl.fields:
+                inits = ", ".join(
+                    f".{f.name} = {self.gen_expr(by_name[f.name])}" for f in decl.fields
+                )
+            else:
+                inits = "._empty = 0"
+            return f"(KerbStruct_{expr.name}){{ {inits} }}"
+        if isinstance(expr, IndexExpr):
+            obj_type = self.infer(expr.obj)
+            assert isinstance(obj_type, SliceType) and isinstance(obj_type.elem, ScalarType)
+            return f"kerb_slice_get_{obj_type.elem.name}({self.gen_expr(expr.obj)}, {self.gen_expr(expr.index)})"
         if isinstance(expr, CallExpr):
             return self.gen_call(expr)
         raise AssertionError(f"unknown expression {expr!r}")

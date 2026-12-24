@@ -31,12 +31,24 @@ class WeightsType:
 
 
 @dataclass(frozen=True)
-class ToolResultType:
-    inner: ScalarType | TensorType | WeightsType | ToolResultType
+class SliceType:
+    elem: Type
     span: Span
 
 
-Type = ScalarType | TensorType | WeightsType | ToolResultType
+@dataclass(frozen=True)
+class StructType:
+    name: str
+    span: Span
+
+
+@dataclass(frozen=True)
+class ToolResultType:
+    inner: Type
+    span: Span
+
+
+Type = ScalarType | TensorType | WeightsType | SliceType | StructType | ToolResultType
 
 
 # Expressions
@@ -100,7 +112,33 @@ class FieldAccess:
     span: Span
 
 
-Expr = IntLit | FloatLit | BoolLit | StrLit | Ident | UnaryOp | BinaryOp | CallExpr | FieldAccess
+@dataclass(frozen=True)
+class StructLit:
+    name: str
+    fields: tuple[tuple[str, Expr], ...]
+    span: Span
+
+
+@dataclass(frozen=True)
+class IndexExpr:
+    obj: Expr
+    index: Expr
+    span: Span
+
+
+Expr = (
+    IntLit
+    | FloatLit
+    | BoolLit
+    | StrLit
+    | Ident
+    | UnaryOp
+    | BinaryOp
+    | CallExpr
+    | FieldAccess
+    | StructLit
+    | IndexExpr
+)
 
 
 # Declarations and statements
@@ -131,6 +169,22 @@ class LetStmt:
 @dataclass(frozen=True)
 class AssignStmt:
     name: str
+    value: Expr
+    span: Span
+
+
+@dataclass(frozen=True)
+class FieldAssignStmt:
+    obj_name: str
+    field: str
+    value: Expr
+    span: Span
+
+
+@dataclass(frozen=True)
+class IndexAssignStmt:
+    target: Expr
+    index: Expr
     value: Expr
     span: Span
 
@@ -174,7 +228,31 @@ class ExprStmt:
     span: Span
 
 
-Stmt = LetStmt | AssignStmt | ReturnStmt | IfStmt | WhileStmt | MatchStmt | ExprStmt
+Stmt = (
+    LetStmt
+    | AssignStmt
+    | FieldAssignStmt
+    | IndexAssignStmt
+    | ReturnStmt
+    | IfStmt
+    | WhileStmt
+    | MatchStmt
+    | ExprStmt
+)
+
+
+@dataclass(frozen=True)
+class FieldDecl:
+    name: str
+    type: Type
+    span: Span
+
+
+@dataclass(frozen=True)
+class StructDecl:
+    name: str
+    fields: tuple[FieldDecl, ...]
+    span: Span
 
 
 @dataclass(frozen=True)
@@ -191,3 +269,4 @@ class FunctionDecl:
 class Program:
     functions: tuple[FunctionDecl, ...]
     span: Span
+    structs: tuple[StructDecl, ...] = ()

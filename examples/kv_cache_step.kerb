@@ -1,0 +1,51 @@
+struct KVCache {
+    pos int
+    capacity int
+    data Slice<f32>
+}
+
+fn kv_append(cache KVCache, value f32) KVCache
+    requires cache.capacity > 0 && cache.capacity == cache.data.len
+    requires cache.pos >= 0 && cache.pos < cache.capacity
+    ensures result.capacity == cache.capacity
+    ensures result.data.len == cache.data.len
+    ensures result.pos == cache.pos + 1
+{
+    let mut next = cache
+    next.data[next.pos] = value
+    next.pos = next.pos + 1
+    return next
+}
+
+fn kv_fill(capacity int, steps int) KVCache
+    requires capacity > 0 && capacity <= 512
+    requires steps >= 0 && steps <= capacity
+    ensures result.pos == steps
+    ensures result.capacity == capacity
+    ensures result.data.len == capacity
+{
+    let mut cache = KVCache {
+        pos: 0,
+        capacity: capacity,
+        data: slice_zeros_f32(capacity),
+    }
+    while cache.pos < steps
+        invariant cache.pos >= 0 && cache.pos <= steps
+        invariant cache.capacity == capacity
+        invariant cache.data.len == capacity
+        decreases steps - cache.pos
+    {
+        cache = kv_append(cache, 1.5)
+    }
+    return cache
+}
+
+fn main() int {
+    let filled = kv_fill(8, 4)
+    if filled.pos == 4 && filled.capacity == 8 {
+        print("kv cache verified\n")
+        return 0
+    } else {
+        return 1
+    }
+}

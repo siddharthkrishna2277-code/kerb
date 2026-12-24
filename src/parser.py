@@ -9,10 +9,14 @@ from .ast_nodes import (
     Expr,
     ExprStmt,
     FieldAccess,
+    FieldAssignStmt,
+    FieldDecl,
     FloatLit,
     FunctionDecl,
     Ident,
     IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
     IntLit,
     LetStmt,
     MatchStmt,
@@ -20,8 +24,12 @@ from .ast_nodes import (
     Program,
     ReturnStmt,
     ScalarType,
+    SliceType,
     Span,
     StrLit,
+    StructDecl,
+    StructLit,
+    StructType,
     TensorType,
     ToolResultType,
     Type,
@@ -32,9 +40,8 @@ from .ast_nodes import (
 from .lexer import Token, tokenize
 
 INT64_MAX = 2**63 - 1
-FIELD_NAMES = {"rows", "cols", "size"}
 SCALAR_TOKEN_NAMES = {"INT": "int", "F32": "f32", "BOOL": "bool", "STR": "str"}
-TYPE_STARTS = set(SCALAR_TOKEN_NAMES) | {"WEIGHTS", "TENSOR", "TOOL_RESULT"}
+TYPE_STARTS = set(SCALAR_TOKEN_NAMES) | {"WEIGHTS", "TENSOR", "TOOL_RESULT", "SLICE", "IDENT"}
 
 
 class ParseError(Exception):
@@ -48,6 +55,7 @@ class Parser:
     def __init__(self, tokens: list[Token]):
         self.tokens = tokens
         self.pos = 0
+        self.allow_struct_lit = True
 
     def peek(self) -> Token:
         return self.tokens[self.pos]
@@ -84,10 +92,29 @@ class Parser:
 
     def parse_program(self) -> Program:
         start = self.peek().span
+        structs = []
         functions = []
         while not self.check("EOF"):
-            functions.append(self.parse_function_decl())
-        return Program(tuple(functions), start)
+            if self.check("STRUCT"):
+                structs.append(self.parse_struct_decl())
+            else:
+                functions.append(self.parse_function_decl())
+        return Program(tuple(functions), start, structs=tuple(structs))
+
+    def parse_struct_decl(self) -> StructDecl:
+        struct_token = self.expect("STRUCT", "'struct'")
+        name_token = self.expect("IDENT", "struct name")
+        self.expect("{", "'{'")
+        fields: list[FieldDecl] = []
+        while not self.check("}"):
+            if self.check("EOF"):
+                raise self.fail("field declaration or '}'")
+            field_token = self.expect("IDENT", "field name")
+            field_type = self.parse_type()
+            fields.append(FieldDecl(field_token.value, field_type, field_token.span))
+            self.match(",")
+        self.expect("}", "'}'")
+        return StructDecl(name_token.value, tuple(fields), struct_token.span)
 
     def parse_function_decl(self) -> FunctionDecl:
         fn_token = self.expect("FN", "'fn'")
@@ -118,10 +145,18 @@ class Parser:
         param_type = self.parse_type()
         return Param(name_token.value, param_type, name_token.span)
 
+    def parse_header_expr(self) -> Expr:
+        outer = self.allow_struct_lit
+        self.allow_struct_lit = False
+        try:
+            return self.parse_expr()
+        finally:
+            self.allow_struct_lit = outer
+
     def parse_contract_clause(self) -> ContractClause:
         keyword = self.advance()
         kind = keyword.value
-        expr = self.parse_expr()
+        expr = self.parse_header_expr()
         return ContractClause(kind, expr, keyword.span)
 
     def parse_type(self) -> Type:
@@ -132,6 +167,12 @@ class Parser:
         if token.kind == "WEIGHTS":
             self.advance()
             return WeightsType(token.span)
+        if token.kind == "SLICE":
+            self.advance()
+            self.expect("<", "'<'")
+            elem = self.parse_type()
+            self.expect(">", "'>'")
+            return SliceType(elem, token.span)
         if token.kind == "TENSOR":
             self.advance()
             self.expect("<", "'<'")
@@ -150,6 +191,9 @@ class Parser:
             inner = self.parse_type()
             self.expect(">", "'>'")
             return ToolResultType(inner, token.span)
+        if token.kind == "IDENT":
+            self.advance()
+            return StructType(token.value, token.span)
         raise self.fail("type")
 
     def parse_dtype(self) -> str:
@@ -198,10 +242,21 @@ class Parser:
             return self.parse_match_stmt()
         expr = self.parse_expr()
         if self.match("="):
-            if not isinstance(expr, Ident) or expr.name == "result":
-                raise ParseError(expr.span, "assignment target must be a variable identifier")
             value = self.parse_expr()
-            return AssignStmt(expr.name, value, expr.span)
+            if isinstance(expr, Ident):
+                if expr.name == "result":
+                    raise ParseError(expr.span, "assignment target must be a variable identifier")
+                return AssignStmt(expr.name, value, expr.span)
+            if isinstance(expr, FieldAccess) and isinstance(expr.obj, Ident):
+                if expr.obj.name == "result":
+                    raise ParseError(expr.span, "cannot assign to field of 'result'")
+                return FieldAssignStmt(expr.obj.name, expr.field, value, expr.span)
+            if isinstance(expr, IndexExpr) and (
+                isinstance(expr.obj, Ident)
+                or (isinstance(expr.obj, FieldAccess) and isinstance(expr.obj.obj, Ident))
+            ):
+                return IndexAssignStmt(expr.obj, expr.index, value, expr.span)
+            raise ParseError(expr.span, "assignment target must be a variable, field, or slice element")
         return ExprStmt(expr, expr.span)
 
     def parse_let_stmt(self) -> LetStmt:
@@ -215,20 +270,20 @@ class Parser:
 
     def parse_while_stmt(self) -> WhileStmt:
         while_token = self.expect("WHILE", "'while'")
-        cond = self.parse_expr()
+        cond = self.parse_header_expr()
         if not self.check("INVARIANT"):
             raise self.fail("at least one 'invariant' clause in 'while' loop")
         invariants: list[Expr] = []
         while self.match("INVARIANT"):
-            invariants.append(self.parse_expr())
+            invariants.append(self.parse_header_expr())
         self.expect("DECREASES", "'decreases' clause in 'while' loop")
-        decreases = self.parse_expr()
+        decreases = self.parse_header_expr()
         body = self.parse_block()
         return WhileStmt(cond, tuple(invariants), decreases, tuple(body), while_token.span)
 
     def parse_if_stmt(self) -> IfStmt:
         if_token = self.expect("IF", "'if'")
-        cond = self.parse_expr()
+        cond = self.parse_header_expr()
         then_body = self.parse_block()
         else_body = None
         if self.match("ELSE"):
@@ -240,7 +295,7 @@ class Parser:
 
     def parse_match_stmt(self) -> MatchStmt:
         match_token = self.expect("MATCH", "'match'")
-        expr = self.parse_expr()
+        expr = self.parse_header_expr()
         self.expect("{", "'{'")
         self.expect("OK", "'ok'")
         self.expect("(", "'('")
@@ -308,20 +363,36 @@ class Parser:
             if self.check("."):
                 self.advance()
                 field_token = self.peek()
-                if field_token.kind != "IDENT" or field_token.value not in FIELD_NAMES:
-                    raise self.fail("field ('rows', 'cols', or 'size')", field_token)
+                if field_token.kind != "IDENT":
+                    raise self.fail("field name", field_token)
                 self.advance()
                 expr = FieldAccess(expr, field_token.value, expr.span)
                 continue
+            if self.check("["):
+                self.advance()
+                outer = self.allow_struct_lit
+                self.allow_struct_lit = True
+                try:
+                    index = self.parse_expr()
+                finally:
+                    self.allow_struct_lit = outer
+                self.expect("]", "']'")
+                expr = IndexExpr(expr, index, expr.span)
+                continue
             if self.check("("):
                 if not isinstance(expr, Ident):
-                    raise self.fail("'.rows', '.cols', or '.size'")
+                    raise self.fail("field name or '['")
                 self.advance()
+                outer = self.allow_struct_lit
+                self.allow_struct_lit = True
                 args: list[Expr] = []
-                if not self.check(")"):
-                    args.append(self.parse_expr())
-                    while self.match(","):
+                try:
+                    if not self.check(")"):
                         args.append(self.parse_expr())
+                        while self.match(","):
+                            args.append(self.parse_expr())
+                finally:
+                    self.allow_struct_lit = outer
                 self.expect(")", "')'")
                 expr = CallExpr(expr.name, tuple(args), expr.span)
                 continue
@@ -358,13 +429,36 @@ class Parser:
             return Ident("result", token.span)
         if token.kind == "IDENT":
             self.advance()
+            if self.allow_struct_lit and self.check("{"):
+                return self.parse_struct_lit(token)
             return Ident(token.value, token.span)
         if token.kind == "(":
             self.advance()
-            expr = self.parse_expr()
+            outer = self.allow_struct_lit
+            self.allow_struct_lit = True
+            try:
+                expr = self.parse_expr()
+            finally:
+                self.allow_struct_lit = outer
             self.expect(")", "')'")
             return expr
         raise self.fail("expression")
+
+    def parse_struct_lit(self, name_token: Token) -> StructLit:
+        self.expect("{", "'{'")
+        fields: list[tuple[str, Expr]] = []
+        if not self.check("}"):
+            while True:
+                field_tok = self.expect("IDENT", "field name in struct literal")
+                self.expect(":", "':'")
+                val = self.parse_expr()
+                fields.append((field_tok.value, val))
+                if not self.match(","):
+                    break
+                if self.check("}"):
+                    break
+        self.expect("}", "'}'")
+        return StructLit(name_token.value, tuple(fields), name_token.span)
 
 
 def parse(source: str, filename: str = "<input>") -> Program:

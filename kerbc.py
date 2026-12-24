@@ -13,7 +13,7 @@ from src.parser import ParseError, parse_file
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 _PIPELINE_ERRORS = (LexError, ParseError, TypeCheckError, VerificationError, OSError)
 

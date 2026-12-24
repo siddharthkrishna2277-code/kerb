@@ -233,11 +233,40 @@ static void test_sandbox_predicates(void) {
     CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf x\nid")));
 }
 
+static void test_slices(void) {
+    KerbSlice si = kerb_slice_zeros_int(4);
+    CHECK(si.id >= 0);
+    CHECK(si.len == 4);
+    CHECK(kerb_slice_get_int(si, 0) == 0);
+    kerb_slice_set_int(si, 2, 42);
+    CHECK(kerb_slice_get_int(si, 2) == 42);
+    CHECK(kerb_slice_get_int(si, -1) == 0);
+    CHECK(kerb_slice_get_int(si, 4) == 0);
+
+    KerbSlice sf = kerb_slice_zeros_f32(3);
+    CHECK(sf.id >= 0 && sf.len == 3);
+    CHECK(close_to(kerb_slice_get_f32(sf, 1), 0.0f));
+    kerb_slice_set_f32(sf, 1, 2.5f);
+    CHECK(close_to(kerb_slice_get_f32(sf, 1), 2.5f));
+
+    KerbSlice sb = kerb_slice_zeros_bool(2);
+    CHECK(sb.id >= 0 && sb.len == 2);
+    CHECK(!kerb_slice_get_bool(sb, 0));
+    kerb_slice_set_bool(sb, 0, true);
+    CHECK(kerb_slice_get_bool(sb, 0));
+
+    KerbSlice empty = kerb_slice_zeros_int(0);
+    CHECK(empty.id >= 0 && empty.len == 0);
+    KerbSlice bad = kerb_slice_zeros_int(-1);
+    CHECK(bad.id == -1 && bad.len == 0);
+}
+
 int main(void) {
     test_weights();
     test_tensor_math();
     test_tools();
     test_sandbox_predicates();
+    test_slices();
     if (failures != 0) {
         fprintf(stderr, "test_kernels: %d failure(s)\n", failures);
         return 1;

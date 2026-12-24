@@ -12,19 +12,26 @@ from .ast_nodes import (
     Expr,
     ExprStmt,
     FieldAccess,
+    FieldAssignStmt,
     FloatLit,
     FunctionDecl,
     Ident,
     IfStmt,
+    IndexAssignStmt,
+    IndexExpr,
     IntLit,
     LetStmt,
     MatchStmt,
     Program,
     ReturnStmt,
     ScalarType,
+    SliceType,
     Span,
     Stmt,
     StrLit,
+    StructDecl,
+    StructLit,
+    StructType,
     TensorType,
     ToolResultType,
     Type,
@@ -79,6 +86,11 @@ def expr_to_string(expr: Expr) -> str:
         return f"{expr.name}({', '.join(expr_to_string(arg) for arg in expr.args)})"
     if isinstance(expr, FieldAccess):
         return f"{expr_to_string(expr.obj)}.{expr.field}"
+    if isinstance(expr, StructLit):
+        inner = ", ".join(f"{k}: {expr_to_string(v)}" for k, v in expr.fields)
+        return f"{expr.name} {{ {inner} }}"
+    if isinstance(expr, IndexExpr):
+        return f"{expr_to_string(expr.obj)}[{expr_to_string(expr.index)}]"
     raise AssertionError(f"unknown expression {expr!r}")
 
 
@@ -115,12 +127,37 @@ class SymTensor:
 
 
 @dataclass(frozen=True)
+class SymSlice:
+    elem_type: str
+    length: z3.ArithRef
+    array: z3.ArrayRef
+
+
+@dataclass(frozen=True)
+class SymStruct:
+    type_name: str
+    fields: tuple[tuple[str, "Sym"], ...]
+
+    def get_field(self, name: str) -> "Sym":
+        for fname, sym in self.fields:
+            if fname == name:
+                return sym
+        raise AssertionError(f"missing field {name} on {self.type_name}")
+
+    def with_field(self, name: str, value: "Sym") -> "SymStruct":
+        return SymStruct(
+            self.type_name,
+            tuple((fname, value if fname == name else sym) for fname, sym in self.fields),
+        )
+
+
+@dataclass(frozen=True)
 class SymToolResult:
     ok: "Sym"
     err: SymStr
 
 
-Sym = SymInt | SymBool | SymFloat | SymStr | SymWeights | SymTensor | SymToolResult
+Sym = SymInt | SymBool | SymFloat | SymStr | SymWeights | SymTensor | SymSlice | SymStruct | SymToolResult
 
 
 def _abs_expr(value):
@@ -139,6 +176,7 @@ class Verifier:
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         for function in program.functions:
             self.functions[function.name] = function
+        self.structs: dict[str, StructDecl] = {s.name: s for s in program.structs}
         self.solver: z3.Solver | None = None
         self.env: list[dict[str, Sym]] = []
         self.display_vars: list[tuple[z3.ExprRef, str]] = []
@@ -254,6 +292,21 @@ class Verifier:
                 self.register_display(rows, f"{prefix}.rows")
                 self.register_display(cols, f"{prefix}.cols")
             return SymTensor(rows, cols)
+        if isinstance(type_, SliceType):
+            length = self.fresh_int(f"{prefix}.len")
+            self.solver.add(length >= 0)
+            if register:
+                self.register_display(length, f"{prefix}.len")
+            elem_name = type_.elem.name  # type: ignore[union-attr]
+            sort = {"int": z3.IntSort(), "f32": z3.RealSort(), "bool": z3.BoolSort()}[elem_name]
+            return SymSlice(elem_name, length, z3.Array(f"{prefix}.arr", z3.IntSort(), sort))
+        if isinstance(type_, StructType):
+            decl = self.structs[type_.name]
+            fields = tuple(
+                (f.name, self.fresh_sym(f.type, f"{prefix}.{f.name}", register))
+                for f in decl.fields
+            )
+            return SymStruct(type_.name, fields)
         if isinstance(type_, ToolResultType):
             ok = self.fresh_sym(type_.inner, f"{prefix}.ok", register)
             err_length = self.fresh_int(f"{prefix}.err.length")
@@ -303,6 +356,26 @@ class Verifier:
                 self.register_display(rows, f"{register_name}.rows")
                 self.register_display(cols, f"{register_name}.cols")
             return SymTensor(rows, cols)
+        if isinstance(sym, SymSlice):
+            length = self.fresh_int(f"{prefix}.len")
+            self.solver.add(length >= 0)
+            if register_name is not None:
+                self.register_display(length, f"{register_name}.len")
+            sort = {"int": z3.IntSort(), "f32": z3.RealSort(), "bool": z3.BoolSort()}[sym.elem_type]
+            return SymSlice(sym.elem_type, length, z3.Array(f"{prefix}.arr", z3.IntSort(), sort))
+        if isinstance(sym, SymStruct):
+            fields = tuple(
+                (
+                    fname,
+                    self.fresh_sym_like(
+                        fsym,
+                        f"{prefix}.{fname}",
+                        f"{register_name}.{fname}" if register_name else None,
+                    ),
+                )
+                for fname, fsym in sym.fields
+            )
+            return SymStruct(sym.type_name, fields)
         if isinstance(sym, SymToolResult):
             ok = self.fresh_sym_like(sym.ok, f"{prefix}.ok", f"{register_name}.ok" if register_name else None)
             err = self.fresh_sym_like(sym.err, f"{prefix}.err", f"{register_name}.err" if register_name else None)
@@ -333,6 +406,22 @@ class Verifier:
             return SymTensor(
                 z3.If(cond, then_sym.rows, else_sym.rows),
                 z3.If(cond, then_sym.cols, else_sym.cols),
+            )
+        if isinstance(then_sym, SymSlice):
+            assert isinstance(else_sym, SymSlice)
+            return SymSlice(
+                then_sym.elem_type,
+                z3.If(cond, then_sym.length, else_sym.length),
+                z3.If(cond, then_sym.array, else_sym.array),
+            )
+        if isinstance(then_sym, SymStruct):
+            assert isinstance(else_sym, SymStruct)
+            return SymStruct(
+                then_sym.type_name,
+                tuple(
+                    (fname, self.ite_sym(cond, ts, es))
+                    for (fname, ts), (_, es) in zip(then_sym.fields, else_sym.fields)
+                ),
             )
         if isinstance(then_sym, SymToolResult):
             assert isinstance(else_sym, SymToolResult)
@@ -443,7 +532,7 @@ class Verifier:
                 rows = dim_expr(param.type.dims[0], f"{param.name}.rows")
                 cols = dim_expr(param.type.dims[1], f"{param.name}.cols")
                 syms[param.name] = SymTensor(rows, cols)
-            elif isinstance(param.type, ToolResultType):
+            elif isinstance(param.type, (ToolResultType, SliceType, StructType)):
                 syms[param.name] = self.fresh_sym(param.type, param.name, register=True)
 
         def collect_vars(sym: Sym):
@@ -453,6 +542,13 @@ class Verifier:
                 return [sym.length]
             if isinstance(sym, SymWeights):
                 return [sym.size]
+            if isinstance(sym, SymSlice):
+                return [sym.length]
+            if isinstance(sym, SymStruct):
+                out = []
+                for _, fsym in sym.fields:
+                    out.extend(collect_vars(fsym))
+                return out
             if isinstance(sym, SymToolResult):
                 return collect_vars(sym.ok) + collect_vars(sym.err)
             return [sym.value]
@@ -531,6 +627,13 @@ class Verifier:
             elif isinstance(stmt, AssignStmt):
                 if stmt.name in outer_names and stmt.name not in locals_here:
                     assigned.add(stmt.name)
+            elif isinstance(stmt, FieldAssignStmt):
+                if stmt.obj_name in outer_names and stmt.obj_name not in locals_here:
+                    assigned.add(stmt.obj_name)
+            elif isinstance(stmt, IndexAssignStmt):
+                root = stmt.target.name if isinstance(stmt.target, Ident) else stmt.target.obj.name
+                if root in outer_names and root not in locals_here:
+                    assigned.add(root)
             elif isinstance(stmt, IfStmt):
                 assigned |= self._assigned_vars(stmt.then_body, outer_names, locals_here)
                 if isinstance(stmt.else_body, IfStmt):
@@ -566,6 +669,50 @@ class Verifier:
                     scope[stmt.name] = value_sym
                     return
             raise AssertionError(f"unbound identifier {stmt.name} in assign")
+        elif isinstance(stmt, FieldAssignStmt):
+            value_sym = self.eval_expr(stmt.value)
+            for scope in reversed(self.env):
+                if stmt.obj_name in scope:
+                    cur = scope[stmt.obj_name]
+                    assert isinstance(cur, SymStruct)
+                    scope[stmt.obj_name] = cur.with_field(stmt.field, value_sym)
+                    return
+            raise AssertionError(f"unbound identifier {stmt.obj_name} in field assign")
+        elif isinstance(stmt, IndexAssignStmt):
+            idx_sym = self.eval_expr(stmt.index)
+            assert isinstance(idx_sym, SymInt)
+            val_sym = self.eval_expr(stmt.value)
+            if isinstance(stmt.target, Ident):
+                root_name = stmt.target.name
+                field_name = None
+            else:
+                assert isinstance(stmt.target, FieldAccess) and isinstance(stmt.target.obj, Ident)
+                root_name = stmt.target.obj.name
+                field_name = stmt.target.field
+            for scope in reversed(self.env):
+                if root_name in scope:
+                    root_sym = scope[root_name]
+                    if field_name is not None:
+                        assert isinstance(root_sym, SymStruct)
+                        sl = root_sym.get_field(field_name)
+                    else:
+                        sl = root_sym
+                    assert isinstance(sl, SymSlice)
+                    if self.check_obligations:
+                        self.prove_unsat(
+                            z3.Or(idx_sym.value < 0, idx_sym.value >= sl.length),
+                            stmt.span,
+                            f"slice index out of bounds in {expr_to_string(stmt.target)}[{expr_to_string(stmt.index)}]",
+                        )
+                    new_arr = z3.Store(sl.array, idx_sym.value, val_sym.value)  # type: ignore[union-attr]
+                    new_sl = SymSlice(sl.elem_type, sl.length, new_arr)
+                    if field_name is not None:
+                        assert isinstance(root_sym, SymStruct)
+                        scope[root_name] = root_sym.with_field(field_name, new_sl)
+                    else:
+                        scope[root_name] = new_sl
+                    return
+            raise AssertionError(f"unbound identifier {root_name} in index assign")
         elif isinstance(stmt, ReturnStmt):
             self.check_return(stmt)
         elif isinstance(stmt, ExprStmt):
@@ -774,7 +921,32 @@ class Verifier:
                 return SymInt(obj.rows if expr.field == "rows" else obj.cols)
             if isinstance(obj, SymWeights):
                 return SymInt(obj.size)
+            if isinstance(obj, SymSlice):
+                return SymInt(obj.length)
+            if isinstance(obj, SymStruct):
+                return obj.get_field(expr.field)
             raise AssertionError(f"field access on {obj!r}")
+        if isinstance(expr, StructLit):
+            val_by_name = {fname: self.eval_expr(fexpr) for fname, fexpr in expr.fields}
+            decl = self.structs[expr.name]
+            return SymStruct(expr.name, tuple((f.name, val_by_name[f.name]) for f in decl.fields))
+        if isinstance(expr, IndexExpr):
+            obj = self.eval_expr(expr.obj)
+            idx = self.eval_expr(expr.index)
+            assert isinstance(obj, SymSlice) and isinstance(idx, SymInt)
+            if self.check_obligations:
+                self.prove_unsat(
+                    z3.Or(idx.value < 0, idx.value >= obj.length),
+                    expr.span,
+                    f"slice index out of bounds in {expr_to_string(expr)}",
+                )
+            raw = z3.Select(obj.array, idx.value)
+            if obj.elem_type == "int":
+                self.solver.add(raw >= INT64_MIN, raw <= INT64_MAX)
+                return SymInt(raw)
+            if obj.elem_type == "f32":
+                return SymFloat(raw)
+            return SymBool(raw)
         if isinstance(expr, CallExpr):
             return self.eval_call(expr)
         raise AssertionError(f"unknown expression {expr!r}")
@@ -897,6 +1069,15 @@ class Verifier:
                 expr_to_string(clause.expr) for clause in requires
             )
             self.prove_unsat(z3.Not(z3.And(translated)), expr.span, description)
+
+        if expr.name in ("slice_zeros_int", "slice_zeros_f32", "slice_zeros_bool"):
+            n_sym = arg_syms[0]
+            assert isinstance(n_sym, SymInt)
+            if expr.name == "slice_zeros_int":
+                return SymSlice("int", n_sym.value, z3.K(z3.IntSort(), z3.IntVal(0)))
+            if expr.name == "slice_zeros_f32":
+                return SymSlice("f32", n_sym.value, z3.K(z3.IntSort(), z3.RealVal("0.0")))
+            return SymSlice("bool", n_sym.value, z3.K(z3.IntSort(), z3.BoolVal(False)))
 
         result_sym = self.next_fresh_sym(decl.return_type, expr.name)
         ensures = [c for c in decl.contracts if c.kind == "ensures"]

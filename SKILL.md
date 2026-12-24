@@ -1,8 +1,10 @@
 # Kerb — Agent Skill Guide
 
-Kerb (`.kerb`) is a Go-derived, statically typed language for AI systems and
-coding agents with a **verify-before-build** pipeline. Treat the contracts as
-the program: if Z3 cannot prove them, nothing is compiled.
+Kerb (`.kerb`) is a fast, auditable, Go-derived, statically typed language
+built for AI-assisted software development (any project) — with first-class AI
+model (`Tensor`/`Weights`) and coding-agent sandbox primitives — and a
+**verify-before-build** pipeline. Treat the contracts as the program: if Z3
+cannot prove them, nothing is compiled.
 
 ## The pipeline (fail-closed, in order)
 
@@ -35,7 +37,7 @@ kerbc check --json <file.kerb>                   # single JSON object on stdout
 kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
 kerbc run <file.kerb>                            # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 1.2.0
+kerbc --version                                  # kerbc 1.3.0
 ```
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
@@ -46,8 +48,9 @@ Parse JSON instead of scraping stderr in automation.
 ## Writing contracts
 
 - `requires` = caller obligations; `ensures` may use `result`. Contracts are
-  pure: arithmetic, comparisons, field access (`.rows`/`.cols`/`.size`),
-  `str_len`, `path_safe`, `cmd_allowed` — no I/O calls.
+  pure: arithmetic, comparisons, field access (`.rows`/`.cols`/`.size`/`.len`
+  and struct fields `s.field`), `str_len`, `path_safe`, `cmd_allowed` — no I/O
+  calls or `s[i]` indexing.
 - Prove call sites by carrying the callee's `requires` in your own
   `requires`, or by guarding with `if path_safe(root, target) { ... }` /
   `if cmd_allowed(prefix, cmd) { ... }`. Unguarded sandboxed calls fail at
@@ -83,6 +86,20 @@ Parse JSON instead of scraping stderr in automation.
 - If a loop fails Stage 3: check if an `invariant` is missing a bound needed
   for the body (base-case vs inductive counter-example) or if a branch fails to
   strictly reduce `decreases`. Never drop invariants to bypass verification.
+
+## User-defined `struct`s & verified `Slice<T>` (v1.3)
+
+- Define product types with `struct Name { field1 Type1 ... }` and construct
+  values with `Name { field1: expr1, ... }`.
+- Create zero-initialized slices with `slice_zeros_int(n)`,
+  `slice_zeros_f32(n)`, or `slice_zeros_bool(n)` (requires `n >= 0`, ensures
+  `result.len == n`).
+- Every `s[idx]` read or `s[idx] = val` write generates a mandatory Stage 3
+  bounds obligation `0 <= idx && idx < s.len`. Prove it with `requires`,
+  `if idx >= 0 && idx < s.len`, or `while` `invariant`s.
+- Mutating struct fields (`x.field = val`) or slice elements (`s[i] = val`,
+  `x.slice[i] = val`) requires `x`/`s` to be declared with `let mut`. Parameters
+  and plain `let` bindings are immutable (fails at Stage 2).
 
 ## Fixing counter-examples (do not weaken)
 

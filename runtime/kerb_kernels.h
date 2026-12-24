@@ -25,6 +25,11 @@ typedef struct {
 } KerbTensor;
 
 typedef struct {
+    int64_t id;
+    int64_t len;
+} KerbSlice;
+
+typedef struct {
     bool is_ok;
     KerbWeights value;
     KerbStr err;
@@ -122,5 +127,16 @@ bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd);
  * while loops so Stage 6 (angr) can identify loop headers/exits and
  * force stack-homed live variables without -O3 unrolling. */
 void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t count);
+
+/* Verified slices: zero-initialized constructors and bounds-safe accessors. */
+KerbSlice kerb_slice_zeros_int(int64_t n);
+KerbSlice kerb_slice_zeros_f32(int64_t n);
+KerbSlice kerb_slice_zeros_bool(int64_t n);
+int64_t kerb_slice_get_int(KerbSlice s, int64_t idx);
+void kerb_slice_set_int(KerbSlice s, int64_t idx, int64_t val);
+float kerb_slice_get_f32(KerbSlice s, int64_t idx);
+void kerb_slice_set_f32(KerbSlice s, int64_t idx, float val);
+bool kerb_slice_get_bool(KerbSlice s, int64_t idx);
+void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val);
 
 #endif

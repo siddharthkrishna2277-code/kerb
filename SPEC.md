@@ -1,8 +1,8 @@
-# Kerb (`.kerb`) — v1.2 Language Specification
+# Kerb (`.kerb`) — v1.3 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Kerb v1.2**.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v1.3** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
 Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
 
@@ -19,11 +19,11 @@ Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`par
 ### 2.2 Reserved Keywords
 
 ```text
-fn       let      mut      if       else     while
+fn       struct   let      mut      if       else     while
 invariant decreases return requires ensures  result
 true     false    match    ok       err
 int      f32      bool     str
-Tensor   Weights  ToolResult
+Tensor   Weights  ToolResult Slice
 ```
 
 ### 2.3 Literals & Identifiers
@@ -36,7 +36,7 @@ Tensor   Weights  ToolResult
 
 ### 2.4 Operators & Precedence (Highest to Lowest)
 
-1. **Postfix / Access:** `f(args...)`, `x.rows`, `x.cols`, `w.size`
+1. **Postfix / Access:** `f(args...)`, `x.rows`, `x.cols`, `w.size`, `s.len`, `x.field`, `s[idx]`
 2. **Unary:** `!`, `-`
 3. **Multiplicative:** `*`, `/`, `%`
 4. **Additive:** `+`, `-`
@@ -50,7 +50,10 @@ Tensor   Weights  ToolResult
 ## 3. Formal Grammar (EBNF)
 
 ```ebnf
-Program        ::= { FunctionDecl }
+Program        ::= { StructDecl | FunctionDecl }
+
+StructDecl     ::= "struct" Ident "{" { FieldDecl } "}"
+FieldDecl      ::= Ident Type
 
 FunctionDecl   ::= "fn" Ident "(" [ ParamList ] ")" Type
                    { ContractClause }
@@ -66,9 +69,12 @@ Type           ::= "int"
                  | "bool"
                  | "str"
                  | "Weights"
+                 | "Slice" "<" SliceElem ">"
                  | "Tensor" "<" DType "," "[" DimList "]" ">"
                  | "ToolResult" "<" Type ">"
+                 | Ident
 
+SliceElem      ::= "int" | "f32" | "bool"
 DType          ::= "f32" | "i8" | "q4"
 DimList        ::= DimExpr { "," DimExpr }
 DimExpr        ::= Ident | IntLit
@@ -77,6 +83,8 @@ Block          ::= "{" { Stmt } "}"
 
 Stmt           ::= LetStmt
                  | AssignStmt
+                 | FieldAssignStmt
+                 | IndexAssignStmt
                  | ReturnStmt
                  | IfStmt
                  | WhileStmt
@@ -85,6 +93,8 @@ Stmt           ::= LetStmt
 
 LetStmt        ::= "let" [ "mut" ] Ident [ Type ] "=" Expr
 AssignStmt     ::= Ident "=" Expr
+FieldAssignStmt::= Ident "." Ident "=" Expr
+IndexAssignStmt::= ( Ident | Ident "." Ident ) "[" Expr "]" "=" Expr
 ReturnStmt     ::= "return" Expr
 IfStmt         ::= "if" Expr Block [ "else" ( IfStmt | Block ) ]
 WhileStmt      ::= "while" Expr
@@ -96,6 +106,10 @@ MatchStmt      ::= "match" Expr "{"
                      "err" "(" Ident ")" "=>" Block
                    "}"
 ExprStmt       ::= Expr
+
+StructLit      ::= Ident "{" [ FieldInit { "," FieldInit } [ "," ] ] "}"
+FieldInit      ::= Ident ":" Expr
+IndexExpr      ::= Expr "[" Expr "]"
 ```
 
 ---
@@ -106,8 +120,8 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
 
 **Mutability rules (Stage 2):**
 
-* Function parameters, plain `let` bindings, and `match` arm bindings (`ok(v)` / `err(e)`) are **immutable**. Reassigning any immutable binding (`x = expr`) is a Stage 2 typecheck error.
-* Only locals declared with `let mut` may be reassigned via `AssignStmt` (`x = expr`).
+* Function parameters, plain `let` bindings, and `match` arm bindings (`ok(v)` / `err(e)`) are **immutable**. Reassigning any immutable binding (`x = expr`), mutating a field of an immutable binding (`x.field = expr`), or mutating an element of an immutable binding (`s[i] = expr` or `x.slice[i] = expr`) is a Stage 2 typecheck error.
+* Only locals declared with `let mut` may be reassigned (`x = expr`), have fields mutated (`x.field = expr`), or have slice elements mutated (`s[i] = expr`, `x.slice[i] = expr`).
 * The assigned expression must have exact type equality (`types_equal`) with the variable's declared or inferred type. If a `let mut` variable holds an unhandled `ToolResult<T>`, it must be unwrapped or passed onward before being overwritten.
 * Every `while` loop must have a `bool` condition, at least one pure `bool` `invariant` clause, and one pure `int` `decreases` clause. Stage 2 exhaustive-return checking never assumes a `while` body executes, so a `return` inside a `while` loop alone does not satisfy the function's return requirement.
 
@@ -141,6 +155,20 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
   * Must be explicitly unwrapped using `match`—unhandled errors are a compile-time error.
   * C99 mapping: a tagged struct, e.g. `typedef struct { bool is_ok; T value; KerbStr err; } KerbToolResult_T;`, matched by the generated `if (res.is_ok) { ... } else { ... }`.
 
+### 4.3 User-Defined `struct`s & Z3-Verified `Slice<T>`
+
+* **`struct Name { field1 Type1 ... }`**
+  * Product type with named, statically typed fields (no methods, no inheritance, no cyclic self-inclusion).
+  * Constructed via `Name { field1: expr1, ... }` (all fields required, exact types).
+  * Pure field reads (`s.field`) are permitted in expressions and contracts (`requires`/`ensures`/`invariant`/`decreases`). Field mutation (`s.field = expr`) requires `s` to be declared with `let mut`.
+  * Z3 mapping: `SymStruct(type_name, fields)` preserving all per-field invariants and `int64_t` bounds.
+  * C99 mapping: `typedef struct { ... } KerbStruct_<Name>;` emitted in dependency order; passed/returned in Stage 6 per System V AMD64 ABI (`<= 16` bytes in GP/SSE registers; `> 16` bytes as `MEMORY`-class stack contents + `sret` pointer).
+* **`Slice<T>` (`T` in `{int, f32, bool}`)**
+  * Bounds-checked, zero-initialized dynamic-length array handle with `.len` (`int`, implicitly `>= 0`).
+  * Indexing `s[idx]` (read) and `s[idx] = val` (write; requires `let mut` root binding) are checked at compile time in Stage 3 with an automatic obligation `0 <= idx && idx < s.len` (plus `int64_t` overflow safety on `idx` and `val`). Out-of-bounds access fails at Stage 3 with a concrete counter-example.
+  * Z3 mapping: `SymSlice(elem_type, len: z3.Int, arr: z3.Array)` with `z3.Select(arr, idx)` for reads and `z3.Store(arr, idx, val)` for writes (`z3.K(IntSort(), zero)` for `slice_zeros_*`).
+  * C99 mapping: `KerbSlice { int64_t id; int64_t len; }` backed by the slice arena in `runtime/kerb_kernels.c` (`kerb_slice_zeros_*`, `kerb_slice_get_*`, `kerb_slice_set_*`).
+
 ---
 
 ## 5. Contract & Verification Semantics
@@ -150,7 +178,7 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
 * A function may have zero or more `requires` clauses (logically conjoined with `&&`).
 * A function may have zero or more `ensures` clauses (logically conjoined with `&&`).
 * Inside `ensures`, the reserved identifier `result` refers to the function's return value.
-* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `path_safe`, `cmd_allowed`, `.rows`, `.cols`, `.size`) are permitted inside `requires` and `ensures`.
+* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `path_safe`, `cmd_allowed`, `.rows`, `.cols`, `.size`, `.len`, and struct field access `s.field`) are permitted inside `requires`, `ensures`, `invariant`, and `decreases`. Slice indexing `s[i]` is not permitted inside contract clauses.
 
 ### 5.2 Modular Verification Obligations
 
@@ -160,10 +188,11 @@ For every function `f`:
 2. **Return Obligation:** On every return path of `f`, Z3 must prove that `f`'s `requires` + path conditions + called functions' `ensures` imply `f`'s `ensures`.
 3. **Division Safety:** For any `/` or `%` expression `a / b`, Z3 automatically enforces an implicit obligation `b != 0`.
 4. **Overflow Safety:** For every arithmetic operation, Z3 must prove the result stays within the `int64_t` range `[-2^63, 2^63 - 1]` (Section 4.1), including derived byte counts such as `rows * cols * 4` and the `INT64_MIN / -1` corner case.
-5. **Loop Verification (Hoare-Logic Induction & Termination):** For every `while cond invariant inv_1 ... decreases dec { body }`:
+5. **Slice Bounds Safety:** On every `s[idx]` read or `s[idx] = val` write, Z3 automatically enforces `0 <= idx && idx < s.len`.
+6. **Loop Verification (Hoare-Logic Induction & Termination):** For every `while cond invariant inv_1 ... decreases dec { body }`:
    * **Base case:** Z3 proves every `invariant` holds on loop entry under current path conditions.
-   * **Havoc:** All `let mut` variables assigned anywhere inside `body` are replaced with fresh symbolic Z3 values obeying their type axioms (`int64_t` bounds, `rows > 0 && cols > 0`, `w.size >= 0`, `s.len >= 0` with fresh `sym_id`).
-   * **Inductive step & termination:** Assuming `And(invariants)` and `cond`, Z3 proves `old_dec >= 0`, symbolically executes `body` (enforcing all call-site `requires`, division safety, overflow safety, and `f.ensures` on any early `return` inside `body`, with `z3.If` merging across `if`/`match` branches), and on every non-returning path reaching the end of `body` proves `And(invariants)` and `0 <= new_dec < old_dec`.
+   * **Havoc:** All `let mut` variables assigned anywhere inside `body` (including via `s.field = ...` or `s[i] = ...`) are replaced with fresh symbolic Z3 values obeying their type axioms (`int64_t` bounds, `rows > 0 && cols > 0`, `w.size >= 0`, `s.len >= 0` with fresh `sym_id`, `Slice` `len >= 0` + fresh `z3.Array`, and recursive `SymStruct` field axioms).
+   * **Inductive step & termination:** Assuming `And(invariants)` and `cond`, Z3 proves `old_dec >= 0`, symbolically executes `body` (enforcing all call-site `requires`, slice bounds, division safety, overflow safety, and `f.ensures` on any early `return` inside `body`, with `z3.If` merging across `if`/`match` branches), and on every non-returning path reaching the end of `body` proves `And(invariants)` and `0 <= new_dec < old_dec`.
    * **Post-loop state:** Modified variables are havoced again and Z3 assumes `And(invariants) && !cond` for statements after the loop.
 
 ### 5.3 Hard Build Gates (Z3 → C99 → `angr`)
@@ -178,7 +207,7 @@ The build has three fail-closed gates; no binary survives a failure at any of th
 
 **Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile `runtime/kerb_kernels.c` (Plane B) with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c` and the generated C99 (Plane A) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`, then link both object files with `-lm`. Any diagnostic fails the build and no binary is promoted.
 
-**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. For functions containing `while` loops, Stage 4 emits lightweight cut-point calls (`kerb_loop_cutpoint`) at loop headers, body entries, and exits, allowing Stage 6 to verify loops inductively (base case, havoc + invariant assumption, step invariant + `0 <= new_dec < old_dec`, and post-loop `invariant && !cond`) without path explosion. If the machine code violates an `ensures` or loop obligation, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered. Two implementation rules make Stage 6 possible: Stage 4 marks every generated Kerb function (except C `main`) with `__attribute__((noinline, used))` so optimization passes cannot inline functions or emit `.constprop`/`.isra` clones that would break symbol lookup; and Stage 6 sets up entry states per the System V AMD64 ABI — MEMORY-class structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`) are passed by stack contents and returned via a hidden `sret` pointer, while symbolic `KerbStr` data pointers are backed by concrete zeroed scratch memory so string arguments never fault on unconstrained pointers.
+**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. For functions containing `while` loops, Stage 4 emits lightweight cut-point calls (`kerb_loop_cutpoint`) at loop headers, body entries, and exits, allowing Stage 6 to verify loops inductively (base case, havoc + invariant assumption, step invariant + `0 <= new_dec < old_dec`, and post-loop `invariant && !cond`) without path explosion. If the machine code violates an `ensures` or loop obligation, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered. Two implementation rules make Stage 6 possible: Stage 4 marks every generated Kerb function (except C `main`) with `__attribute__((noinline, used))` so optimization passes cannot inline functions or emit `.constprop`/`.isra` clones that would break symbol lookup; and Stage 6 sets up entry states per the System V AMD64 ABI — MEMORY-class structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`, and user `struct`s `> 16` bytes) are passed by stack contents and returned via a hidden `sret` pointer, register-class structs `<= 16` bytes (`KerbStr`, `KerbWeights`, `KerbSlice`, and small user `struct`s) are packed into GP/SSE eightbyte registers, while symbolic `KerbStr` data pointers are backed by concrete zeroed scratch memory so string arguments never fault on unconstrained pointers.
 
 ### 5.4 CLI Diagnostics (`--json`, `--freeze-contracts`)
 
@@ -200,7 +229,7 @@ output). `--freeze-contracts` composes with `--json`.
 
 ---
 
-## 6. Standard Built-in Primitives (v1.2)
+## 6. Standard Built-in Primitives (v1.3)
 
 All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Kerb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
 
@@ -279,6 +308,19 @@ fn path_safe(root str, target str) bool
 // contains no shell metacharacters (';', '|', backtick, "$(", "&&",
 // newline). Modeled in Stage 3 as an uninterpreted pure predicate.
 fn cmd_allowed(prefix str, cmd str) bool
+
+// Zero-initialized slice constructors (Slice<int>, Slice<f32>, Slice<bool>).
+fn slice_zeros_int(n int) Slice<int>
+    requires n >= 0
+    ensures  result.len == n
+
+fn slice_zeros_f32(n int) Slice<f32>
+    requires n >= 0
+    ensures  result.len == n
+
+fn slice_zeros_bool(n int) Slice<bool>
+    requires n >= 0
+    ensures  result.len == n
 ```
 
 **Purity:** `path_safe` and `cmd_allowed` are pure predicates: they have no
@@ -463,11 +505,10 @@ emitted.
 
 ---
 
-## 8. Explicitly Deferred Features (Post-v1.2)
+## 8. Explicitly Deferred Features (Post-v1.3)
 
-To keep v1.2 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.2:
+To keep v1.3 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.3:
 
-* `for` range/collection loops (verified `while` loops shipped in v1.2)
-* User-defined `struct` types and verified fixed-size slices (v1.3)
-* 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.4)
+* Multi-file `import` modules and standard-library basics (v1.4)
+* 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.5)
 * Self-hosted `kerbc` compiler written in Kerb (v2.0)
