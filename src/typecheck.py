@@ -404,6 +404,43 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             _tool(_scalar("str", "env_get"), "env_get"),
             [("requires", "str_len(name) > 0")],
         ),
+        _builtin(
+            "str_byte_at",
+            [
+                _param("s", _scalar("str", "str_byte_at"), "str_byte_at"),
+                _param("i", _scalar("int", "str_byte_at"), "str_byte_at"),
+            ],
+            _scalar("int", "str_byte_at"),
+            [
+                ("requires", "i >= 0 && i < str_len(s)"),
+                ("ensures", "result >= 0 && result <= 255"),
+            ],
+        ),
+        _builtin(
+            "str_slice",
+            [
+                _param("s", _scalar("str", "str_slice"), "str_slice"),
+                _param("start", _scalar("int", "str_slice"), "str_slice"),
+                _param("end", _scalar("int", "str_slice"), "str_slice"),
+            ],
+            _scalar("str", "str_slice"),
+            [
+                ("requires", "start >= 0 && end >= start && end <= str_len(s)"),
+                ("ensures", "str_len(result) == end - start"),
+            ],
+        ),
+        _builtin(
+            "slice_zeros_str",
+            [_param("n", _scalar("int", "slice_zeros_str"), "slice_zeros_str")],
+            _slice("str", "slice_zeros_str"),
+            [("requires", "n >= 0"), ("ensures", "result.len == n")],
+        ),
+        _builtin(
+            "exec_cmd_status",
+            [_param("cmd", _scalar("str", "exec_cmd_status"), "exec_cmd_status")],
+            _scalar("int", "exec_cmd_status"),
+            [("requires", "str_len(cmd) > 0")],
+        ),
     ]
     return {decl.name: decl for decl in decls}
 
@@ -505,10 +542,10 @@ class TypeChecker:
             self.validate_type(type_.inner, introduce_dims=introduce_dims, non_int_names=non_int_names)
             return
         if isinstance(type_, SliceType):
-            if not isinstance(type_.elem, ScalarType) or type_.elem.name not in ("int", "f32", "bool"):
+            if not isinstance(type_.elem, ScalarType) or type_.elem.name not in ("int", "f32", "bool", "str"):
                 self.fail(
                     type_.span,
-                    f"Slice<T> only supports int, f32, or bool elements, got {format_type(type_)}",
+                    f"Slice<T> only supports int, f32, bool, or str elements, got {format_type(type_)}",
                 )
             return
         if isinstance(type_, StructType):
@@ -635,11 +672,18 @@ class TypeChecker:
 
     def check_purity(self, expr: Expr, kind: str):
         if isinstance(expr, CallExpr):
-            if expr.name not in ("str_len", "path_safe", "cmd_allowed", "arg_count"):
+            if expr.name not in (
+                "str_len",
+                "str_byte_at",
+                "str_slice",
+                "path_safe",
+                "cmd_allowed",
+                "arg_count",
+            ):
                 self.fail(
                     expr.span,
                     f"impure call '{expr.name}' in '{kind}' contract: only pure expressions, "
-                    "str_len, path_safe, cmd_allowed, and arg_count are permitted in contracts",
+                    "str_len, str_byte_at, str_slice, path_safe, cmd_allowed, and arg_count are permitted in contracts",
                 )
             for arg in expr.args:
                 self.check_purity(arg, kind)

@@ -1114,3 +1114,83 @@ def test_4d_negative_stage3_and_mha_peak_rss_under_2gb(tmp_path):
     assert match is not None, t_res.stderr
     peak_kb = int(match.group(1))
     assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"
+
+
+# v1.6: self-hosting compiler primitives (str_byte_at, str_slice, Slice<str>, exec_cmd_status)
+
+
+def test_mini_lexer_and_exec_cmd_status_build_and_run(tmp_path):
+    binary = tmp_path / "mini_lexer"
+    result = run_kerbc("build", "examples/mini_lexer.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    run1 = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run1.returncode == 0, run1.stderr
+    assert run1.stdout == "count=3\n0:fn\n1:main\n2:42\n"
+
+    run2 = subprocess.run(
+        [str(binary), "  let   x  = 99 "], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert run2.returncode == 0, run2.stderr
+    assert run2.stdout == "count=4\n0:let\n1:x\n2:=\n3:99\n"
+
+    status_src = tmp_path / "status.kerb"
+    status_src.write_text(
+        "fn main() int {\n"
+        "    let c0 = exec_cmd_status(\"true\")\n"
+        "    let c7 = exec_cmd_status(\"exit 7\")\n"
+        "    if c0 == 0 { return c7 } else { return 99 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    status_bin = tmp_path / "status_bin"
+    sres = run_kerbc("build", str(status_src), "-o", str(status_bin))
+    assert sres.returncode == 0, sres.stderr
+    srun = subprocess.run([str(status_bin)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert srun.returncode == 7
+
+
+def test_v16_negative_stage3_and_mini_lexer_peak_rss_under_2gb(tmp_path):
+    import json
+
+    bad_src = (
+        "fn bad_slice(s str) str requires str_len(s) >= 2 && str_len(s) <= 100 {\n"
+        "    return str_slice(s, 0, str_len(s) + 1)\n"
+        "}\n"
+        "fn main() int { return 0 }\n"
+    )
+    bad_path = tmp_path / "bad_v16.kerb"
+    bad_path.write_text(bad_src, encoding="utf-8")
+    bad_out = tmp_path / "bad_v16_bin"
+    res = run_kerbc("build", "--json", str(bad_path), "-o", str(bad_out))
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload["stage"] == 3
+    assert payload["function"] == "bad_slice"
+    assert "str_slice requires" in payload["violated_contract"]
+    assert payload["counter_example"] is not None
+    assert not bad_out.exists()
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".c"] == []
+
+    if shutil.which("time") is None or not Path("/usr/bin/time").exists():
+        pytest.skip("/usr/bin/time not available")
+    rss_out = tmp_path / "mini_lexer_rss"
+    t_res = subprocess.run(
+        [
+            "/usr/bin/time", "-v",
+            sys.executable, str(ROOT / "kerbc.py"), "build",
+            "examples/mini_lexer.kerb", "-o", str(rss_out),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert t_res.returncode == 0, t_res.stderr
+    assert rss_out.is_file()
+    match = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", t_res.stderr)
+    assert match is not None, t_res.stderr
+    peak_kb = int(match.group(1))
+    assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"

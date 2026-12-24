@@ -38,7 +38,7 @@ kerbc check --json <file.kerb>                   # single JSON object on stdout
 kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
 kerbc run <file.kerb>                            # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 1.5.0
+kerbc --version                                  # kerbc 1.6.0
 ```
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
@@ -50,8 +50,9 @@ Parse JSON instead of scraping stderr in automation.
 
 - `requires` = caller obligations; `ensures` may use `result`. Contracts are
   pure: arithmetic, comparisons, field access (`.rows`/`.cols`/`.dim0`–`.dim3`/
-  `.size`/`.len` and struct fields `s.field`), `str_len`, `path_safe`,
-  `cmd_allowed`, `arg_count` — no I/O calls or `s[i]` indexing.
+  `.size`/`.len` and struct fields `s.field`), `str_len`, `str_byte_at`,
+  `str_slice`, `path_safe`, `cmd_allowed`, `arg_count` — no I/O calls or `s[i]`
+  indexing.
 - Prove call sites by carrying the callee's `requires` in your own
   `requires`, or by guarding with `if path_safe(root, target) { ... }` /
   `if cmd_allowed(prefix, cmd) { ... }`. Unguarded sandboxed calls fail at
@@ -129,6 +130,19 @@ Parse JSON instead of scraping stderr in automation.
 - `weights_slice_f32_3d` / `weights_slice_f32_4d` prove total element count and
   byte offset stay within `int64_t` and `<= w.size` at Stage 3; Plane B executes
   batched ops with AVX2/FMA and OpenMP (`libgomp.so.1`).
+
+## Self-hosting compiler primitives (v1.6)
+
+- `Slice<str>` is supported alongside `int`/`f32`/`bool` via
+  `slice_zeros_str(n)` (elements start as `""` with length `0`). Mutating
+  `s[i] = val` requires `let mut s`, and Stage 3 proves non-aliasing across
+  distinct array slots.
+- `str_byte_at(s, i)` (pure, `0 <= i < str_len(s)`, returns `0..255`) and
+  `str_slice(s, start, end)` (pure, `0 <= start <= end <= str_len(s)`, returns
+  a substring of length `end - start`) are usable in expressions, `while`
+  conditions, and contracts.
+- `exec_cmd_status(cmd)` requires `str_len(cmd) > 0` and returns the process
+  exit status (`int`, or `-1` on spawn/signal failure).
 
 ## Fixing counter-examples (do not weaken)
 

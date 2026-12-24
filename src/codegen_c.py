@@ -59,11 +59,15 @@ BUILTIN_CALLS = {
     "slice_zeros_int": "kerb_slice_zeros_int",
     "slice_zeros_f32": "kerb_slice_zeros_f32",
     "slice_zeros_bool": "kerb_slice_zeros_bool",
+    "slice_zeros_str": "kerb_slice_zeros_str",
     "arg_count": "kerb_arg_count",
     "arg_at": "kerb_arg_at",
     "str_concat": "kerb_str_concat",
     "int_to_str": "kerb_int_to_str",
     "env_get": "kerb_env_get",
+    "str_byte_at": "kerb_str_byte_at",
+    "str_slice": "kerb_str_slice",
+    "exec_cmd_status": "kerb_exec_cmd_status",
 }
 
 HEADER_TOOL_RESULTS = {"KerbToolResultStr", "KerbToolResultBool", "KerbToolResultWeights"}

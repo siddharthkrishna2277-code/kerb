@@ -739,3 +739,101 @@ def test_oob_4d_weight_slice_rejected_at_stage3():
         "weights_slice_f32_4d requires",
     )
     assert error.function == "bad_slice4"
+
+
+# Self-hosting compiler primitives (v1.6)
+
+
+def test_mini_lexer_and_v16_primitives_verified():
+    verify_file(EXAMPLES / "mini_lexer.kerb")
+    check(
+        "fn scan_first(s str) str requires str_len(s) >= 2 ensures str_len(result) == 1 {\n"
+        "    let mut tokens = slice_zeros_str(2)\n"
+        "    tokens[0] = str_slice(s, 0, 1)\n"
+        "    tokens[1] = str_slice(s, 1, 2)\n"
+        "    let status = exec_cmd_status(\"true\")\n"
+        "    if status == 0 { return tokens[0] } else { return tokens[1] }\n"
+        "}"
+    )
+
+
+def test_str_byte_at_and_str_slice_bounds_rejected_at_stage3():
+    err_byte = check_error(
+        "fn bad_byte(s str, i int) int requires i >= 0 {\n"
+        "    return str_byte_at(s, i)\n"
+        "}",
+        "str_byte_at requires i >= 0 && i < str_len(s)",
+    )
+    assert err_byte.function == "bad_byte"
+
+    err_end = check_error(
+        "fn bad_slice_end(s str) str requires str_len(s) >= 2 && str_len(s) <= 100 {\n"
+        "    return str_slice(s, 0, str_len(s) + 1)\n"
+        "}",
+        "str_slice requires start >= 0 && end >= start && end <= str_len(s)",
+    )
+    assert err_end.function == "bad_slice_end"
+
+    err_order = check_error(
+        "fn bad_slice_order(s str) str requires str_len(s) >= 4 {\n"
+        "    return str_slice(s, 3, 1)\n"
+        "}",
+        "str_slice requires start >= 0 && end >= start && end <= str_len(s)",
+    )
+    assert err_order.function == "bad_slice_order"
+
+
+def test_slice_str_and_str_slice_do_not_falsely_alias():
+    err_slice = check_error(
+        SANDBOX_WRITER
+        + "fn bad_slice_alias(root str) int requires str_len(root) > 0 {\n"
+        "    let mut arr = slice_zeros_str(2)\n"
+        "    arr[0] = \"safe.txt\"\n"
+        "    arr[1] = \"../a.txt\"\n"
+        "    if path_safe(root, arr[0]) {\n"
+        "        match write_in_sandbox(root, arr[1], \"x\") {\n"
+        "            ok(s) => { return 0 }\n"
+        "            err(m) => { return 1 }\n"
+        "        }\n"
+        "    } else {\n"
+        "        return 1\n"
+        "    }\n"
+        "}",
+        "write_in_sandbox requires path_safe(root, target)",
+    )
+    assert err_slice.function == "bad_slice_alias"
+
+    err_range = check_error(
+        SANDBOX_WRITER
+        + "fn bad_sub_alias(root str, s str) int\n"
+        "    requires str_len(root) > 0 && str_len(s) >= 6\n"
+        "{\n"
+        "    if path_safe(root, str_slice(s, 0, 4)) {\n"
+        "        match write_in_sandbox(root, str_slice(s, 1, 5), \"x\") {\n"
+        "            ok(okv) => { return 0 }\n"
+        "            err(m) => { return 1 }\n"
+        "        }\n"
+        "    } else {\n"
+        "        return 1\n"
+        "    }\n"
+        "}",
+        "write_in_sandbox requires path_safe(root, target)",
+    )
+    assert err_range.function == "bad_sub_alias"
+
+    check(
+        SANDBOX_WRITER
+        + "fn ok_slice_same(root str) int requires str_len(root) > 0 {\n"
+        "    let mut arr = slice_zeros_str(2)\n"
+        "    arr[0] = \"safe.txt\"\n"
+        "    arr[1] = \"../a.txt\"\n"
+        "    if path_safe(root, arr[0]) {\n"
+        "        match write_in_sandbox(root, arr[0], \"x\") {\n"
+        "            ok(s) => { return 0 }\n"
+        "            err(m) => { return 1 }\n"
+        "        }\n"
+        "    } else {\n"
+        "        return 1\n"
+        "    }\n"
+        "}"
+    )

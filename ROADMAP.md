@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.5 Implementation Roadmap
+# Kerb (`.kerb`) — v1.6 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -259,6 +259,16 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v1.5 Milestones (Deferred)
+### v1.6.0 — Self-Hosting Compiler Primitives ✅
 
-* **v2.0:** Self-hosted `kerbc` rewritten in Kerb.
+*Final prerequisite before `v2.0.0` (where self-hosted `kerbc` emits SMT-LIB2 to the native `z3` CLI for Stage 3 and invokes `verify_binary.py` / `angr` externally for Stage 6).*
+
+* **Types & Contracts (`typecheck.py`, `verifier.py`):** Extend `Slice<T>` to `str` (`slice_zeros_str(n)`, `SymSlice` tracking per-element lengths `>= 0` and non-aliasing `sym_id` arrays across `Store`/`Select`), register `str_byte_at(s, i)` (`0 <= i < str_len(s)`, pure `0..255`), `str_slice(s, start, end)` (`0 <= start <= end <= str_len(s)`, pure, exact `end - start` length and range-safe `sym_id`), and `exec_cmd_status(cmd)`.
+* **Runtime & Stage 6 (`kerb_kernels.{h,c}`, `codegen_c.py`, `verify_binary.py`):** `kerb_str_byte_at`, zero-copy `kerb_str_slice`, `kerb_slice_{zeros,get,set}_str` in the `1024`-slot slice arena, `kerb_exec_cmd_status` via `system()` + `WEXITSTATUS`, and matching `angr` kernel hooks + concrete scratch-backed `KerbStr` handling; `VERSION = "1.6.0"`.
+* **Gate Metrics:** `307 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `1044` LOC, `examples/mini_lexer.kerb` building in `9.50s` at `264,944 KiB` (`≈259 MB`) peak RSS.
+
+---
+
+## Post-v1.6 Milestones (Deferred)
+
+* **v2.0.0:** Self-hosted `kerbc` written in Kerb (emits SMT-LIB2 to the native `z3` CLI for Stage 3 and invokes `verify_binary.py` / `angr` externally for Stage 6).

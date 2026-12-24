@@ -143,19 +143,25 @@ void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t cou
 KerbSlice kerb_slice_zeros_int(int64_t n);
 KerbSlice kerb_slice_zeros_f32(int64_t n);
 KerbSlice kerb_slice_zeros_bool(int64_t n);
+KerbSlice kerb_slice_zeros_str(int64_t n);
 int64_t kerb_slice_get_int(KerbSlice s, int64_t idx);
 void kerb_slice_set_int(KerbSlice s, int64_t idx, int64_t val);
 float kerb_slice_get_f32(KerbSlice s, int64_t idx);
 void kerb_slice_set_f32(KerbSlice s, int64_t idx, float val);
 bool kerb_slice_get_bool(KerbSlice s, int64_t idx);
 void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val);
+KerbStr kerb_slice_get_str(KerbSlice s, int64_t idx);
+void kerb_slice_set_str(KerbSlice s, int64_t idx, KerbStr val);
 
-/* Everyday stdlib & CLI args (v1.4). */
+/* Everyday stdlib, CLI args & self-hosting primitives (v1.4-v1.6). */
 void kerb_init_args(int argc, char **argv);
 int64_t kerb_arg_count(void);
 KerbStr kerb_arg_at(int64_t i);
 KerbStr kerb_str_concat(KerbStr a, KerbStr b);
 KerbStr kerb_int_to_str(int64_t n);
 KerbToolResultStr kerb_env_get(KerbStr name);
+int64_t kerb_str_byte_at(KerbStr s, int64_t i);
+KerbStr kerb_str_slice(KerbStr s, int64_t start, int64_t end);
+int64_t kerb_exec_cmd_status(KerbStr cmd);
 
 #endif

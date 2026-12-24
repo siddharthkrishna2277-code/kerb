@@ -336,6 +336,37 @@ static void test_tensor_4d_and_openmp(void) {
     unlink(path);
 }
 
+static void test_v16_primitives(void) {
+    KerbStr sample = cstr("fn main 42");
+    KerbStr sub;
+    KerbSlice ss;
+    KerbStr elem0;
+    KerbStr elem1;
+
+    CHECK(kerb_str_byte_at(sample, 0) == 'f');
+    CHECK(kerb_str_byte_at(sample, 2) == ' ');
+    CHECK(kerb_str_byte_at(sample, 9) == '2');
+    CHECK(kerb_str_byte_at(sample, -1) == 0);
+    CHECK(kerb_str_byte_at(sample, 100) == 0);
+
+    sub = kerb_str_slice(sample, 3, 7);
+    CHECK(sub.len == 4 && memcmp(sub.data, "main", 4) == 0);
+    CHECK(kerb_str_slice(sample, 2, 2).len == 0);
+    CHECK(kerb_str_slice(sample, -1, 2).len == 0);
+    CHECK(kerb_str_slice(sample, 5, 2).len == 0);
+
+    ss = kerb_slice_zeros_str(3);
+    CHECK(ss.id >= 0 && ss.len == 3);
+    elem0 = kerb_slice_get_str(ss, 0);
+    CHECK(elem0.len == 0 && elem0.data != NULL);
+    kerb_slice_set_str(ss, 1, sub);
+    elem1 = kerb_slice_get_str(ss, 1);
+    CHECK(elem1.len == 4 && memcmp(elem1.data, "main", 4) == 0);
+
+    CHECK(kerb_exec_cmd_status(cstr("true")) == 0);
+    CHECK(kerb_exec_cmd_status(cstr("exit 7")) == 7);
+}
+
 int main(void) {
     test_weights();
     test_tensor_math();
@@ -344,6 +375,7 @@ int main(void) {
     test_slices();
     test_stdlib_v14();
     test_tensor_4d_and_openmp();
+    test_v16_primitives();
     if (failures != 0) {
         fprintf(stderr, "test_kernels: %d failure(s)\n", failures);
         return 1;

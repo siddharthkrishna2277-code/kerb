@@ -32,8 +32,9 @@ def test_builtin_registry_has_exact_names():
         "tensor_add", "relu", "softmax", "tensor_print", "tensor_print_4d",
         "str_len", "fs_read", "fs_write", "exec_cmd", "print",
         "path_safe", "cmd_allowed", "slice_zeros_int", "slice_zeros_f32",
-        "slice_zeros_bool", "arg_count", "arg_at", "str_concat",
-        "int_to_str", "env_get",
+        "slice_zeros_bool", "slice_zeros_str", "arg_count", "arg_at",
+        "str_concat", "int_to_str", "env_get", "str_byte_at", "str_slice",
+        "exec_cmd_status",
     }
 
 
@@ -64,11 +65,15 @@ def test_builtin_registry_signatures_exact():
         "slice_zeros_int": (["int"], "Slice<int>"),
         "slice_zeros_f32": (["int"], "Slice<f32>"),
         "slice_zeros_bool": (["int"], "Slice<bool>"),
+        "slice_zeros_str": (["int"], "Slice<str>"),
         "arg_count": ([], "int"),
         "arg_at": (["int"], "str"),
         "str_concat": (["str", "str"], "str"),
         "int_to_str": (["int"], "str"),
         "env_get": (["str"], "ToolResult<str>"),
+        "str_byte_at": (["str", "int"], "int"),
+        "str_slice": (["str", "int", "int"], "str"),
+        "exec_cmd_status": (["str"], "int"),
     }
     for name, (param_types, return_type) in expected.items():
         decl = BUILTINS[name]
@@ -583,8 +588,8 @@ def test_struct_and_slice_errors_rejected_at_stage2():
         "missing field 'y' in 'P' literal",
     )
     check_error(
-        "fn f(s Slice<str>) int { return s.len }",
-        "Slice<T> only supports int, f32, or bool",
+        "fn f(s Slice<Weights>) int { return s.len }",
+        "Slice<T> only supports int, f32, bool, or str",
     )
     check_error(
         "fn f(s Slice<int>) int requires s[0] == 0 { return 0 }",
@@ -659,4 +664,25 @@ def test_3d_and_4d_tensor_dims_and_rank_checks():
     check_error(
         "fn bad_3d_to_4d(x Tensor<f32, [A, B, C]>) int { return tensor_print_4d(x) }",
         "argument type mismatch in call to 'tensor_print_4d'",
+    )
+
+
+# Self-hosting compiler primitives (v1.6)
+
+
+def test_v16_slice_str_and_pure_compiler_primitives():
+    check(
+        "fn slice_one(s str, i int) str\n"
+        "    requires i >= 0 && i < str_len(s)\n"
+        "    requires str_byte_at(s, i) >= 0\n"
+        "    ensures  str_len(result) == 1\n"
+        "{\n"
+        "    let mut arr = slice_zeros_str(2)\n"
+        "    arr[0] = str_slice(s, i, i + 1)\n"
+        "    return arr[0]\n"
+        "}"
+    )
+    check_error(
+        "fn impure_exec() int requires exec_cmd_status(\"true\") == 0 { return 0 }",
+        "impure call 'exec_cmd_status' in 'requires' contract",
     )

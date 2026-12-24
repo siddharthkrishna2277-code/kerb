@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #if defined(__AVX2__) && defined(__FMA__)
@@ -895,6 +896,26 @@ void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val) {
     }
 }
 
+KerbSlice kerb_slice_zeros_str(int64_t n) {
+    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(KerbStr));
+}
+
+KerbStr kerb_slice_get_str(KerbSlice s, int64_t idx) {
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(KerbStr))) {
+        KerbStr val = ((const KerbStr *)g_slices[s.id].data)[idx];
+        if (val.data != NULL && val.len >= 0) {
+            return val;
+        }
+    }
+    return kerb_str_literal("");
+}
+
+void kerb_slice_set_str(KerbSlice s, int64_t idx, KerbStr val) {
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(KerbStr))) {
+        ((KerbStr *)g_slices[s.id].data)[idx] = val;
+    }
+}
+
 static int g_argc = 0;
 static char **g_argv = NULL;
 
@@ -983,4 +1004,41 @@ KerbToolResultStr kerb_env_get(KerbStr name) {
     result.value.len = 0;
     result.err = kerb_str_literal("env_get: variable not set");
     return result;
+}
+
+int64_t kerb_str_byte_at(KerbStr s, int64_t i) {
+    if (s.data != NULL && i >= 0 && i < s.len) {
+        return (int64_t)(unsigned char)s.data[i];
+    }
+    return 0;
+}
+
+KerbStr kerb_str_slice(KerbStr s, int64_t start, int64_t end) {
+    if (s.data == NULL || start < 0 || end < start || end > s.len) {
+        return kerb_str_literal("");
+    }
+    KerbStr view;
+    view.data = s.data + start;
+    view.len = end - start;
+    return view;
+}
+
+int64_t kerb_exec_cmd_status(KerbStr cmd) {
+    char *cmd_c = kerb_dup_cstr(cmd);
+    int status;
+    if (cmd_c == NULL) {
+        return -1;
+    }
+    status = system(cmd_c);
+    free(cmd_c);
+    if (status == -1) {
+        return -1;
+    }
+    if (WIFEXITED(status)) {
+        return (int64_t)WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return (int64_t)(128 + WTERMSIG(status));
+    }
+    return -1;
 }

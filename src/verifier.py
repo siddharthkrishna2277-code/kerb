@@ -151,6 +151,7 @@ class SymSlice:
     elem_type: str
     length: z3.ArithRef
     array: z3.ArrayRef
+    str_id_array: z3.ArrayRef | None = None
 
 
 @dataclass(frozen=True)
@@ -212,11 +213,20 @@ class Verifier:
         self.cmd_allowed_fn = z3.Function("cmd_allowed", z3.IntSort(), z3.IntSort(), z3.BoolSort())
         self.arg_at_len_fn = z3.Function("arg_at_len", z3.IntSort(), z3.IntSort())
         self.arg_at_id_fn = z3.Function("arg_at_id", z3.IntSort(), z3.IntSort())
+        self.str_byte_at_fn = z3.Function("str_byte_at", z3.IntSort(), z3.IntSort(), z3.IntSort())
+        self._guard_facts: list[list] = []
+
+    def add_fact(self, *conditions) -> None:
+        assert self.solver is not None
+        for condition in conditions:
+            self.solver.add(condition)
+            if self._guard_facts:
+                self._guard_facts[-1].append(condition)
 
     def _get_argc(self) -> z3.ArithRef:
         if self.argc_var is None:
             self.argc_var = self.fresh_int("__argc")
-            self.solver.add(self.argc_var >= 0)
+            self.add_fact(self.argc_var >= 0)
             self.register_display(self.argc_var, "arg_count()")
         return self.argc_var
 
@@ -282,7 +292,7 @@ class Verifier:
 
     def fresh_int(self, prefix: str) -> z3.ArithRef:
         var = z3.Int(prefix)
-        self.solver.add(var >= INT64_MIN, var <= INT64_MAX)
+        self.add_fact(var >= INT64_MIN, var <= INT64_MAX)
         return var
 
     def _fresh_sym_tensor(self, rank: int, prefix: str, register_name: str | None = None) -> SymTensor:
@@ -290,11 +300,26 @@ class Verifier:
         for i in range(rank):
             suffix = ("rows" if i == 0 else "cols") if rank == 2 else f"dim{i}"
             d = self.fresh_int(f"{prefix}.{suffix}")
-            self.solver.add(d > 0)
+            self.add_fact(d > 0)
             if register_name is not None:
                 self.register_display(d, f"{register_name}.{suffix}")
             dims.append(d)
         return SymTensor(tuple(dims))
+
+    def _fresh_sym_slice(self, elem_name: str, prefix: str, register_name: str | None = None) -> SymSlice:
+        length = self.fresh_int(f"{prefix}.len")
+        self.add_fact(length >= 0)
+        if register_name is not None:
+            self.register_display(length, f"{register_name}.len")
+        if elem_name == "str":
+            return SymSlice(
+                "str",
+                length,
+                z3.Array(f"{prefix}.arr", z3.IntSort(), z3.IntSort()),
+                z3.Array(f"{prefix}.id_arr", z3.IntSort(), z3.IntSort()),
+            )
+        sort = {"int": z3.IntSort(), "f32": z3.RealSort(), "bool": z3.BoolSort()}[elem_name]
+        return SymSlice(elem_name, length, z3.Array(f"{prefix}.arr", z3.IntSort(), sort))
 
     def fresh_sym(self, type_: Type, prefix: str, register: bool = False) -> Sym:
         if isinstance(type_, ScalarType):
@@ -315,26 +340,21 @@ class Verifier:
                 return SymFloat(var)
             if type_.name == "str":
                 length = self.fresh_int(f"{prefix}.length")
-                self.solver.add(length >= 0)
+                self.add_fact(length >= 0)
                 if register:
                     self.register_display(length, f"{prefix}.length")
                 return SymStr(length, self.fresh_str_id(prefix))
         if isinstance(type_, WeightsType):
             size = self.fresh_int(f"{prefix}.size")
-            self.solver.add(size >= 0)
+            self.add_fact(size >= 0)
             if register:
                 self.register_display(size, f"{prefix}.size")
             return SymWeights(size)
         if isinstance(type_, TensorType):
             return self._fresh_sym_tensor(len(type_.dims), prefix, prefix if register else None)
         if isinstance(type_, SliceType):
-            length = self.fresh_int(f"{prefix}.len")
-            self.solver.add(length >= 0)
-            if register:
-                self.register_display(length, f"{prefix}.len")
             elem_name = type_.elem.name  # type: ignore[union-attr]
-            sort = {"int": z3.IntSort(), "f32": z3.RealSort(), "bool": z3.BoolSort()}[elem_name]
-            return SymSlice(elem_name, length, z3.Array(f"{prefix}.arr", z3.IntSort(), sort))
+            return self._fresh_sym_slice(elem_name, prefix, prefix if register else None)
         if isinstance(type_, StructType):
             decl = self.structs[type_.name]
             fields = tuple(
@@ -345,7 +365,7 @@ class Verifier:
         if isinstance(type_, ToolResultType):
             ok = self.fresh_sym(type_.inner, f"{prefix}.ok", register)
             err_length = self.fresh_int(f"{prefix}.err.length")
-            self.solver.add(err_length >= 0)
+            self.add_fact(err_length >= 0)
             if register:
                 self.register_display(err_length, f"{prefix}.err.length")
             return SymToolResult(ok, SymStr(err_length, self.fresh_str_id(f"{prefix}.err")))
@@ -373,13 +393,13 @@ class Verifier:
             return SymFloat(var)
         if isinstance(sym, SymStr):
             length = self.fresh_int(f"{prefix}.length")
-            self.solver.add(length >= 0)
+            self.add_fact(length >= 0)
             if register_name is not None:
                 self.register_display(length, f"{register_name}.length")
             return SymStr(length, self.fresh_str_id(prefix))
         if isinstance(sym, SymWeights):
             size = self.fresh_int(f"{prefix}.size")
-            self.solver.add(size >= 0)
+            self.add_fact(size >= 0)
             if register_name is not None:
                 self.register_display(size, f"{register_name}.size")
             return SymWeights(size)
@@ -388,12 +408,9 @@ class Verifier:
                 sym.rank, prefix, register_name if register_name is not None else None
             )
         if isinstance(sym, SymSlice):
-            length = self.fresh_int(f"{prefix}.len")
-            self.solver.add(length >= 0)
-            if register_name is not None:
-                self.register_display(length, f"{register_name}.len")
-            sort = {"int": z3.IntSort(), "f32": z3.RealSort(), "bool": z3.BoolSort()}[sym.elem_type]
-            return SymSlice(sym.elem_type, length, z3.Array(f"{prefix}.arr", z3.IntSort(), sort))
+            return self._fresh_sym_slice(
+                sym.elem_type, prefix, register_name if register_name is not None else None
+            )
         if isinstance(sym, SymStruct):
             fields = tuple(
                 (
@@ -437,10 +454,16 @@ class Verifier:
             return SymTensor(tuple(z3.If(cond, td, ed) for td, ed in zip(then_sym.dims, else_sym.dims)))
         if isinstance(then_sym, SymSlice):
             assert isinstance(else_sym, SymSlice)
+            id_arr = (
+                z3.If(cond, then_sym.str_id_array, else_sym.str_id_array)
+                if then_sym.str_id_array is not None and else_sym.str_id_array is not None
+                else None
+            )
             return SymSlice(
                 then_sym.elem_type,
                 z3.If(cond, then_sym.length, else_sym.length),
                 z3.If(cond, then_sym.array, else_sym.array),
+                id_arr,
             )
         if isinstance(then_sym, SymStruct):
             assert isinstance(else_sym, SymStruct)
@@ -501,6 +524,7 @@ class Verifier:
         self.literal_ids = {}
         self.str_id_counter = 0
         self.argc_var = None
+        self._guard_facts = []
 
         param_syms = self.make_param_syms(function)
         self.env[0].update(param_syms)
@@ -739,8 +763,14 @@ class Verifier:
                             stmt.span,
                             f"slice index out of bounds in {expr_to_string(stmt.target)}[{expr_to_string(stmt.index)}]",
                         )
-                    new_arr = z3.Store(sl.array, idx_sym.value, val_sym.value)  # type: ignore[union-attr]
-                    new_sl = SymSlice(sl.elem_type, sl.length, new_arr)
+                    if sl.elem_type == "str":
+                        assert isinstance(val_sym, SymStr) and sl.str_id_array is not None
+                        new_arr = z3.Store(sl.array, idx_sym.value, val_sym.length)
+                        new_id_arr = z3.Store(sl.str_id_array, idx_sym.value, val_sym.sym_id)
+                        new_sl = SymSlice("str", sl.length, new_arr, new_id_arr)
+                    else:
+                        new_arr = z3.Store(sl.array, idx_sym.value, val_sym.value)  # type: ignore[union-attr]
+                        new_sl = SymSlice(sl.elem_type, sl.length, new_arr)
                     if field_name is not None:
                         assert isinstance(root_sym, SymStruct)
                         scope[root_name] = root_sym.with_field(field_name, new_sl)
@@ -768,17 +798,23 @@ class Verifier:
 
         self.solver.push()
         self.solver.add(cond.value)
+        self._guard_facts.append([])
         try:
             self.check_block(stmt.then_body)
             then_returns = self.block_returns(stmt.then_body)
             then_env = self.snapshot_env()
         finally:
+            then_facts = self._guard_facts.pop()
             self.solver.pop()
+        if not then_returns:
+            for fact in then_facts:
+                self.add_fact(z3.Implies(cond.value, fact))
 
         self.restore_env(pre_env)
         if stmt.else_body is not None:
             self.solver.push()
             self.solver.add(z3.Not(cond.value))
+            self._guard_facts.append([])
             try:
                 if isinstance(stmt.else_body, IfStmt):
                     self.check_stmt(stmt.else_body)
@@ -788,17 +824,21 @@ class Verifier:
                     else_returns = self.block_returns(stmt.else_body)
                 else_env = self.snapshot_env()
             finally:
+                else_facts = self._guard_facts.pop()
                 self.solver.pop()
+            if not else_returns:
+                for fact in else_facts:
+                    self.add_fact(z3.Implies(z3.Not(cond.value), fact))
         else:
             else_returns = False
             else_env = pre_env
 
         if then_returns and not else_returns:
             self.restore_env(else_env)
-            self.solver.add(z3.Not(cond.value))
+            self.add_fact(z3.Not(cond.value))
         elif else_returns and not then_returns:
             self.restore_env(then_env)
-            self.solver.add(cond.value)
+            self.add_fact(cond.value)
         elif not then_returns and not else_returns:
             self.merge_env(cond.value, then_env, else_env)
 
@@ -819,6 +859,7 @@ class Verifier:
         saved_display = list(self.display_vars)
         saved_seen = set(self._display_seen)
         self.solver.push()
+        self._guard_facts.append([])
         try:
             self._havoc_vars(modified, register=True)
             for inv in stmt.invariants:
@@ -856,6 +897,7 @@ class Verifier:
                     f"loop decreases measure not strictly decreasing: {expr_to_string(stmt.decreases)}",
                 )
         finally:
+            self._guard_facts.pop()
             self.solver.pop()
             self.restore_env(pre_env)
             self.display_vars = saved_display
@@ -865,10 +907,10 @@ class Verifier:
         for inv in stmt.invariants:
             inv_sym = self.eval_spec_expr(inv)
             assert isinstance(inv_sym, SymBool)
-            self.solver.add(inv_sym.value)
+            self.add_fact(inv_sym.value)
         post_cond = self.eval_spec_expr(stmt.cond)
         assert isinstance(post_cond, SymBool)
-        self.solver.add(z3.Not(post_cond.value))
+        self.add_fact(z3.Not(post_cond.value))
 
     def check_match(self, stmt: MatchStmt):
         scrutinee = self.eval_expr(stmt.expr)
@@ -879,6 +921,7 @@ class Verifier:
 
         self.solver.push()
         self.solver.add(ok_cond)
+        self._guard_facts.append([])
         self.env.append({stmt.ok_param: scrutinee.ok})
         try:
             for inner in stmt.ok_body:
@@ -889,11 +932,16 @@ class Verifier:
             self.env.pop()
             ok_env = self.snapshot_env()
         finally:
+            ok_facts = self._guard_facts.pop()
             self.solver.pop()
+        if not ok_returns:
+            for fact in ok_facts:
+                self.add_fact(z3.Implies(ok_cond, fact))
 
         self.restore_env(pre_env)
         self.solver.push()
         self.solver.add(z3.Not(ok_cond))
+        self._guard_facts.append([])
         self.env.append({stmt.err_param: scrutinee.err})
         try:
             for inner in stmt.err_body:
@@ -904,14 +952,18 @@ class Verifier:
             self.env.pop()
             err_env = self.snapshot_env()
         finally:
+            err_facts = self._guard_facts.pop()
             self.solver.pop()
+        if not err_returns:
+            for fact in err_facts:
+                self.add_fact(z3.Implies(z3.Not(ok_cond), fact))
 
         if ok_returns and not err_returns:
             self.restore_env(err_env)
-            self.solver.add(z3.Not(ok_cond))
+            self.add_fact(z3.Not(ok_cond))
         elif err_returns and not ok_returns:
             self.restore_env(ok_env)
-            self.solver.add(ok_cond)
+            self.add_fact(ok_cond)
         elif not ok_returns and not err_returns:
             self.merge_env(ok_cond, ok_env, err_env)
 
@@ -976,8 +1028,12 @@ class Verifier:
                     f"slice index out of bounds in {expr_to_string(expr)}",
                 )
             raw = z3.Select(obj.array, idx.value)
+            if obj.elem_type == "str":
+                assert obj.str_id_array is not None
+                length = z3.If(raw < 0, z3.IntVal(0), z3.If(raw > INT64_MAX, z3.IntVal(INT64_MAX), raw))
+                return SymStr(length, z3.Select(obj.str_id_array, idx.value))
             if obj.elem_type == "int":
-                self.solver.add(raw >= INT64_MIN, raw <= INT64_MAX)
+                self.add_fact(raw >= INT64_MIN, raw <= INT64_MAX)
                 return SymInt(raw)
             if obj.elem_type == "f32":
                 return SymFloat(raw)
@@ -999,16 +1055,29 @@ class Verifier:
         return SymFloat(-operand.value)
 
     def eval_binary(self, expr: BinaryOp) -> Sym:
+        op = expr.op
+        if op in ("&&", "||"):
+            left = self.eval_expr(expr.left)
+            assert isinstance(left, SymBool)
+            guard = left.value if op == "&&" else z3.Not(left.value)
+            if self.solver is not None:
+                self.solver.push()
+                self.solver.add(guard)
+                self._guard_facts.append([])
+                try:
+                    right = self.eval_expr(expr.right)
+                finally:
+                    recorded = self._guard_facts.pop()
+                    self.solver.pop()
+                for fact in recorded:
+                    self.add_fact(z3.Implies(guard, fact))
+            else:
+                right = self.eval_expr(expr.right)
+            assert isinstance(right, SymBool)
+            return SymBool(z3.And(left.value, right.value) if op == "&&" else z3.Or(left.value, right.value))
+
         left = self.eval_expr(expr.left)
         right = self.eval_expr(expr.right)
-        op = expr.op
-
-        if op == "&&":
-            assert isinstance(left, SymBool) and isinstance(right, SymBool)
-            return SymBool(z3.And(left.value, right.value))
-        if op == "||":
-            assert isinstance(left, SymBool) and isinstance(right, SymBool)
-            return SymBool(z3.Or(left.value, right.value))
 
         if op in ("==", "!="):
             return SymBool(self.eval_equality(left, right, op))
@@ -1100,21 +1169,46 @@ class Verifier:
         param_syms = {param.name: sym for param, sym in zip(decl.params, arg_syms)}
 
         requires = [c for c in decl.contracts if c.kind == "requires"]
-        if requires:
+        if requires and self.check_obligations:
             translated = self.translate_contracts(decl, requires, param_syms, None)
             description = f"{expr.name} requires " + " && ".join(
                 expr_to_string(clause.expr) for clause in requires
             )
             self.prove_unsat(z3.Not(z3.And(translated)), expr.span, description)
 
-        if expr.name in ("slice_zeros_int", "slice_zeros_f32", "slice_zeros_bool"):
+        if expr.name in ("slice_zeros_int", "slice_zeros_f32", "slice_zeros_bool", "slice_zeros_str"):
             n_sym = arg_syms[0]
             assert isinstance(n_sym, SymInt)
             if expr.name == "slice_zeros_int":
                 return SymSlice("int", n_sym.value, z3.K(z3.IntSort(), z3.IntVal(0)))
             if expr.name == "slice_zeros_f32":
                 return SymSlice("f32", n_sym.value, z3.K(z3.IntSort(), z3.RealVal("0.0")))
-            return SymSlice("bool", n_sym.value, z3.K(z3.IntSort(), z3.BoolVal(False)))
+            if expr.name == "slice_zeros_bool":
+                return SymSlice("bool", n_sym.value, z3.K(z3.IntSort(), z3.BoolVal(False)))
+            return SymSlice(
+                "str",
+                n_sym.value,
+                z3.K(z3.IntSort(), z3.IntVal(0)),
+                z3.K(z3.IntSort(), self.literal_str_id("")),
+            )
+
+        if expr.name == "str_byte_at":
+            s_sym, i_sym = arg_syms[0], arg_syms[1]
+            assert isinstance(s_sym, SymStr) and isinstance(i_sym, SymInt)
+            raw = self.str_byte_at_fn(s_sym.sym_id, i_sym.value)
+            val = z3.If(raw < 0, z3.IntVal(0), z3.If(raw > 255, z3.IntVal(255), raw))
+            return SymInt(val)
+
+        if expr.name == "str_slice":
+            s_sym, start_sym, end_sym = arg_syms[0], arg_syms[1], arg_syms[2]
+            assert isinstance(s_sym, SymStr) and isinstance(start_sym, SymInt) and isinstance(end_sym, SymInt)
+            fresh_id = self.fresh_str_id("str_slice")
+            sym_id = z3.If(
+                z3.And(start_sym.value == 0, end_sym.value == s_sym.length),
+                s_sym.sym_id,
+                fresh_id,
+            )
+            return SymStr(end_sym.value - start_sym.value, sym_id)
 
         if expr.name == "str_concat":
             a_sym, b_sym = arg_syms[0], arg_syms[1]
@@ -1127,7 +1221,7 @@ class Verifier:
         if expr.name == "int_to_str":
             self.fresh_counter += 1
             length = self.fresh_int(f"int_to_str#{self.fresh_counter}.len")
-            self.solver.add(length > 0, length <= 20)
+            self.add_fact(length > 0, length <= 20)
             return SymStr(length, self.fresh_str_id("int_to_str"))
 
         if expr.name == "arg_at":
@@ -1141,7 +1235,7 @@ class Verifier:
         ensures = [c for c in decl.contracts if c.kind == "ensures"]
         if ensures:
             for condition in self.translate_contracts(decl, ensures, param_syms, result_sym):
-                self.solver.add(condition)
+                self.add_fact(condition)
         return result_sym
 
 

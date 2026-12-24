@@ -74,18 +74,24 @@ KERNEL_HOOKS = [
     "kerb_slice_zeros_int",
     "kerb_slice_zeros_f32",
     "kerb_slice_zeros_bool",
+    "kerb_slice_zeros_str",
     "kerb_slice_get_int",
     "kerb_slice_set_int",
     "kerb_slice_get_f32",
     "kerb_slice_set_f32",
     "kerb_slice_get_bool",
     "kerb_slice_set_bool",
+    "kerb_slice_get_str",
+    "kerb_slice_set_str",
     "kerb_init_args",
     "kerb_arg_count",
     "kerb_arg_at",
     "kerb_str_concat",
     "kerb_int_to_str",
     "kerb_env_get",
+    "kerb_str_byte_at",
+    "kerb_str_slice",
+    "kerb_exec_cmd_status",
 ]
 
 
@@ -265,6 +271,7 @@ class BinaryVerifier:
         self.project = None
         self.current_function = ""
         self.predicate_cache: dict[tuple, object] = {}
+        self.byte_cache: dict[tuple, object] = {}
         self.literal_addrs: dict[str, int] = {}
         self.hook_counter = 0
         self.scratch_counter = 0
@@ -978,10 +985,28 @@ class BinaryVerifier:
             pred = "path_safe" if kind == "kerb_path_safe" else "cmd_allowed"
             return self._predicate_var(state, pred, regs[0], regs[1], regs[2], regs[3])
 
-        if kind in ("kerb_slice_zeros_int", "kerb_slice_zeros_f32", "kerb_slice_zeros_bool"):
+        if kind == "kerb_str_byte_at":
+            assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
+            return self._str_byte_var(state, regs[0], regs[1], regs[2])
+
+        if kind == "kerb_str_slice":
+            assume(regs[2].SGE(0), regs[3].SGE(regs[2]), regs[3].SLE(regs[1]))
+            state.regs.rdx = regs[3] - regs[2]
+            return claripy.BVV(self.scratch_addr(state), 64)
+
+        if kind == "kerb_exec_cmd_status":
+            assume(regs[1].SGT(0))
+            return self.fresh_bv(state, "cmd_status")
+
+        if kind in ("kerb_slice_zeros_int", "kerb_slice_zeros_f32", "kerb_slice_zeros_bool", "kerb_slice_zeros_str"):
             assume(regs[0].SGE(0))
             state.regs.rdx = regs[0]
             return self.hook_fresh_id(state, "slice_id", 1023)
+
+        if kind == "kerb_slice_get_str":
+            assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
+            state.regs.rdx = self._fresh_nonneg(state, "slice_str_len")
+            return claripy.BVV(self.scratch_addr(state), 64)
 
         if kind in ("kerb_slice_get_int", "kerb_slice_get_bool", "kerb_slice_get_f32"):
             assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
@@ -993,7 +1018,7 @@ class BinaryVerifier:
                 assume(val.ULE(1))
             return val
 
-        if kind in ("kerb_slice_set_int", "kerb_slice_set_bool", "kerb_slice_set_f32"):
+        if kind in ("kerb_slice_set_int", "kerb_slice_set_bool", "kerb_slice_set_f32", "kerb_slice_set_str"):
             assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
             return zero64
 
@@ -1147,16 +1172,43 @@ class BinaryVerifier:
             return zero64
         raise AssertionError(kind)
 
+    def _str_byte_var(self, state, data, length, idx):
+        key = (str(data), str(length), str(idx))
+        if key not in self.byte_cache:
+            name = f"bin_byte_{len(self.byte_cache)}"
+            var = state.solver.BVS(name, 64) if state is not None else claripy.BVS(name, 64)
+            self.byte_cache[key] = (data, length, idx, var)
+        _, _, _, var = self.byte_cache[key]
+        if state is not None:
+            state.solver.add(var.SGE(0), var.SLE(255))
+            for other_key, (odata, olength, oidx, ovar) in self.byte_cache.items():
+                if other_key != key:
+                    state.solver.add(
+                        claripy.Or(
+                            claripy.Not(claripy.And(data == odata, length == olength, idx == oidx)),
+                            var == ovar,
+                        )
+                    )
+        return var
+
     def _predicate_var(self, state, pred: str, d0, l0, d1, l1):
         """Return a cached 0/1 symbolic Bool keyed by predicate name and both (data, len) identities."""
         key = (pred, str(d0), str(l0), str(d1), str(l1))
         if key not in self.predicate_cache:
             name = f"bin_{pred}_{len(self.predicate_cache)}"
             var = state.solver.BVS(name, 64) if state is not None else claripy.BVS(name, 64)
-            self.predicate_cache[key] = var
-        var = self.predicate_cache[key]
+            self.predicate_cache[key] = (pred, d0, l0, d1, l1, var)
+        _, _, _, _, _, var = self.predicate_cache[key]
         if state is not None:
             state.solver.add(var.ULE(1))
+            for other_key, (opred, od0, ol0, od1, ol1, ovar) in self.predicate_cache.items():
+                if other_key != key and opred == pred:
+                    state.solver.add(
+                        claripy.Or(
+                            claripy.Not(claripy.And(d0 == od0, l0 == ol0, d1 == od1, l1 == ol1)),
+                            var == ovar,
+                        )
+                    )
         return var
 
     def _fresh_nonneg(self, state, prefix: str):
@@ -1221,6 +1273,20 @@ class BinaryVerifier:
             if expr.name == "str_len":
                 arg = self.eval_binary_expr(expr.args[0], env, result_sym, function, state)
                 return BinInt(arg.length)
+            if expr.name == "str_byte_at":
+                s_arg = self.eval_binary_expr(expr.args[0], env, result_sym, function, state)
+                i_arg = self.eval_binary_expr(expr.args[1], env, result_sym, function, state)
+                return BinInt(self._str_byte_var(state, s_arg.data, s_arg.length, i_arg.value))
+            if expr.name == "str_slice":
+                s_arg = self.eval_binary_expr(expr.args[0], env, result_sym, function, state)
+                start_arg = self.eval_binary_expr(expr.args[1], env, result_sym, function, state)
+                end_arg = self.eval_binary_expr(expr.args[2], env, result_sym, function, state)
+                addr = (
+                    claripy.BVV(self.scratch_addr(state), 64)
+                    if state is not None
+                    else claripy.BVV(0, 64)
+                )
+                return BinStr(addr, end_arg.value - start_arg.value)
             if expr.name == "arg_count":
                 return BinInt(self._argc_bv(state))
             if expr.name in ("path_safe", "cmd_allowed"):
@@ -1315,6 +1381,7 @@ class BinaryVerifier:
         self.scratch_counter = 0
         self.argc_bv = None
         self.predicate_cache = {}
+        self.byte_cache = {}
         self.literal_addrs = {}
         self.loop_infos = self.collect_loop_infos(function)
         state = self.project.factory.blank_state(addr=symbol.rebased_addr)

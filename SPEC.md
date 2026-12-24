@@ -1,8 +1,8 @@
-# Kerb (`.kerb`) — v1.5 Language Specification
+# Kerb (`.kerb`) — v1.6 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v1.5** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v1.6** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
 Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
 
@@ -172,10 +172,10 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
   * Pure field reads (`s.field`) are permitted in expressions and contracts (`requires`/`ensures`/`invariant`/`decreases`). Field mutation (`s.field = expr`) requires `s` to be declared with `let mut`.
   * Z3 mapping: `SymStruct(type_name, fields)` preserving all per-field invariants and `int64_t` bounds.
   * C99 mapping: `typedef struct { ... } KerbStruct_<Name>;` emitted in dependency order; passed/returned in Stage 6 per System V AMD64 ABI (`<= 16` bytes in GP/SSE registers; `> 16` bytes as `MEMORY`-class stack contents + `sret` pointer).
-* **`Slice<T>` (`T` in `{int, f32, bool}`)**
+* **`Slice<T>` (`T` in `{int, f32, bool, str}`)**
   * Bounds-checked, zero-initialized dynamic-length array handle with `.len` (`int`, implicitly `>= 0`).
   * Indexing `s[idx]` (read) and `s[idx] = val` (write; requires `let mut` root binding) are checked at compile time in Stage 3 with an automatic obligation `0 <= idx && idx < s.len` (plus `int64_t` overflow safety on `idx` and `val`). Out-of-bounds access fails at Stage 3 with a concrete counter-example.
-  * Z3 mapping: `SymSlice(elem_type, len: z3.Int, arr: z3.Array)` with `z3.Select(arr, idx)` for reads and `z3.Store(arr, idx, val)` for writes (`z3.K(IntSort(), zero)` for `slice_zeros_*`).
+  * Z3 mapping: `SymSlice(elem_type, len: z3.Int, arr: z3.Array, ...)` with `z3.Select`/`z3.Store` (`z3.K(IntSort(), zero)` for `slice_zeros_*`). For `Slice<str>`, Z3 maintains parallel `z3.Array` maps for element length (`>= 0`, initialized to `0` for `""`) and symbolic identity (`sym_id`, distinct across indices unless written from the same `SymStr`) so stored strings never falsely alias in `path_safe` / `cmd_allowed`.
   * C99 mapping: `KerbSlice { int64_t id; int64_t len; }` backed by the slice arena in `runtime/kerb_kernels.c` (`kerb_slice_zeros_*`, `kerb_slice_get_*`, `kerb_slice_set_*`).
 
 ---
@@ -187,7 +187,7 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
 * A function may have zero or more `requires` clauses (logically conjoined with `&&`).
 * A function may have zero or more `ensures` clauses (logically conjoined with `&&`).
 * Inside `ensures`, the reserved identifier `result` refers to the function's return value.
-* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `path_safe`, `cmd_allowed`, `arg_count`, `.rows`, `.cols`, `.size`, `.len`, and struct field access `s.field`) are permitted inside `requires`, `ensures`, `invariant`, and `decreases`. Slice indexing `s[i]` is not permitted inside contract clauses.
+* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `str_byte_at`, `str_slice`, `path_safe`, `cmd_allowed`, `arg_count`, `.rows`, `.cols`, `.dim0`–`.dim3`, `.size`, `.len`, and struct field access `s.field`) are permitted inside `requires`, `ensures`, `invariant`, and `decreases`. Slice indexing `s[i]` is not permitted inside contract clauses.
 
 ### 5.2 Modular Verification Obligations
 
@@ -394,7 +394,7 @@ directory boundary. `kerb_cmd_allowed` returns `true` only if
 Stage 6 hooks both kernels as their contracts (`ensures` are definitional:
 the predicates are the contracts).
 
-### 6.3 Everyday Stdlib Primitives (v1.4)
+### 6.3 Everyday Stdlib & Self-Hosting Compiler Primitives (v1.4–v1.6)
 
 ```go
 // Pure CLI argument count (process argc >= 0; usable in requires/ensures/invariant).
@@ -418,6 +418,25 @@ fn int_to_str(n int) str
 // Reads an environment variable (requires non-empty name).
 fn env_get(name str) ToolResult<str>
     requires str_len(name) > 0
+
+// Pure byte inspection at index i (0..255; usable in contracts and while conditions).
+fn str_byte_at(s str, i int) int
+    requires i >= 0 && i < str_len(s)
+    ensures  result >= 0 && result <= 255
+
+// Pure substring view [start, end) into s (usable in contracts).
+fn str_slice(s str, start int, end int) str
+    requires start >= 0 && end >= start && end <= str_len(s)
+    ensures  str_len(result) == end - start
+
+// Allocates a zero-initialized Slice<str> of length n (each element starts as "" of length 0).
+fn slice_zeros_str(n int) Slice<str>
+    requires n >= 0
+    ensures  result.len == n
+
+// Runs a shell command and returns its exit status code (or -1 on spawn/signal failure).
+fn exec_cmd_status(cmd str) int
+    requires str_len(cmd) > 0
 ```
 
 ---
@@ -575,8 +594,8 @@ emitted.
 
 ---
 
-## 8. Explicitly Deferred Features (Post-v1.5)
+## 8. Explicitly Deferred Features (Post-v1.6)
 
-To keep v1.5 auditable and fast to build on 12 GB RAM, the following is deferred beyond v1.5:
+With `v1.6` completing string/slice/process compiler primitives, the remaining milestone is:
 
-* Self-hosted `kerbc` compiler written in Kerb (v2.0)
+* Self-hosted `kerbc` compiler written in Kerb (v2.0): emits SMT-LIB2 to the native `z3` CLI for Stage 3 and invokes `verify_binary.py` / `angr` externally for Stage 6.
