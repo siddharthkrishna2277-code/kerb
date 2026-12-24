@@ -1,0 +1,209 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+
+#include "kerb_kernels.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int failures = 0;
+
+#define CHECK(condition)                                                     \
+    do {                                                                     \
+        if (!(condition)) {                                                  \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+            failures++;                                                      \
+        }                                                                    \
+    } while (0)
+
+static int close_to(float actual, float expected) {
+    return fabsf(actual - expected) < 1e-4f;
+}
+
+static KerbStr cstr(const char *text) {
+    KerbStr result;
+    result.data = text;
+    result.len = (int64_t)strlen(text);
+    return result;
+}
+
+static int write_temp_file(char *path_template, const void *data, size_t len) {
+    int fd = mkstemp(path_template);
+    if (fd < 0) {
+        return 0;
+    }
+    if (len > 0 && write(fd, data, len) != (ssize_t)len) {
+        close(fd);
+        unlink(path_template);
+        return 0;
+    }
+    close(fd);
+    return 1;
+}
+
+static void test_weights(void) {
+    char path[] = "/tmp/kerb_kernels_weights_XXXXXX";
+    float values[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    KerbToolResultWeights opened;
+    KerbTensor slice;
+    const float *data;
+    char path2[] = "/tmp/kerb_kernels_q4_XXXXXX";
+    unsigned char packed[2] = {0x21u, 0x43u};
+    KerbToolResultWeights q4w;
+    KerbTensor dequant;
+    const float *qdata;
+    KerbToolResultWeights missing;
+
+    CHECK(write_temp_file(path, values, sizeof(values)));
+    opened = kerb_weights_open(cstr(path));
+    CHECK(opened.is_ok);
+    CHECK(opened.value.size == (int64_t)sizeof(values));
+    slice = kerb_weights_slice_f32(opened.value, 0, 2, 2);
+    CHECK(slice.id >= 0 && slice.rows == 2 && slice.cols == 2);
+    data = kerb_tensor_data_f32(slice);
+    CHECK(data != NULL);
+    if (data != NULL) {
+        CHECK(close_to(data[0], 1.0f) && close_to(data[1], 2.0f));
+        CHECK(close_to(data[2], 3.0f) && close_to(data[3], 4.0f));
+    }
+    CHECK(kerb_weights_slice_f32(opened.value, 8, 2, 2).id == -1);
+    CHECK(kerb_weights_slice_f32(opened.value, 0, 0, 2).id == -1);
+    CHECK(kerb_weights_slice_f32(opened.value, -4, 2, 2).id == -1);
+    unlink(path);
+
+    CHECK(write_temp_file(path2, packed, sizeof(packed)));
+    q4w = kerb_weights_open(cstr(path2));
+    CHECK(q4w.is_ok);
+    dequant = kerb_weights_dequant_q4(q4w.value, 0, 2, 2);
+    CHECK(dequant.id >= 0 && dequant.rows == 2 && dequant.cols == 2);
+    qdata = kerb_tensor_data_f32(dequant);
+    CHECK(qdata != NULL);
+    if (qdata != NULL) {
+        /* Low nibble first: 0x21 -> 1, 2 and 0x43 -> 3, 4. */
+        CHECK(close_to(qdata[0], 1.0f) && close_to(qdata[1], 2.0f));
+        CHECK(close_to(qdata[2], 3.0f) && close_to(qdata[3], 4.0f));
+    }
+    CHECK(kerb_weights_dequant_q4(q4w.value, 0, 1, 3).id == -1);
+    unlink(path2);
+
+    missing = kerb_weights_open(cstr("/tmp/kerb_kernels_no_such_file.bin"));
+    CHECK(!missing.is_ok);
+    CHECK(missing.err.len > 0);
+}
+
+static void test_tensor_math(void) {
+    float a_values[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    float b_values[6] = {7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
+    float expected[4] = {58.0f, 64.0f, 139.0f, 154.0f};
+    KerbTensor a = kerb_tensor_create_f32(a_values, 2, 3);
+    KerbTensor b = kerb_tensor_create_f32(b_values, 3, 2);
+    KerbTensor product = kerb_matmul_f32(a, b);
+    const float *pdata = kerb_tensor_data_f32(product);
+    KerbTensor sum = kerb_tensor_add_f32(a, a);
+    const float *sdata = kerb_tensor_data_f32(sum);
+    float rel_values[4] = {-2.0f, 0.0f, 3.5f, -0.25f};
+    KerbTensor rel_in = kerb_tensor_create_f32(rel_values, 2, 2);
+    KerbTensor rel = kerb_relu_f32(rel_in);
+    const float *rdata = kerb_tensor_data_f32(rel);
+    float soft_values[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    KerbTensor soft_in = kerb_tensor_create_f32(soft_values, 2, 2);
+    KerbTensor soft = kerb_softmax_f32(soft_in);
+    const float *odata = kerb_tensor_data_f32(soft);
+    float wide_a[5] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+    float wide_b[5] = {5.0f, 4.0f, 3.0f, 2.0f, 1.0f};
+    KerbTensor wide_product = kerb_matmul_f32(
+        kerb_tensor_create_f32(wide_a, 1, 5), kerb_tensor_create_f32(wide_b, 5, 1));
+    const float *wdata = kerb_tensor_data_f32(wide_product);
+
+    CHECK(a.id >= 0 && b.id >= 0);
+    CHECK(product.id >= 0 && product.rows == 2 && product.cols == 2);
+    CHECK(pdata != NULL);
+    if (pdata != NULL) {
+        int i;
+        for (i = 0; i < 4; i++) {
+            CHECK(close_to(pdata[i], expected[i]));
+        }
+    }
+    CHECK(sdata != NULL);
+    if (sdata != NULL) {
+        CHECK(close_to(sdata[0], 2.0f) && close_to(sdata[5], 12.0f));
+    }
+    CHECK(kerb_matmul_f32(a, a).id == -1);
+    CHECK(kerb_tensor_add_f32(a, b).id == -1);
+    CHECK(rdata != NULL);
+    if (rdata != NULL) {
+        CHECK(close_to(rdata[0], 0.0f) && close_to(rdata[1], 0.0f));
+        CHECK(close_to(rdata[2], 3.5f) && close_to(rdata[3], 0.0f));
+    }
+    CHECK(odata != NULL);
+    if (odata != NULL) {
+        CHECK(close_to(odata[0], 0.5f) && close_to(odata[1], 0.5f));
+        CHECK(close_to(odata[2], 0.5f) && close_to(odata[3], 0.5f));
+    }
+    CHECK(wdata != NULL);
+    if (wdata != NULL) {
+        CHECK(close_to(wdata[0], 35.0f));
+    }
+    CHECK(kerb_tensor_create_f32(a_values, 0, 3).id == -1);
+    CHECK(kerb_tensor_create_f32(NULL, 1, 1).id == -1);
+    {
+        KerbTensor invalid;
+        invalid.id = -1;
+        invalid.rows = 1;
+        invalid.cols = 1;
+        CHECK(kerb_tensor_data_f32(invalid) == NULL);
+    }
+}
+
+static void test_tools(void) {
+    char path[] = "/tmp/kerb_kernels_text_XXXXXX";
+    int fd = mkstemp(path);
+    KerbToolResultBool written;
+    KerbToolResultStr read_back;
+    KerbToolResultStr missing;
+    KerbToolResultStr executed;
+    KerbToolResultStr failed_cmd;
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        close(fd);
+    }
+    written = kerb_fs_write(cstr(path), cstr("verified by kerb"));
+    CHECK(written.is_ok && written.value);
+    read_back = kerb_fs_read(cstr(path));
+    CHECK(read_back.is_ok);
+    CHECK(read_back.value.len == 16);
+    CHECK(read_back.value.data != NULL &&
+          memcmp(read_back.value.data, "verified by kerb", 16) == 0);
+    free((void *)read_back.value.data);
+    unlink(path);
+
+    missing = kerb_fs_read(cstr("/tmp/kerb_kernels_no_such_file.txt"));
+    CHECK(!missing.is_ok && missing.err.len > 0);
+
+    executed = kerb_exec_cmd(cstr("printf hello"));
+    CHECK(executed.is_ok);
+    CHECK(executed.value.len == 5);
+    CHECK(executed.value.data != NULL &&
+          memcmp(executed.value.data, "hello", 5) == 0);
+    free((void *)executed.value.data);
+
+    failed_cmd = kerb_exec_cmd(cstr("false"));
+    CHECK(!failed_cmd.is_ok && failed_cmd.err.len > 0);
+
+    CHECK(kerb_print(cstr("kernel print\n")) == 0);
+}
+
+int main(void) {
+    test_weights();
+    test_tensor_math();
+    test_tools();
+    if (failures != 0) {
+        fprintf(stderr, "test_kernels: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("test_kernels: all tests passed\n");
+    return 0;
+}

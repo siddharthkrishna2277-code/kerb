@@ -1,0 +1,104 @@
+#ifndef KERB_KERNELS_H
+#define KERB_KERNELS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Handles exchanged with generated Kerb C99. Tensor and weights handles
+ * carry small integer ids that index fixed-capacity arena tables inside
+ * kerb_kernels.c; generated code never sees kernel-internal pointers. */
+typedef struct {
+    const char *data;
+    int64_t len;
+} KerbStr;
+
+typedef struct {
+    int64_t id;
+    int64_t size;
+} KerbWeights;
+
+typedef struct {
+    int64_t id;
+    int64_t rows;
+    int64_t cols;
+} KerbTensor;
+
+typedef struct {
+    bool is_ok;
+    KerbWeights value;
+    KerbStr err;
+} KerbToolResultWeights;
+
+typedef struct {
+    bool is_ok;
+    KerbStr value;
+    KerbStr err;
+} KerbToolResultStr;
+
+typedef struct {
+    bool is_ok;
+    bool value;
+    KerbStr err;
+} KerbToolResultBool;
+
+/* On success-with-allocation (kerb_fs_read, kerb_exec_cmd), value.data is
+ * malloc-owned by the caller. err.data on failure points to a string
+ * literal and must not be freed. Tensor/weights arena entries are owned
+ * by the runtime for the lifetime of the process. Requires -mavx2 -mfma
+ * for the AVX2 kernels (a portable scalar path is used otherwise). */
+
+/* weights_open: requires path.len > 0.
+ * Ensures ok -> value.size is the file size; err -> err.len > 0. */
+KerbToolResultWeights kerb_weights_open(KerbStr path);
+
+/* weights_slice_f32: requires offset >= 0, rows > 0, cols > 0, and
+ * offset + rows * cols * 4 <= w.size.
+ * Ensures result.rows == rows && result.cols == cols (zero-copy view;
+ * on invalid input result.id == -1). */
+KerbTensor kerb_weights_slice_f32(KerbWeights w, int64_t offset, int64_t rows, int64_t cols);
+
+/* weights_dequant_q4: requires offset >= 0, rows > 0, cols > 0,
+ * (rows * cols) % 2 == 0, and offset + (rows * cols) / 2 <= w.size.
+ * Each byte unpacks to two f32 elements, low nibble first, converted
+ * directly from the unsigned nibble value (0..15).
+ * Ensures result.rows == rows && result.cols == cols (on invalid
+ * input result.id == -1). */
+KerbTensor kerb_weights_dequant_q4(KerbWeights w, int64_t offset, int64_t rows, int64_t cols);
+
+/* matmul: requires a.cols == b.rows. Ensures result.rows == a.rows &&
+ * result.cols == b.cols (on invalid input result.id == -1). */
+KerbTensor kerb_matmul_f32(KerbTensor a, KerbTensor b);
+
+/* tensor_add: requires a.rows == b.rows && a.cols == b.cols.
+ * Ensures result.rows == a.rows && result.cols == a.cols. */
+KerbTensor kerb_tensor_add_f32(KerbTensor a, KerbTensor b);
+
+/* relu: ensures result.rows == x.rows && result.cols == x.cols. */
+KerbTensor kerb_relu_f32(KerbTensor x);
+
+/* softmax: row-wise. Ensures result.rows == x.rows && result.cols == x.cols. */
+KerbTensor kerb_softmax_f32(KerbTensor x);
+
+/* Tensor construction/inspection for embedders and tests: creates an
+ * owned copy of data (result.id == -1 on invalid dims/allocation
+ * failure or arena exhaustion); data accessor returns NULL for an
+ * invalid handle. */
+KerbTensor kerb_tensor_create_f32(const float *data, int64_t rows, int64_t cols);
+const float *kerb_tensor_data_f32(KerbTensor tensor);
+
+/* fs_read: requires path.len > 0. Ensures ok -> value is the file
+ * contents; err -> err.len > 0. */
+KerbToolResultStr kerb_fs_read(KerbStr path);
+
+/* fs_write: requires path.len > 0. Ensures ok -> value == true. */
+KerbToolResultBool kerb_fs_write(KerbStr path, KerbStr content);
+
+/* exec_cmd: requires cmd.len > 0. Runs the command via popen and
+ * captures stdout; a non-zero exit status is an err result. */
+KerbToolResultStr kerb_exec_cmd(KerbStr cmd);
+
+/* print: writes msg to stdout. Ensures result == 0. */
+int64_t kerb_print(KerbStr msg);
+
+#endif
