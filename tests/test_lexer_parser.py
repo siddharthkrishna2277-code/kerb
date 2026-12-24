@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from src.ast_nodes import (
+    AssignStmt,
     BinaryOp,
     BoolLit,
     CallExpr,
@@ -22,6 +23,7 @@ from src.ast_nodes import (
     ToolResultType,
     UnaryOp,
     WeightsType,
+    WhileStmt,
 )
 from src.lexer import LexError, tokenize
 from src.parser import ParseError, parse, parse_file
@@ -590,3 +592,64 @@ def test_parser_error_position_is_exact_for_bad_field():
         parse(source, filename="field.kerb")
     assert str(excinfo.value).startswith("field.kerb:2:14: error:")
     assert "expected field" in str(excinfo.value)
+
+
+# v1.2: let mut, AssignStmt, WhileStmt
+
+
+def test_lex_and_parse_mut_assign_and_while():
+    tokens = kinds_values("let mut x = 0 while x < 10 invariant x >= 0 invariant x <= 10 decreases 10 - x { x = x + 1 }")
+    kinds = [kind for kind, _ in tokens]
+    assert "MUT" in kinds
+    assert "WHILE" in kinds
+    assert kinds.count("INVARIANT") == 2
+    assert "DECREASES" in kinds
+
+    fn = first_function(
+        "fn f(n int) int {\n"
+        "    let mut i = 0\n"
+        "    let mut acc int = 0\n"
+        "    while i < n\n"
+        "        invariant i >= 0\n"
+        "        invariant acc >= 0\n"
+        "        decreases n - i\n"
+        "    {\n"
+        "        acc = acc + i\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return acc\n"
+        "}"
+    )
+    assert isinstance(fn.body[0], LetStmt)
+    assert fn.body[0].mutable is True
+    assert isinstance(fn.body[1], LetStmt)
+    assert fn.body[1].mutable is True
+    assert isinstance(fn.body[2], WhileStmt)
+    loop = fn.body[2]
+    assert len(loop.invariants) == 2
+    assert isinstance(loop.body[0], AssignStmt)
+    assert loop.body[0].name == "acc"
+
+
+def test_parser_rejects_while_missing_invariant_or_decreases():
+    with pytest.raises(ParseError) as exc1:
+        parse("fn f(n int) int { while n > 0 decreases n { return 0 } return 0 }")
+    assert "invariant" in str(exc1.value)
+
+    with pytest.raises(ParseError) as exc2:
+        parse("fn f(n int) int { while n > 0 invariant n >= 0 { return 0 } return 0 }")
+    assert "decreases" in str(exc2.value)
+
+    with pytest.raises(ParseError) as exc3:
+        parse("fn f() int { 1 = 2 return 0 }")
+    assert "assignment target" in str(exc3.value)
+
+    with pytest.raises(ParseError) as exc4:
+        parse("fn f() int { result = 2 return 0 }")
+    assert "assignment target" in str(exc4.value)
+
+
+def test_parses_v12_examples():
+    for name in ("multi_layer_mlp.kerb", "retry_agent.kerb"):
+        program = parse_file(EXAMPLES / name)
+        assert len(program.functions) >= 2

@@ -1,0 +1,48 @@
+fn retry_write(root str, target str, content str, max_retries int) int
+    requires path_safe(root, target)
+    requires str_len(root) > 0
+    requires str_len(target) > 0
+    requires max_retries >= 1 && max_retries <= 16
+    ensures result == 0 || result == 1
+{
+    let mut attempts = 0
+    let mut succeeded = false
+    while attempts < max_retries && !succeeded
+        invariant attempts >= 0 && attempts <= max_retries
+        decreases max_retries - attempts
+    {
+        let res = fs_write(target, content)
+        match res {
+            ok(saved) => {
+                succeeded = true
+                attempts = attempts + 1
+            }
+            err(msg) => {
+                print(msg)
+                attempts = attempts + 1
+            }
+        }
+    }
+    if succeeded {
+        return 0
+    } else {
+        return 1
+    }
+}
+
+fn main() int {
+    let root = "workspace"
+    let target = "workspace/retry_out.txt"
+    if path_safe(root, target) {
+        let code = retry_write(root, target, "retried ok", 3)
+        if code == 0 {
+            print("retry write ok")
+            return 0
+        } else {
+            return 1
+        }
+    } else {
+        print("unsafe path")
+        return 1
+    }
+}

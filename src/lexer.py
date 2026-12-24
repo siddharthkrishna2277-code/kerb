@@ -20,8 +20,12 @@ class LexError(Exception):
 KEYWORDS = {
     "fn": "FN",
     "let": "LET",
+    "mut": "MUT",
     "if": "IF",
     "else": "ELSE",
+    "while": "WHILE",
+    "invariant": "INVARIANT",
+    "decreases": "DECREASES",
     "return": "RETURN",
     "requires": "REQUIRES",
     "ensures": "ENSURES",

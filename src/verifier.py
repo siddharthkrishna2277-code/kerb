@@ -4,6 +4,7 @@ from pathlib import Path
 import z3
 
 from .ast_nodes import (
+    AssignStmt,
     BinaryOp,
     BoolLit,
     CallExpr,
@@ -29,6 +30,7 @@ from .ast_nodes import (
     Type,
     UnaryOp,
     WeightsType,
+    WhileStmt,
 )
 from .parser import parse_file
 from .typecheck import BUILTINS, typecheck
@@ -265,6 +267,80 @@ class Verifier:
         self.fresh_counter += 1
         return self.fresh_sym(type_, f"{callee}#{self.fresh_counter}")
 
+    def fresh_sym_like(self, sym: Sym, prefix: str, register_name: str | None = None) -> Sym:
+        if isinstance(sym, SymInt):
+            var = self.fresh_int(prefix)
+            if register_name is not None:
+                self.register_display(var, register_name)
+            return SymInt(var)
+        if isinstance(sym, SymBool):
+            var = z3.Bool(prefix)
+            if register_name is not None:
+                self.register_display(var, register_name)
+            return SymBool(var)
+        if isinstance(sym, SymFloat):
+            var = z3.Real(prefix)
+            if register_name is not None:
+                self.register_display(var, register_name)
+            return SymFloat(var)
+        if isinstance(sym, SymStr):
+            length = self.fresh_int(f"{prefix}.length")
+            self.solver.add(length >= 0)
+            if register_name is not None:
+                self.register_display(length, f"{register_name}.length")
+            return SymStr(length, self.fresh_str_id(prefix))
+        if isinstance(sym, SymWeights):
+            size = self.fresh_int(f"{prefix}.size")
+            self.solver.add(size >= 0)
+            if register_name is not None:
+                self.register_display(size, f"{register_name}.size")
+            return SymWeights(size)
+        if isinstance(sym, SymTensor):
+            rows = self.fresh_int(f"{prefix}.rows")
+            cols = self.fresh_int(f"{prefix}.cols")
+            self.solver.add(rows > 0, cols > 0)
+            if register_name is not None:
+                self.register_display(rows, f"{register_name}.rows")
+                self.register_display(cols, f"{register_name}.cols")
+            return SymTensor(rows, cols)
+        if isinstance(sym, SymToolResult):
+            ok = self.fresh_sym_like(sym.ok, f"{prefix}.ok", f"{register_name}.ok" if register_name else None)
+            err = self.fresh_sym_like(sym.err, f"{prefix}.err", f"{register_name}.err" if register_name else None)
+            return SymToolResult(ok, err)  # type: ignore[arg-type]
+        raise AssertionError(f"unknown sym {sym!r}")
+
+    def ite_sym(self, cond, then_sym: Sym, else_sym: Sym) -> Sym:
+        if isinstance(then_sym, SymInt):
+            assert isinstance(else_sym, SymInt)
+            return SymInt(z3.If(cond, then_sym.value, else_sym.value))
+        if isinstance(then_sym, SymBool):
+            assert isinstance(else_sym, SymBool)
+            return SymBool(z3.If(cond, then_sym.value, else_sym.value))
+        if isinstance(then_sym, SymFloat):
+            assert isinstance(else_sym, SymFloat)
+            return SymFloat(z3.If(cond, then_sym.value, else_sym.value))
+        if isinstance(then_sym, SymStr):
+            assert isinstance(else_sym, SymStr)
+            return SymStr(
+                z3.If(cond, then_sym.length, else_sym.length),
+                z3.If(cond, then_sym.sym_id, else_sym.sym_id),
+            )
+        if isinstance(then_sym, SymWeights):
+            assert isinstance(else_sym, SymWeights)
+            return SymWeights(z3.If(cond, then_sym.size, else_sym.size))
+        if isinstance(then_sym, SymTensor):
+            assert isinstance(else_sym, SymTensor)
+            return SymTensor(
+                z3.If(cond, then_sym.rows, else_sym.rows),
+                z3.If(cond, then_sym.cols, else_sym.cols),
+            )
+        if isinstance(then_sym, SymToolResult):
+            assert isinstance(else_sym, SymToolResult)
+            err = self.ite_sym(cond, then_sym.err, else_sym.err)
+            assert isinstance(err, SymStr)
+            return SymToolResult(self.ite_sym(cond, then_sym.ok, else_sym.ok), err)
+        raise AssertionError(f"unknown sym {then_sym!r}")
+
     # Environment
 
     def lookup(self, name: str) -> Sym:
@@ -408,32 +484,96 @@ class Verifier:
             if not top_level:
                 self.env.pop()
 
+    def block_returns(self, statements) -> bool:
+        return any(self.stmt_returns(stmt) for stmt in statements)
+
     def stmt_returns(self, stmt: Stmt) -> bool:
         if isinstance(stmt, ReturnStmt):
             return True
         if isinstance(stmt, IfStmt):
-            if not any(self.stmt_returns(s) for s in stmt.then_body):
+            if not self.block_returns(stmt.then_body):
                 return False
             if isinstance(stmt.else_body, IfStmt):
                 return self.stmt_returns(stmt.else_body)
             if stmt.else_body is None:
                 return False
-            return any(self.stmt_returns(s) for s in stmt.else_body)
+            return self.block_returns(stmt.else_body)
         if isinstance(stmt, MatchStmt):
-            return any(self.stmt_returns(s) for s in stmt.ok_body) and any(
-                self.stmt_returns(s) for s in stmt.err_body
-            )
+            return self.block_returns(stmt.ok_body) and self.block_returns(stmt.err_body)
         return False
+
+    def snapshot_env(self) -> list[dict[str, Sym]]:
+        return [dict(scope) for scope in self.env]
+
+    def restore_env(self, snap: list[dict[str, Sym]]) -> None:
+        self.env = [dict(scope) for scope in snap]
+
+    def merge_env(self, cond, left_env: list[dict[str, Sym]], right_env: list[dict[str, Sym]]) -> None:
+        for scope, left_scope, right_scope in zip(self.env, left_env, right_env):
+            for name in list(scope.keys()):
+                if left_scope[name] is not right_scope[name]:
+                    scope[name] = self.ite_sym(cond, left_scope[name], right_scope[name])
+
+    def eval_spec_expr(self, expr: Expr) -> Sym:
+        outer_obligations = self.check_obligations
+        self.check_obligations = False
+        try:
+            return self.eval_expr(expr)
+        finally:
+            self.check_obligations = outer_obligations
+
+    def _assigned_vars(self, stmts, outer_names: set[str], local_names: set[str]) -> set[str]:
+        assigned: set[str] = set()
+        locals_here = set(local_names)
+        for stmt in stmts:
+            if isinstance(stmt, LetStmt):
+                locals_here.add(stmt.name)
+            elif isinstance(stmt, AssignStmt):
+                if stmt.name in outer_names and stmt.name not in locals_here:
+                    assigned.add(stmt.name)
+            elif isinstance(stmt, IfStmt):
+                assigned |= self._assigned_vars(stmt.then_body, outer_names, locals_here)
+                if isinstance(stmt.else_body, IfStmt):
+                    assigned |= self._assigned_vars((stmt.else_body,), outer_names, locals_here)
+                elif stmt.else_body is not None:
+                    assigned |= self._assigned_vars(stmt.else_body, outer_names, locals_here)
+            elif isinstance(stmt, MatchStmt):
+                assigned |= self._assigned_vars(stmt.ok_body, outer_names, locals_here | {stmt.ok_param})
+                assigned |= self._assigned_vars(stmt.err_body, outer_names, locals_here | {stmt.err_param})
+            elif isinstance(stmt, WhileStmt):
+                assigned |= self._assigned_vars(stmt.body, outer_names, locals_here)
+        return assigned
+
+    def _havoc_vars(self, names: list[str], register: bool = True) -> None:
+        for name in names:
+            for scope in reversed(self.env):
+                if name in scope:
+                    self.fresh_counter += 1
+                    scope[name] = self.fresh_sym_like(
+                        scope[name],
+                        f"{name}#{self.fresh_counter}",
+                        register_name=name if register else None,
+                    )
+                    break
 
     def check_stmt(self, stmt: Stmt):
         if isinstance(stmt, LetStmt):
             self.env[-1][stmt.name] = self.eval_expr(stmt.value)
+        elif isinstance(stmt, AssignStmt):
+            value_sym = self.eval_expr(stmt.value)
+            for scope in reversed(self.env):
+                if stmt.name in scope:
+                    scope[stmt.name] = value_sym
+                    return
+            raise AssertionError(f"unbound identifier {stmt.name} in assign")
         elif isinstance(stmt, ReturnStmt):
             self.check_return(stmt)
         elif isinstance(stmt, ExprStmt):
             self.eval_expr(stmt.expr)
         elif isinstance(stmt, IfStmt):
             self.check_if(stmt)
+        elif isinstance(stmt, WhileStmt):
+            self.check_while(stmt)
         elif isinstance(stmt, MatchStmt):
             self.check_match(stmt)
         else:
@@ -442,52 +582,156 @@ class Verifier:
     def check_if(self, stmt: IfStmt):
         cond = self.eval_expr(stmt.cond)
         assert isinstance(cond, SymBool)
+        pre_env = self.snapshot_env()
+
         self.solver.push()
         self.solver.add(cond.value)
         try:
             self.check_block(stmt.then_body)
+            then_returns = self.block_returns(stmt.then_body)
+            then_env = self.snapshot_env()
         finally:
             self.solver.pop()
-        if isinstance(stmt.else_body, IfStmt):
+
+        self.restore_env(pre_env)
+        if stmt.else_body is not None:
             self.solver.push()
             self.solver.add(z3.Not(cond.value))
             try:
-                self.check_stmt(stmt.else_body)
+                if isinstance(stmt.else_body, IfStmt):
+                    self.check_stmt(stmt.else_body)
+                    else_returns = self.stmt_returns(stmt.else_body)
+                else:
+                    self.check_block(stmt.else_body)
+                    else_returns = self.block_returns(stmt.else_body)
+                else_env = self.snapshot_env()
             finally:
                 self.solver.pop()
-        elif stmt.else_body is not None:
-            self.solver.push()
+        else:
+            else_returns = False
+            else_env = pre_env
+
+        if then_returns and not else_returns:
+            self.restore_env(else_env)
             self.solver.add(z3.Not(cond.value))
-            try:
-                self.check_block(stmt.else_body)
-            finally:
-                self.solver.pop()
+        elif else_returns and not then_returns:
+            self.restore_env(then_env)
+            self.solver.add(cond.value)
+        elif not then_returns and not else_returns:
+            self.merge_env(cond.value, then_env, else_env)
+
+    def check_while(self, stmt: WhileStmt):
+        for inv in stmt.invariants:
+            inv_sym = self.eval_spec_expr(inv)
+            assert isinstance(inv_sym, SymBool)
+            self.prove_unsat(
+                z3.Not(inv_sym.value),
+                inv.span,
+                f"loop invariant base case failed: {expr_to_string(inv)}",
+            )
+
+        outer_names = {name for scope in self.env for name in scope}
+        modified = sorted(self._assigned_vars(stmt.body, outer_names, set()))
+
+        pre_env = self.snapshot_env()
+        saved_display = list(self.display_vars)
+        saved_seen = set(self._display_seen)
+        self.solver.push()
+        try:
+            self._havoc_vars(modified, register=True)
+            for inv in stmt.invariants:
+                inv_sym = self.eval_spec_expr(inv)
+                assert isinstance(inv_sym, SymBool)
+                self.solver.add(inv_sym.value)
+
+            cond = self.eval_expr(stmt.cond)
+            assert isinstance(cond, SymBool)
+            self.solver.add(cond.value)
+
+            old_dec = self.eval_spec_expr(stmt.decreases)
+            assert isinstance(old_dec, SymInt)
+            self.prove_unsat(
+                old_dec.value < 0,
+                stmt.decreases.span,
+                f"loop decreases measure may be negative: {expr_to_string(stmt.decreases)} >= 0",
+            )
+
+            self.check_block(stmt.body)
+            if not self.block_returns(stmt.body):
+                for inv in stmt.invariants:
+                    post_inv = self.eval_spec_expr(inv)
+                    assert isinstance(post_inv, SymBool)
+                    self.prove_unsat(
+                        z3.Not(post_inv.value),
+                        inv.span,
+                        f"loop invariant not preserved: {expr_to_string(inv)}",
+                    )
+                new_dec = self.eval_spec_expr(stmt.decreases)
+                assert isinstance(new_dec, SymInt)
+                self.prove_unsat(
+                    z3.Not(z3.And(new_dec.value >= 0, new_dec.value < old_dec.value)),
+                    stmt.decreases.span,
+                    f"loop decreases measure not strictly decreasing: {expr_to_string(stmt.decreases)}",
+                )
+        finally:
+            self.solver.pop()
+            self.restore_env(pre_env)
+            self.display_vars = saved_display
+            self._display_seen = saved_seen
+
+        self._havoc_vars(modified, register=True)
+        for inv in stmt.invariants:
+            inv_sym = self.eval_spec_expr(inv)
+            assert isinstance(inv_sym, SymBool)
+            self.solver.add(inv_sym.value)
+        post_cond = self.eval_spec_expr(stmt.cond)
+        assert isinstance(post_cond, SymBool)
+        self.solver.add(z3.Not(post_cond.value))
 
     def check_match(self, stmt: MatchStmt):
         scrutinee = self.eval_expr(stmt.expr)
         assert isinstance(scrutinee, SymToolResult)
+        self.fresh_counter += 1
+        ok_cond = z3.Bool(f"match_ok#{self.fresh_counter}")
+        pre_env = self.snapshot_env()
 
         self.solver.push()
+        self.solver.add(ok_cond)
         self.env.append({stmt.ok_param: scrutinee.ok})
         try:
             for inner in stmt.ok_body:
                 self.check_stmt(inner)
                 if self.stmt_returns(inner):
                     break
-        finally:
+            ok_returns = self.block_returns(stmt.ok_body)
             self.env.pop()
+            ok_env = self.snapshot_env()
+        finally:
             self.solver.pop()
 
+        self.restore_env(pre_env)
         self.solver.push()
+        self.solver.add(z3.Not(ok_cond))
         self.env.append({stmt.err_param: scrutinee.err})
         try:
             for inner in stmt.err_body:
                 self.check_stmt(inner)
                 if self.stmt_returns(inner):
                     break
-        finally:
+            err_returns = self.block_returns(stmt.err_body)
             self.env.pop()
+            err_env = self.snapshot_env()
+        finally:
             self.solver.pop()
+
+        if ok_returns and not err_returns:
+            self.restore_env(err_env)
+            self.solver.add(z3.Not(ok_cond))
+        elif err_returns and not ok_returns:
+            self.restore_env(ok_env)
+            self.solver.add(ok_cond)
+        elif not ok_returns and not err_returns:
+            self.merge_env(ok_cond, ok_env, err_env)
 
     def check_return(self, stmt: ReturnStmt):
         function = self.functions[self.current_function]

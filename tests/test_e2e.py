@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from src.backend import CFLAGS, compile_c
+from src.backend import CFLAGS, PLANE_A_CFLAGS, compile_c
 from src.codegen_c import generate_c
 from src.parser import parse, parse_file
 from src.typecheck import typecheck
@@ -555,3 +555,206 @@ def test_freeze_contracts_build_json_rejection_leaves_no_binary(tmp_path):
     assert payload["function"] == "write_generated_code"
     assert "requires" in payload["violated_contract"]
     assert not output.exists()
+
+
+# v1.2: verified while loops (let mut, invariant, decreases), split flags, Stage 6 cut-points
+
+
+def test_split_compile_flags_configured():
+    assert PLANE_A_CFLAGS == ["-std=c99", "-O1", "-fno-unroll-loops", "-Wall", "-Werror"]
+    assert CFLAGS == ["-std=c99", "-O3", "-mavx2", "-mfma", "-Wall", "-Werror"]
+
+
+def _mlp_reference(x_mat, weight_mats):
+    import math
+
+    h = [list(row) for row in x_mat]
+    for w_mat in weight_mats:
+        prod = [
+            [sum(h[i][k] * w_mat[k][j] for k in range(len(w_mat))) for j in range(len(w_mat[0]))]
+            for i in range(len(h))
+        ]
+        h = [[max(0.0, v) for v in row] for row in prod]
+    out = []
+    for row in h:
+        peak = max(row)
+        exps = [math.exp(v - peak) for v in row]
+        total = sum(exps)
+        out.append([v / total for v in exps])
+    return out
+
+
+def test_multi_layer_mlp_builds_runs_and_matches_reference(tmp_path):
+    import struct
+
+    x_mat = [
+        [0.5, -1.0, 1.5, 0.25],
+        [-0.5, 2.0, 0.75, -1.25],
+    ]
+    w1 = [
+        [0.5, -0.25, 0.75, 0.1],
+        [-0.5, 1.0, 0.25, -0.75],
+        [0.25, 0.5, -0.5, 1.0],
+        [0.75, -0.5, 0.25, 0.5],
+    ]
+    w2 = [
+        [1.0, -0.5, 0.25, 0.0],
+        [0.25, 0.75, -0.5, 0.5],
+        [-0.25, 0.5, 1.0, -0.25],
+        [0.5, -0.25, 0.25, 0.75],
+    ]
+    w3 = [
+        [0.5, 0.25, -0.5, 1.0],
+        [-0.75, 0.5, 0.25, -0.25],
+        [0.25, -0.5, 0.75, 0.5],
+        [1.0, 0.25, -0.25, 0.5],
+    ]
+    flat = [v for mat in (x_mat, w1, w2, w3) for row in mat for v in row]
+    weights_bytes = struct.pack(f"<{len(flat)}f", *flat)
+    assert len(weights_bytes) == 224
+    (tmp_path / "mlp_weights.bin").write_bytes(weights_bytes)
+
+    binary = tmp_path / "multi_layer_mlp"
+    result = run_kerbc("build", "examples/multi_layer_mlp.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    run = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    actual_rows = [[float(tok) for tok in line.split()] for line in run.stdout.strip().splitlines()]
+    expected_rows = _mlp_reference(x_mat, [w1, w2, w3])
+    assert len(actual_rows) == len(expected_rows)
+    for actual_row, expected_row in zip(actual_rows, expected_rows):
+        assert len(actual_row) == len(expected_row)
+        for actual, want in zip(actual_row, expected_row):
+            assert abs(actual - want) <= 1e-5, (actual, want)
+
+
+def test_retry_agent_builds_and_runs(tmp_path):
+    binary = tmp_path / "retry_agent"
+    result = run_kerbc("build", "examples/retry_agent.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    (tmp_path / "workspace").mkdir()
+    run = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert "retry write ok" in run.stdout
+    assert (tmp_path / "workspace" / "retry_out.txt").read_text(encoding="utf-8") == "retried ok"
+
+
+def test_loop_negative_stages_leave_no_c_or_binary(tmp_path):
+    import json
+
+    # Stage 1: missing invariant/decreases
+    no_inv = tmp_path / "no_inv.kerb"
+    no_inv.write_text(
+        "fn main() int { let mut i = 0\n while i < 3 { i = i + 1 }\n return i }\n",
+        encoding="utf-8",
+    )
+    out1 = tmp_path / "out1"
+    r1 = run_kerbc("build", "--json", str(no_inv), "-o", str(out1))
+    assert r1.returncode == 1
+    p1 = json.loads(r1.stdout)
+    assert p1["stage"] == 1
+    assert not out1.exists()
+
+    # Stage 2: reassigning immutable let
+    immut = tmp_path / "immut.kerb"
+    immut.write_text(
+        "fn main() int { let x = 0\n x = 1\n return x }\n",
+        encoding="utf-8",
+    )
+    out2 = tmp_path / "out2"
+    r2 = run_kerbc("build", "--json", str(immut), "-o", str(out2))
+    assert r2.returncode == 1
+    p2 = json.loads(r2.stdout)
+    assert p2["stage"] == 2
+    assert not out2.exists()
+
+    # Stage 3: non-terminating loop
+    non_term = tmp_path / "non_term.kerb"
+    non_term.write_text(
+        "fn bad_loop(n int) int requires n >= 0 && n <= 10 {\n"
+        "    let mut i = 0\n"
+        "    while i < n invariant i >= 0 && i <= n decreases n - i { i = i }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return bad_loop(5) }\n",
+        encoding="utf-8",
+    )
+    out3 = tmp_path / "out3"
+    r3 = run_kerbc("build", "--json", str(non_term), "-o", str(out3))
+    assert r3.returncode == 1
+    p3 = json.loads(r3.stdout)
+    assert p3["stage"] == 3
+    assert p3["function"] == "bad_loop"
+    assert "not strictly decreasing" in p3["violated_contract"]
+    assert p3["counter_example"] is not None
+    assert not out3.exists()
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".c"] == []
+
+
+def test_confirm_binary_rejects_broken_loop_and_deletes(tmp_path):
+    good_src = (
+        "fn f(n int) int requires n >= 0 && n <= 100 ensures result == n {\n"
+        "    let mut i = 0\n"
+        "    while i < n invariant i >= 0 && i <= n decreases n - i {\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return 0 }\n"
+    )
+    program = parse(good_src, filename="broken_loop_bin.kerb")
+    typecheck(program)
+
+    bad_c = tmp_path / "broken_loop.c"
+    bad_c.write_text(
+        '#include <stdint.h>\n'
+        '#include "kerb_kernels.h"\n'
+        "__attribute__((noinline, used)) int64_t f(int64_t n) {\n"
+        "    int64_t i = 0;\n"
+        "    void *__kerb_cp_0[] = { (void *)&i };\n"
+        "    while (kerb_loop_cutpoint(0, 0, __kerb_cp_0, 1), (i < n)) {\n"
+        "        kerb_loop_cutpoint(1, 0, __kerb_cp_0, 1);\n"
+        "        i = i + 0;\n"
+        "    }\n"
+        "    kerb_loop_cutpoint(2, 0, (void **)0, 0);\n"
+        "    return i;\n"
+        "}\n"
+        "int main(void) { return 0; }\n",
+        encoding="utf-8",
+    )
+    binary = tmp_path / "broken_loop_bin"
+    compile_c(bad_c, binary)
+    assert binary.is_file()
+    with pytest.raises(BinaryVerificationError) as excinfo:
+        confirm_binary(binary, program)
+    assert "not strictly decreasing" in str(excinfo.value)
+    assert not binary.exists()
+
+
+def test_multi_layer_mlp_build_peak_rss_under_2gb(tmp_path):
+    output = tmp_path / "multi_layer_mlp_rss"
+    if shutil.which("time") is None or not Path("/usr/bin/time").exists():
+        pytest.skip("/usr/bin/time not available")
+    result = subprocess.run(
+        [
+            "/usr/bin/time", "-v",
+            sys.executable, str(ROOT / "kerbc.py"), "build",
+            "examples/multi_layer_mlp.kerb", "-o", str(output),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.is_file()
+    match = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", result.stderr)
+    assert match is not None, result.stderr
+    peak_kb = int(match.group(1))
+    assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"

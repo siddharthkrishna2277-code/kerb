@@ -454,3 +454,75 @@ def test_sandbox_predicate_argument_types_enforced():
     check_error("fn f(a int, b str) bool { return path_safe(a, b) }", "argument type mismatch in call to 'path_safe'")
     check_error("fn f(a str) bool { return cmd_allowed(a) }", "expects 2 argument(s), got 1")
     check_error("fn f(a str, b str) int { return path_safe(a, b) }", "return type mismatch")
+
+
+# Mutability & verified while loops (v1.2)
+
+
+def test_mut_reassignment_and_while_valid():
+    check(
+        "fn f(n int) int {\n"
+        "    let mut i = 0\n"
+        "    while i < n\n"
+        "        invariant i >= 0\n"
+        "        decreases n - i\n"
+        "    {\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return i\n"
+        "}"
+    )
+
+
+def test_immutable_reassignment_rejected_at_stage2():
+    check_error(
+        "fn f() int { let x = 1\n x = 2\n return x }",
+        "cannot assign to immutable variable 'x'",
+    )
+    check_error(
+        "fn f(x int) int { x = 2\n return x }",
+        "cannot assign to immutable variable 'x'",
+    )
+
+
+def test_assign_type_mismatch_and_undefined_rejected():
+    check_error(
+        "fn f() int { let mut x = 1\n x = true\n return x }",
+        "type mismatch in assignment to 'x'",
+    )
+    check_error(
+        "fn f() int { y = 1\n return 0 }",
+        "undefined identifier 'y'",
+    )
+
+
+def test_while_clause_types_and_purity_enforced():
+    check_error(
+        "fn f() int { while 1 invariant true decreases 0 { return 0 } return 0 }",
+        "'while' condition must be bool",
+    )
+    check_error(
+        "fn f() int { while false invariant 1 decreases 0 { return 0 } return 0 }",
+        "'invariant' clause must have type bool",
+    )
+    check_error(
+        "fn f() int { while false invariant true decreases true { return 0 } return 0 }",
+        "'decreases' clause must have type int",
+    )
+    check_error(
+        "fn f() int { while false invariant print(\"x\") == 0 decreases 0 { return 0 } return 0 }",
+        "impure call 'print' in 'invariant' contract",
+    )
+    check_error(
+        "fn f() int { while false invariant true decreases print(\"x\") { return 0 } return 0 }",
+        "impure call 'print' in 'decreases' contract",
+    )
+
+
+def test_while_does_not_satisfy_exhaustive_return():
+    check_error(
+        "fn f(n int) int {\n"
+        "    while n > 0 invariant n >= 0 decreases n { return 0 }\n"
+        "}",
+        "may finish without returning a value",
+    )

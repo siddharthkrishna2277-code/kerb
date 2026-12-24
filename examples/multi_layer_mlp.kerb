@@ -1,0 +1,50 @@
+fn mlp_layers(
+    x Tensor<f32, [M, D]>,
+    w Weights,
+    start_offset int,
+    num_layers int
+) Tensor<f32, [M, D]>
+    requires start_offset >= 0
+    requires num_layers >= 0 && num_layers <= 1024
+    requires x.cols <= 1024
+    requires start_offset + (num_layers * (x.cols * x.cols * 4)) <= w.size
+    ensures  result.rows == x.rows && result.cols == x.cols
+{
+    let mut layer = 0
+    let mut offset = start_offset
+    let mut h = x
+    let layer_bytes = x.cols * x.cols * 4
+    while layer < num_layers
+        invariant layer >= 0 && layer <= num_layers
+        invariant offset == start_offset + (layer * layer_bytes)
+        invariant h.rows == x.rows && h.cols == x.cols
+        decreases num_layers - layer
+    {
+        let w_mat = weights_slice_f32(w, offset, h.cols, h.cols)
+        h = relu(matmul(h, w_mat))
+        offset = offset + layer_bytes
+        layer = layer + 1
+    }
+    return softmax(h)
+}
+
+fn main() int {
+    let opened = weights_open("mlp_weights.bin")
+    match opened {
+        ok(w) => {
+            if w.size >= 224 {
+                let x = weights_slice_f32(w, 0, 2, 4)
+                let out = mlp_layers(x, w, 32, 3)
+                tensor_print(out)
+                return 0
+            } else {
+                print("weights file too small")
+                return 1
+            }
+        }
+        err(msg) => {
+            print(msg)
+            return 1
+        }
+    }
+}

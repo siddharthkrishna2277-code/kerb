@@ -125,6 +125,14 @@ class LetStmt:
     type: Type | None
     value: Expr
     span: Span
+    mutable: bool = False
+
+
+@dataclass(frozen=True)
+class AssignStmt:
+    name: str
+    value: Expr
+    span: Span
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,15 @@ class IfStmt:
     cond: Expr
     then_body: tuple[Stmt, ...]
     else_body: tuple[Stmt, ...] | IfStmt | None
+    span: Span
+
+
+@dataclass(frozen=True)
+class WhileStmt:
+    cond: Expr
+    invariants: tuple[Expr, ...]
+    decreases: Expr
+    body: tuple[Stmt, ...]
     span: Span
 
 
@@ -157,7 +174,7 @@ class ExprStmt:
     span: Span
 
 
-Stmt = LetStmt | ReturnStmt | IfStmt | MatchStmt | ExprStmt
+Stmt = LetStmt | AssignStmt | ReturnStmt | IfStmt | WhileStmt | MatchStmt | ExprStmt
 
 
 @dataclass(frozen=True)

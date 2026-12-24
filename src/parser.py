@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from .ast_nodes import (
+    AssignStmt,
     BinaryOp,
     BoolLit,
     CallExpr,
@@ -26,6 +27,7 @@ from .ast_nodes import (
     Type,
     UnaryOp,
     WeightsType,
+    WhileStmt,
 )
 from .lexer import Token, tokenize
 
@@ -190,18 +192,39 @@ class Parser:
             return ReturnStmt(self.parse_expr(), return_token.span)
         if token.kind == "IF":
             return self.parse_if_stmt()
+        if token.kind == "WHILE":
+            return self.parse_while_stmt()
         if token.kind == "MATCH":
             return self.parse_match_stmt()
         expr = self.parse_expr()
+        if self.match("="):
+            if not isinstance(expr, Ident) or expr.name == "result":
+                raise ParseError(expr.span, "assignment target must be a variable identifier")
+            value = self.parse_expr()
+            return AssignStmt(expr.name, value, expr.span)
         return ExprStmt(expr, expr.span)
 
     def parse_let_stmt(self) -> LetStmt:
         let_token = self.expect("LET", "'let'")
-        name_token = self.expect("IDENT", "identifier after 'let'")
+        mutable = self.match("MUT") is not None
+        name_token = self.expect("IDENT", "identifier after 'let mut'" if mutable else "identifier after 'let'")
         var_type = self.parse_type() if self.peek().kind in TYPE_STARTS else None
         self.expect("=", "'='")
         value = self.parse_expr()
-        return LetStmt(name_token.value, var_type, value, let_token.span)
+        return LetStmt(name_token.value, var_type, value, let_token.span, mutable=mutable)
+
+    def parse_while_stmt(self) -> WhileStmt:
+        while_token = self.expect("WHILE", "'while'")
+        cond = self.parse_expr()
+        if not self.check("INVARIANT"):
+            raise self.fail("at least one 'invariant' clause in 'while' loop")
+        invariants: list[Expr] = []
+        while self.match("INVARIANT"):
+            invariants.append(self.parse_expr())
+        self.expect("DECREASES", "'decreases' clause in 'while' loop")
+        decreases = self.parse_expr()
+        body = self.parse_block()
+        return WhileStmt(cond, tuple(invariants), decreases, tuple(body), while_token.span)
 
     def parse_if_stmt(self) -> IfStmt:
         if_token = self.expect("IF", "'if'")

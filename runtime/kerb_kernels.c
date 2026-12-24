@@ -600,3 +600,10 @@ int64_t kerb_print(KerbStr msg) {
     (void)fflush(stdout);
     return 0;
 }
+
+void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t count) {
+    (void)phase;
+    (void)loop_id;
+    (void)ptrs;
+    (void)count;
+}

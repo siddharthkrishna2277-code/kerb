@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from .ast_nodes import (
+    AssignStmt,
     BinaryOp,
     BoolLit,
     CallExpr,
@@ -27,6 +28,7 @@ from .ast_nodes import (
     Type,
     UnaryOp,
     WeightsType,
+    WhileStmt,
 )
 from .lexer import tokenize
 from .parser import Parser
@@ -264,6 +266,7 @@ class Binding:
     type: Type
     span: Span
     pending_toolresult: bool
+    mutable: bool = False
 
 
 class Scope:
@@ -320,11 +323,11 @@ class TypeChecker:
                 return scope.bindings[name]
         return None
 
-    def define(self, name: str, type_: Type, span: Span) -> Binding:
+    def define(self, name: str, type_: Type, span: Span, mutable: bool = False) -> Binding:
         scope = self.scopes[-1]
         if name in scope.bindings:
             self.fail(span, f"'{name}' is already defined in this scope (let bindings are immutable)")
-        binding = Binding(name, type_, span, isinstance(type_, ToolResultType))
+        binding = Binding(name, type_, span, isinstance(type_, ToolResultType), mutable=mutable)
         scope.bindings[name] = binding
         return binding
 
@@ -454,6 +457,8 @@ class TypeChecker:
     def check_stmt(self, stmt: Stmt):
         if isinstance(stmt, LetStmt):
             self.check_let(stmt)
+        elif isinstance(stmt, AssignStmt):
+            self.check_assign(stmt)
         elif isinstance(stmt, ReturnStmt):
             expected = self.return_type
             assert expected is not None
@@ -473,6 +478,8 @@ class TypeChecker:
                 self.check_stmt(stmt.else_body)
             elif stmt.else_body is not None:
                 self.check_block(stmt.else_body)
+        elif isinstance(stmt, WhileStmt):
+            self.check_while(stmt)
         elif isinstance(stmt, MatchStmt):
             self.check_match(stmt)
         elif isinstance(stmt, ExprStmt):
@@ -493,7 +500,50 @@ class TypeChecker:
             binding_type = stmt.type
         else:
             binding_type = value_type
-        self.define(stmt.name, binding_type, stmt.span)
+        self.define(stmt.name, binding_type, stmt.span, mutable=stmt.mutable)
+
+    def check_assign(self, stmt: AssignStmt):
+        binding = self.lookup(stmt.name)
+        if binding is None:
+            self.fail(stmt.span, f"undefined identifier '{stmt.name}'")
+        if not binding.mutable:
+            self.fail(
+                stmt.span,
+                f"cannot assign to immutable variable '{stmt.name}' (declare with 'let mut')",
+            )
+        if binding.pending_toolresult:
+            self.fail(
+                stmt.span,
+                f"cannot overwrite unhandled {format_type(binding.type)} variable '{stmt.name}'",
+            )
+        mode = "allow" if isinstance(binding.type, ToolResultType) else "defer"
+        value_type = self.check_expr(stmt.value, toolresult=mode)
+        if not types_equal(value_type, binding.type):
+            self.fail(
+                stmt.value.span,
+                f"type mismatch in assignment to '{stmt.name}': expected {format_type(binding.type)}, "
+                f"got {format_type(value_type)}",
+            )
+        if isinstance(binding.type, ToolResultType):
+            binding.pending_toolresult = True
+
+    def check_while(self, stmt: WhileStmt):
+        cond_type = self.check_expr(stmt.cond, toolresult="defer")
+        if not _is_scalar(cond_type, "bool"):
+            self.fail(stmt.cond.span, f"'while' condition must be bool, got {format_type(cond_type)}")
+        for inv in stmt.invariants:
+            self.check_purity(inv, "invariant")
+            inv_type = self.check_expr(inv, toolresult="defer")
+            if not _is_scalar(inv_type, "bool"):
+                self.fail(inv.span, f"'invariant' clause must have type bool, got {format_type(inv_type)}")
+        self.check_purity(stmt.decreases, "decreases")
+        dec_type = self.check_expr(stmt.decreases, toolresult="defer")
+        if not _is_scalar(dec_type, "int"):
+            self.fail(
+                stmt.decreases.span,
+                f"'decreases' clause must have type int, got {format_type(dec_type)}",
+            )
+        self.check_block(stmt.body)
 
     def check_match(self, stmt: MatchStmt):
         scrutinee_type = self.check_expr(stmt.expr, toolresult="allow")

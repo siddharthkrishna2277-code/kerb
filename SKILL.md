@@ -9,17 +9,23 @@ the program: if Z3 cannot prove them, nothing is compiled.
 1. **Parse** — `kerbc check` → lexer/parser. Fix syntax first; errors name
    `file:line:col`.
 2. **Typecheck** — strict types (no `int`↔`f32` coercion), lexical scope,
-   immutable `let`, pure contracts, exhaustive returns, every
+   `let` immutable by default (`let mut` required for reassignment; parameters
+   and `match` bindings are always immutable), pure contracts/invariants/decreases,
+   exhaustive returns (a `while` body is never assumed to run), every
    `ToolResult<T>` matched. Tensor *dtype/rank* are checked here.
-3. **Z3 proof** — dimension equalities, weight bounds, division-by-zero, and
-   `int64_t` overflow are proven here. A `sat` model is a concrete
-   counter-example (e.g. `x.cols = 2` vs `out_dim = 1`): add a `requires`,
-   add a guarding `if`, or fix the code — **never just delete/weaken the
-   clause to make it pass**.
-4. **Codegen** — verified AST → flat C99; contracts erased.
-5. **Native build** — `cc -std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm`.
+3. **Z3 proof** — dimension equalities, weight bounds, division-by-zero,
+   `int64_t` overflow, and `while` loop `invariant`/`decreases` (base case,
+   inductive step, and `0 <= new_dec < old_dec` termination) are proven here.
+   A `sat` model is a concrete counter-example (e.g. `x.cols = 2` vs
+   `out_dim = 1`): add a `requires`, strengthen an `invariant`, add a guarding
+   `if`, or fix the code — **never just delete/weaken the clause to make it pass**.
+4. **Codegen** — verified AST → flat C99; contracts erased; `while` loops
+   emit `kerb_loop_cutpoint` markers.
+5. **Native build** — Plane B (`kerb_kernels.c`) with
+   `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c`; Plane A (generated C99) with
+   `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`; linked with `-lm`.
 6. **angr confirmation** — the real ELF is symbolically executed against the
-   same contracts; failure deletes the binary.
+   same contracts and loop cut-points; failure deletes the binary.
 
 ## Commands
 
@@ -29,7 +35,7 @@ kerbc check --json <file.kerb>                   # single JSON object on stdout
 kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
 kerbc run <file.kerb>                            # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 1.1.0
+kerbc --version                                  # kerbc 1.2.0
 ```
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
@@ -52,6 +58,31 @@ Parse JSON instead of scraping stderr in automation.
 - Every arithmetic result must stay in `[-2^63, 2^63-1]`; bound inputs with
   `requires` (e.g. `a >= 0 && a <= 100`) when proving `a + b`, `a / b`, `-a`.
 - `match` every `ToolResult`; handle both `ok` and `err`.
+
+## Verified `while` loops & `let mut` (v1.2)
+
+- Declare loop-updated locals with `let mut x = ...`; plain `let`, parameters,
+  and `match` bindings are immutable (reassignment fails at Stage 2).
+- Every `while` requires at least one pure `bool` `invariant` and one pure `int`
+  `decreases` clause:
+  ```kerb
+  let mut i = 0
+  while i < n
+      invariant i >= 0 && i <= n
+      decreases n - i
+  {
+      i = i + 1
+  }
+  ```
+- Z3 checks four obligations per loop: (1) **base case** (`invariant` holds
+  on entry), (2) **non-negative measure** (`decreases >= 0` when `cond` is
+  true), (3) **inductive step & strict decrease** (assuming `invariant && cond`
+  with modified `mut` vars havoced, body preserves `invariant` and proves
+  `0 <= new_dec < old_dec`), and (4) **post-loop** (`invariant && !cond` after
+  the loop).
+- If a loop fails Stage 3: check if an `invariant` is missing a bound needed
+  for the body (base-case vs inductive counter-example) or if a branch fails to
+  strictly reduce `decreases`. Never drop invariants to bypass verification.
 
 ## Fixing counter-examples (do not weaken)
 

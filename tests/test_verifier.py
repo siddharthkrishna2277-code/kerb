@@ -443,3 +443,123 @@ def test_path_safe_in_requires_passes_through():
         "    requires str_len(target) > 0\n"
         "{ return write_in_sandbox(root, target, content) }"
     )
+
+
+# Verified while loops (v1.2)
+
+
+def test_while_loop_sum_and_examples_pass():
+    check(
+        "fn sum_to(n int) int\n"
+        "    requires n >= 0 && n <= 1000\n"
+        "    ensures result >= 0\n"
+        "{\n"
+        "    let mut i = 0\n"
+        "    let mut acc = 0\n"
+        "    while i < n\n"
+        "        invariant i >= 0 && i <= n\n"
+        "        invariant acc >= 0 && acc <= i * 1000\n"
+        "        decreases n - i\n"
+        "    {\n"
+        "        acc = acc + i\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return acc\n"
+        "}"
+    )
+    verify_file(EXAMPLES / "multi_layer_mlp.kerb")
+    verify_file(EXAMPLES / "retry_agent.kerb")
+
+
+def test_while_loop_post_condition_proves_ensures():
+    check(
+        "fn count_to(n int) int\n"
+        "    requires n >= 0 && n <= 1000\n"
+        "    ensures result == n\n"
+        "{\n"
+        "    let mut i = 0\n"
+        "    while i < n\n"
+        "        invariant i >= 0 && i <= n\n"
+        "        decreases n - i\n"
+        "    {\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return i\n"
+        "}"
+    )
+
+
+def test_while_base_case_failure_rejected():
+    error = check_error(
+        "fn bad_base(n int) int\n"
+        "    requires n >= 0 && n <= 100\n"
+        "{\n"
+        "    let mut i = -1\n"
+        "    while i < n\n"
+        "        invariant i >= 0 && i <= n\n"
+        "        decreases n - i\n"
+        "    {\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return i\n"
+        "}",
+        "loop invariant base case failed",
+    )
+    assert error.function == "bad_base"
+
+
+def test_while_inductive_step_failure_rejected():
+    error = check_error(
+        "fn bad_step(n int) int\n"
+        "    requires n >= 0 && n <= 100\n"
+        "{\n"
+        "    let mut i = 0\n"
+        "    while i < n\n"
+        "        invariant i >= 0 && i <= n\n"
+        "        decreases n - i\n"
+        "    {\n"
+        "        i = i + 2\n"
+        "    }\n"
+        "    return i\n"
+        "}",
+        "loop invariant not preserved",
+    )
+    assert error.function == "bad_step"
+
+
+def test_while_non_terminating_decreases_rejected():
+    error = check_error(
+        "fn bad_term(n int) int\n"
+        "    requires n >= 0 && n <= 100\n"
+        "{\n"
+        "    let mut i = 0\n"
+        "    while i < n\n"
+        "        invariant i >= 0 && i <= n\n"
+        "        decreases n - i\n"
+        "    {\n"
+        "        i = i\n"
+        "    }\n"
+        "    return i\n"
+        "}",
+        "loop decreases measure not strictly decreasing",
+    )
+    assert error.function == "bad_term"
+
+
+def test_while_negative_decreases_rejected():
+    error = check_error(
+        "fn bad_neg_dec(n int) int\n"
+        "    requires n >= 0 && n <= 100\n"
+        "{\n"
+        "    let mut i = 0\n"
+        "    while i < n\n"
+        "        invariant i >= 0\n"
+        "        decreases 0 - i - 1\n"
+        "    {\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return i\n"
+        "}",
+        "loop decreases measure may be negative",
+    )
+    assert error.function == "bad_neg_dec"

@@ -1,8 +1,8 @@
 # Kerb (`.kerb`)
 
-![Status: v1.1.0](https://img.shields.io/badge/Status-v1.1.0-blue)
+![Status: v1.2.0](https://img.shields.io/badge/Status-v1.2.0-blue)
 
-> **Status: v1.1.0 — verified AI agent sandboxes & coding-agent workflow** (`kerbc --version`)
+> **Status: v1.2.0 — verified `while` loops (`let mut`, Z3 `invariant` & `decreases`)** (`kerbc --version`)
 
 An AI-native, Go-lite, verify-before-build programming language — contracts proven before codegen, machine code confirmed before delivery.
 
@@ -18,18 +18,18 @@ z3-solver — source-level proof of requires/ensures contracts,
         │   tensor shapes, weight byte-bounds, and int64 overflow
         │   BEFORE any C code is generated
         ▼
-Flat, deterministic C99 (codegen_c.py) + kerb_kernels.c (AVX2)
-        │   compiled with gcc/clang (-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm)
+Flat, deterministic C99 (codegen_c.py, -O1 -fno-unroll-loops)
+        │   + kerb_kernels.c (-O3 -mavx2 -mfma) linked with -lm
         ▼
 angr — symbolic confirmation of the actual x86-64 ELF machine code
-            (kernel calls hooked as contracts)
+            (kernel calls hooked as contracts; loops verified at cut-points)
 ```
 
 No stage may be skipped, and **no binary survives a failed gate**: Z3 fails on any `sat`/`unknown` counterexample, the native build fails on any compiler diagnostic, and `angr` failure deletes the binary and aborts the build.
 
 ## Core Guarantees
 
-- **Zero broken builds** — every function contract, tensor shape, and weight bound is proven by Z3 before code generation; the compiled ELF is then re-confirmed by `angr`. Broken code can never produce a surviving binary.
+- **Zero broken builds** — every function contract, loop `invariant`/`decreases`, tensor shape, and weight bound is proven by Z3 before code generation; the compiled ELF is then re-confirmed by `angr` (including inductive loop cut-points). Broken code can never produce a surviving binary.
 - **Native AI support** — `Tensor<DType, [D1, D2]>` with symbolic dimensions, `mmap`-backed `Weights`, `ToolResult<T>`, sandbox predicates (`path_safe`, `cmd_allowed` — pure in contracts, byte-exact in the kernel runtime), and OS/file/exec primitives for building both AI models and AI coding tools.
 - **100% open to distribute** — MIT (`z3-solver` bindings, `kerb_kernels.c`) + BSD-2-Clause (`angr`); output binaries are standalone x86-64 Linux ELFs with zero runtime dependencies and no commercial restrictions.
 - **Runs on modest hardware** — Linux x86-64, Intel Core i5-8250U, 12 GB RAM; peak compiler + Z3 + `angr` memory stays under 2 GB.
@@ -49,13 +49,13 @@ Coding agents: see [SKILL.md](SKILL.md) for contract-writing rules, the
 `--json` schema, `--freeze-contracts`, and how to fix counter-examples
 without weakening contracts.
 
-## Verified metrics (v1.1.0)
+## Verified metrics (v1.2.0)
 
-- **246 tests passing** (`pytest tests/`), including C kernel tests under
+- **266 tests passing** (`pytest tests/`), including C kernel tests under
   ASan+UBSan and full-pipeline end-to-end tests.
-- **`runtime/kerb_kernels.c`: 602 LOC** — the entire audited kernel plane.
-- **`kerbc build examples/sandboxed_agent.kerb`: 2.66 s wall, 219,748 KiB
-  (≈215 MB) peak RSS** — well under the 2.0 GB budget.
+- **`runtime/kerb_kernels.c`: 609 LOC** — the entire audited kernel plane.
+- **`kerbc build examples/multi_layer_mlp.kerb`: 3.30 s wall, 286,412 KiB
+  (≈280 MB) peak RSS** — well under the 2.0 GB budget.
 - **Binaries link only `libc`/`libm`** (plus vdso/ld) — zero Python, Z3, or
   `angr` at runtime.
 
@@ -77,7 +77,7 @@ without weakening contracts.
 | Document | Contents |
 | :--- | :--- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design: 6-stage pipeline, dual-plane runtime, repository layout, and trusted computing base |
-| [SPEC.md](SPEC.md) | v1.0 language specification: grammar, static type system, contract semantics, and built-in primitives |
+| [SPEC.md](SPEC.md) | v1.2 language specification: grammar, mutability, loop contracts, type system, and built-in primitives |
 | [ROADMAP.md](ROADMAP.md) | Phased implementation plan (Phase 0–6) with deliverables and hard gates |
 | [SKILL.md](SKILL.md) | Coding-agent guide: contracts, `--json`, `--freeze-contracts`, counter-example fixes |
 

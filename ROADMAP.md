@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.1 Implementation Roadmap
+# Kerb (`.kerb`) — v1.2 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -225,9 +225,17 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v1.1 Milestones (Deferred)
+### v1.2.0 — Verified `while` Loops (`let mut`, Mandatory Z3 `invariant` & `decreases`) ✅
 
-* **v1.2:** `for` / `while` loops with mandatory Z3 `invariant` clauses (enabling multi-token autoregressive generation loops directly in Kerb).
+* **Frontend & Mutability:** `let mut`, `AssignStmt` (`x = expr`), and `WhileStmt` (`while cond invariant ... decreases ... { ... }`) in `lexer.py`, `parser.py`, `ast_nodes.py`, and `typecheck.py` (tracking `mutable: bool`, rejecting reassignment of immutable `let`/parameters, requiring pure `bool` invariants and pure `int` `decreases`, excluding `while` from exhaustive-return guarantees).
+* **Stage 3 Z3 Hoare-logic loop proof:** Base-case invariant check, havoc of loop-modified variables with fresh type-constrained symbols, inductive invariant + `0 <= new_dec < old_dec` termination proof, and post-loop `invariant && !cond` state (`z3.If` merging across `if`/`match` branches).
+* **Stage 4–6 split compilation & cut-point confirmation:** `kerb_loop_cutpoint` markers in generated C99, Plane A compiled with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c` and Plane B (`runtime/kerb_kernels.c`, 609 LOC) with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c`, plus inductive cut-point verification and modular user-function hooking in `verify_binary.py` (`angr`); `VERSION = "1.2.0"`.
+* **Examples & Gate:** `examples/multi_layer_mlp.kerb`, `examples/retry_agent.kerb`, negative Stage 1/2/3/6 loop tests; **266 tests passing**; `multi_layer_mlp.kerb` build peak RSS **286,412 KiB** (< 2.0 GB) in **3.30 s**; binaries link only `libc`/`libm`.
+
+---
+
+## Post-v1.2 Milestones (Deferred)
+
 * **v1.3:** User-defined `struct` types and verified fixed-size slices.
 * **v1.4:** 3D/4D batched tensors (`[B, H, T, D]`) and OpenMP multi-threading in `kerb_kernels.c`.
 * **v2.0:** Self-hosted `kerbc` rewritten in Kerb.

@@ -1,8 +1,8 @@
-# Kerb (`.kerb`) — v1.1 Language Specification
+# Kerb (`.kerb`) — v1.2 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Kerb v1.1**.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Kerb v1.2**.
 
 Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
 
@@ -19,9 +19,9 @@ Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`par
 ### 2.2 Reserved Keywords
 
 ```text
-fn       let      if       else     return
-requires ensures  result   true     false
-match    ok       err
+fn       let      mut      if       else     while
+invariant decreases return requires ensures  result
+true     false    match    ok       err
 int      f32      bool     str
 Tensor   Weights  ToolResult
 ```
@@ -76,14 +76,21 @@ DimExpr        ::= Ident | IntLit
 Block          ::= "{" { Stmt } "}"
 
 Stmt           ::= LetStmt
+                 | AssignStmt
                  | ReturnStmt
                  | IfStmt
+                 | WhileStmt
                  | MatchStmt
                  | ExprStmt
 
-LetStmt        ::= "let" Ident [ Type ] "=" Expr
+LetStmt        ::= "let" [ "mut" ] Ident [ Type ] "=" Expr
+AssignStmt     ::= Ident "=" Expr
 ReturnStmt     ::= "return" Expr
 IfStmt         ::= "if" Expr Block [ "else" ( IfStmt | Block ) ]
+WhileStmt      ::= "while" Expr
+                   "invariant" Expr { "invariant" Expr }
+                   "decreases" Expr
+                   Block
 MatchStmt      ::= "match" Expr "{"
                      "ok" "(" Ident ")" "=>" Block
                      "err" "(" Ident ")" "=>" Block
@@ -93,9 +100,16 @@ ExprStmt       ::= Expr
 
 ---
 
-## 4. Static Type System
+## 4. Static Type System & Mutability
 
-Kerb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
+Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
+
+**Mutability rules (Stage 2):**
+
+* Function parameters, plain `let` bindings, and `match` arm bindings (`ok(v)` / `err(e)`) are **immutable**. Reassigning any immutable binding (`x = expr`) is a Stage 2 typecheck error.
+* Only locals declared with `let mut` may be reassigned via `AssignStmt` (`x = expr`).
+* The assigned expression must have exact type equality (`types_equal`) with the variable's declared or inferred type. If a `let mut` variable holds an unhandled `ToolResult<T>`, it must be unwrapped or passed onward before being overwritten.
+* Every `while` loop must have a `bool` condition, at least one pure `bool` `invariant` clause, and one pure `int` `decreases` clause. Stage 2 exhaustive-return checking never assumes a `while` body executes, so a `return` inside a `while` loop alone does not satisfy the function's return requirement.
 
 ### 4.1 Scalar Types
 
@@ -146,6 +160,11 @@ For every function `f`:
 2. **Return Obligation:** On every return path of `f`, Z3 must prove that `f`'s `requires` + path conditions + called functions' `ensures` imply `f`'s `ensures`.
 3. **Division Safety:** For any `/` or `%` expression `a / b`, Z3 automatically enforces an implicit obligation `b != 0`.
 4. **Overflow Safety:** For every arithmetic operation, Z3 must prove the result stays within the `int64_t` range `[-2^63, 2^63 - 1]` (Section 4.1), including derived byte counts such as `rows * cols * 4` and the `INT64_MIN / -1` corner case.
+5. **Loop Verification (Hoare-Logic Induction & Termination):** For every `while cond invariant inv_1 ... decreases dec { body }`:
+   * **Base case:** Z3 proves every `invariant` holds on loop entry under current path conditions.
+   * **Havoc:** All `let mut` variables assigned anywhere inside `body` are replaced with fresh symbolic Z3 values obeying their type axioms (`int64_t` bounds, `rows > 0 && cols > 0`, `w.size >= 0`, `s.len >= 0` with fresh `sym_id`).
+   * **Inductive step & termination:** Assuming `And(invariants)` and `cond`, Z3 proves `old_dec >= 0`, symbolically executes `body` (enforcing all call-site `requires`, division safety, overflow safety, and `f.ensures` on any early `return` inside `body`, with `z3.If` merging across `if`/`match` branches), and on every non-returning path reaching the end of `body` proves `And(invariants)` and `0 <= new_dec < old_dec`.
+   * **Post-loop state:** Modified variables are havoced again and Z3 assumes `And(invariants) && !cond` for statements after the loop.
 
 ### 5.3 Hard Build Gates (Z3 → C99 → `angr`)
 
@@ -157,9 +176,9 @@ The build has three fail-closed gates; no binary survives a failure at any of th
 * **`sat`:** Verification fails. `kerbc` prints the exact file, line number, violated contract, and Z3 counter-example model, then exits with status code `1`. No C file is generated.
 * **`unknown`:** Solver timed out. `kerbc` prints a timeout diagnostic and exits with status code `1`.
 
-**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile the generated C99 together with `runtime/kerb_kernels.c` using `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm`. Any diagnostic fails the build and no binary is promoted.
+**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile `runtime/kerb_kernels.c` (Plane B) with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c` and the generated C99 (Plane A) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`, then link both object files with `-lm`. Any diagnostic fails the build and no binary is promoted.
 
-**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. If the machine code violates an `ensures`, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered. Two implementation rules make Stage 6 possible: Stage 4 marks every generated Kerb function (except C `main`) with `__attribute__((noinline, used))` so `-O3` inlining/`.constprop`/`.isra` clones cannot break symbol lookup; and Stage 6 sets up entry states per the System V AMD64 ABI — MEMORY-class structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`) are passed by stack contents and returned via a hidden `sret` pointer, while symbolic `KerbStr` data pointers are backed by concrete zeroed scratch memory so string arguments never fault on unconstrained pointers.
+**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. For functions containing `while` loops, Stage 4 emits lightweight cut-point calls (`kerb_loop_cutpoint`) at loop headers, body entries, and exits, allowing Stage 6 to verify loops inductively (base case, havoc + invariant assumption, step invariant + `0 <= new_dec < old_dec`, and post-loop `invariant && !cond`) without path explosion. If the machine code violates an `ensures` or loop obligation, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered. Two implementation rules make Stage 6 possible: Stage 4 marks every generated Kerb function (except C `main`) with `__attribute__((noinline, used))` so optimization passes cannot inline functions or emit `.constprop`/`.isra` clones that would break symbol lookup; and Stage 6 sets up entry states per the System V AMD64 ABI — MEMORY-class structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`) are passed by stack contents and returned via a hidden `sret` pointer, while symbolic `KerbStr` data pointers are backed by concrete zeroed scratch memory so string arguments never fault on unconstrained pointers.
 
 ### 5.4 CLI Diagnostics (`--json`, `--freeze-contracts`)
 
@@ -181,7 +200,7 @@ output). `--freeze-contracts` composes with `--json`.
 
 ---
 
-## 6. Standard Built-in Primitives (v1.1)
+## 6. Standard Built-in Primitives (v1.2)
 
 All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Kerb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
 
@@ -444,11 +463,11 @@ emitted.
 
 ---
 
-## 8. Explicitly Deferred Features (Post-v1.1)
+## 8. Explicitly Deferred Features (Post-v1.2)
 
-To keep v1.1 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.1:
+To keep v1.2 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.2:
 
-* `for` / `while` loops with explicit `invariant` blocks (v1.2)
+* `for` range/collection loops (verified `while` loops shipped in v1.2)
 * User-defined `struct` types and verified fixed-size slices (v1.3)
 * 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.4)
 * Self-hosted `kerbc` compiler written in Kerb (v2.0)

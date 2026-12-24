@@ -1,4 +1,5 @@
 from .ast_nodes import (
+    AssignStmt,
     BinaryOp,
     BoolLit,
     CallExpr,
@@ -22,6 +23,7 @@ from .ast_nodes import (
     Type,
     UnaryOp,
     WeightsType,
+    WhileStmt,
 )
 from .typecheck import BUILTINS
 
@@ -93,6 +95,7 @@ class CodeGen:
         self.tool_results: dict[str, ToolResultType] = {}
         self.need_str_equal = False
         self.match_counter = 0
+        self.loop_counter = 0
         self.env: list[dict[str, Type]] = []
 
     # Types
@@ -215,7 +218,8 @@ class CodeGen:
 
     def gen_function(self, function: FunctionDecl) -> str:
         lines = [f"{self.signature(function)} {{"]
-        self.env = [{param.name: param.type for param in function.params}]
+        self.loop_counter = 0
+        self.env = [{param.name: param.type for param in function.params}, {}]
         for param in function.params:
             lines.append(f"    (void){param.name};")
         for stmt in function.body:
@@ -244,15 +248,46 @@ class CodeGen:
             lines = [f"{pad}{self.c_type(value_type)} {stmt.name} = {value};", f"{pad}(void){stmt.name};"]
             self.env[-1][stmt.name] = value_type
             return lines
+        if isinstance(stmt, AssignStmt):
+            return [f"{pad}{stmt.name} = {self.gen_expr(stmt.value)};"]
         if isinstance(stmt, ReturnStmt):
             return [f"{pad}return {self.gen_expr(stmt.expr)};"]
         if isinstance(stmt, ExprStmt):
             return [f"{pad}{self.gen_expr(stmt.expr)};"]
         if isinstance(stmt, IfStmt):
             return self.gen_if(stmt, indent, "if")
+        if isinstance(stmt, WhileStmt):
+            return self.gen_while(stmt, indent)
         if isinstance(stmt, MatchStmt):
             return self.gen_match(stmt, indent)
         raise AssertionError(f"unknown statement {stmt!r}")
+
+    def gen_while(self, stmt: WhileStmt, indent: int) -> list[str]:
+        pad = "    " * indent
+        loop_id = self.loop_counter
+        self.loop_counter += 1
+        locals_map: dict[str, Type] = {}
+        for scope in self.env[1:]:
+            locals_map.update(scope)
+        cp_names = sorted(locals_map.keys())
+        lines: list[str] = []
+        if cp_names:
+            ptrs = ", ".join(f"(void *)&{name}" for name in cp_names)
+            lines.append(f"{pad}void *__kerb_cp_{loop_id}[] = {{ {ptrs} }};")
+            cp_arg = f"__kerb_cp_{loop_id}"
+            cp_count = len(cp_names)
+        else:
+            cp_arg = "(void **)0"
+            cp_count = 0
+        lines.append(
+            f"{pad}while (kerb_loop_cutpoint(0, {loop_id}, {cp_arg}, {cp_count}), "
+            f"({self.gen_expr(stmt.cond)})) {{"
+        )
+        lines.append(f"{pad}    kerb_loop_cutpoint(1, {loop_id}, {cp_arg}, {cp_count});")
+        lines.extend(self.gen_block(stmt.body, indent + 1))
+        lines.append(f"{pad}}}")
+        lines.append(f"{pad}kerb_loop_cutpoint(2, {loop_id}, (void **)0, 0);")
+        return lines
 
     def gen_if(self, stmt: IfStmt, indent: int, leader: str) -> list[str]:
         pad = "    " * indent

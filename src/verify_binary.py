@@ -6,15 +6,20 @@ import angr
 import angr.claripy as claripy
 
 from .ast_nodes import (
+    AssignStmt,
     BinaryOp,
     BoolLit,
     CallExpr,
     Expr,
+    ExprStmt,
     FieldAccess,
     FloatLit,
     FunctionDecl,
     Ident,
+    IfStmt,
     IntLit,
+    LetStmt,
+    MatchStmt,
     Program,
     ScalarType,
     Span,
@@ -24,10 +29,12 @@ from .ast_nodes import (
     Type,
     UnaryOp,
     WeightsType,
+    WhileStmt,
 )
 
 LE = "Iend_LE"
 SENTINEL = 0xDEAD0000
+LOOP_STEP_DONE = 0xDEAD0008
 SCRATCH_BASE = 0x70000000
 MAX_STEPS = 20000
 GP_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
@@ -49,7 +56,16 @@ KERNEL_HOOKS = [
     "kerb_print",
     "kerb_path_safe",
     "kerb_cmd_allowed",
+    "kerb_loop_cutpoint",
 ]
+
+
+@dataclass(frozen=True)
+class LoopInfo:
+    loop_id: int
+    stmt: WhileStmt
+    cutpoint_vars: tuple[tuple[str, Type], ...]
+    modified: frozenset[str]
 
 
 class BinaryVerificationError(Exception):
@@ -150,6 +166,9 @@ class BinaryVerifier:
         self.literal_addrs: dict[str, int] = {}
         self.hook_counter = 0
         self.scratch_counter = 0
+        self.loop_infos: dict[int, LoopInfo] = {}
+        self.current_base_env: dict[str, BinSym] = {}
+        self.functions: dict[str, FunctionDecl] = {f.name: f for f in program.functions}
 
     def fail(self, function: str, detail: str):
         raise BinaryVerificationError(str(self.binary_path), function, detail)
@@ -272,9 +291,319 @@ class BinaryVerifier:
 
         class KernelHook(angr.SimProcedure):
             def run(self):
+                if kind == "kerb_loop_cutpoint":
+                    return verifier.handle_loop_cutpoint(self, self.state)
                 return verifier.run_kernel_hook(kind, self.state)
 
         return KernelHook()
+
+    def _infer_ast_type(self, expr: Expr, env_types: list[dict[str, Type]]) -> Type:
+        if isinstance(expr, IntLit):
+            return ScalarType("int", expr.span)
+        if isinstance(expr, FloatLit):
+            return ScalarType("f32", expr.span)
+        if isinstance(expr, BoolLit):
+            return ScalarType("bool", expr.span)
+        if isinstance(expr, StrLit):
+            return ScalarType("str", expr.span)
+        if isinstance(expr, Ident):
+            for scope in reversed(env_types):
+                if expr.name in scope:
+                    return scope[expr.name]
+            raise AssertionError(f"unbound ident {expr.name}")
+        if isinstance(expr, UnaryOp):
+            if expr.op == "!":
+                return ScalarType("bool", expr.span)
+            return self._infer_ast_type(expr.operand, env_types)
+        if isinstance(expr, BinaryOp):
+            if expr.op in ("&&", "||", "<", "<=", ">", ">=", "==", "!="):
+                return ScalarType("bool", expr.span)
+            return self._infer_ast_type(expr.left, env_types)
+        if isinstance(expr, FieldAccess):
+            return ScalarType("int", expr.span)
+        if isinstance(expr, CallExpr):
+            if expr.name == "str_len":
+                return ScalarType("int", expr.span)
+            from .typecheck import BUILTINS
+
+            if expr.name in BUILTINS:
+                return BUILTINS[expr.name].return_type
+            return self.functions[expr.name].return_type
+        raise AssertionError(expr)
+
+    def _assigned_vars(self, stmts, outer_names: set[str], local_names: set[str]) -> set[str]:
+        assigned: set[str] = set()
+        locals_here = set(local_names)
+        for stmt in stmts:
+            if isinstance(stmt, LetStmt):
+                locals_here.add(stmt.name)
+            elif isinstance(stmt, AssignStmt):
+                if stmt.name in outer_names and stmt.name not in locals_here:
+                    assigned.add(stmt.name)
+            elif isinstance(stmt, IfStmt):
+                assigned |= self._assigned_vars(stmt.then_body, outer_names, locals_here)
+                if isinstance(stmt.else_body, IfStmt):
+                    assigned |= self._assigned_vars((stmt.else_body,), outer_names, locals_here)
+                elif stmt.else_body is not None:
+                    assigned |= self._assigned_vars(stmt.else_body, outer_names, locals_here)
+            elif isinstance(stmt, MatchStmt):
+                assigned |= self._assigned_vars(stmt.ok_body, outer_names, locals_here | {stmt.ok_param})
+                assigned |= self._assigned_vars(stmt.err_body, outer_names, locals_here | {stmt.err_param})
+            elif isinstance(stmt, WhileStmt):
+                assigned |= self._assigned_vars(stmt.body, outer_names, locals_here)
+        return assigned
+
+    def collect_loop_infos(self, function: FunctionDecl) -> dict[int, LoopInfo]:
+        infos: dict[int, LoopInfo] = {}
+        env_types: list[dict[str, Type]] = [{p.name: p.type for p in function.params}, {}]
+
+        def walk_block(stmts):
+            env_types.append({})
+            try:
+                for s in stmts:
+                    walk_stmt(s)
+            finally:
+                env_types.pop()
+
+        def walk_stmt(stmt):
+            if isinstance(stmt, LetStmt):
+                val_type = stmt.type if stmt.type is not None else self._infer_ast_type(stmt.value, env_types)
+                env_types[-1][stmt.name] = val_type
+            elif isinstance(stmt, IfStmt):
+                walk_block(stmt.then_body)
+                if isinstance(stmt.else_body, IfStmt):
+                    walk_stmt(stmt.else_body)
+                elif stmt.else_body is not None:
+                    walk_block(stmt.else_body)
+            elif isinstance(stmt, MatchStmt):
+                scrutinee_type = self._infer_ast_type(stmt.expr, env_types)
+                assert isinstance(scrutinee_type, ToolResultType)
+                env_types.append({stmt.ok_param: scrutinee_type.inner})
+                for inner in stmt.ok_body:
+                    walk_stmt(inner)
+                env_types.pop()
+                env_types.append({stmt.err_param: STR_TYPE})
+                for inner in stmt.err_body:
+                    walk_stmt(inner)
+                env_types.pop()
+            elif isinstance(stmt, WhileStmt):
+                loop_id = len(infos)
+                locals_map: dict[str, Type] = {}
+                for scope in env_types[1:]:
+                    locals_map.update(scope)
+                cp_names = sorted(locals_map.keys())
+                modified = self._assigned_vars(stmt.body, set(cp_names), set())
+                infos[loop_id] = LoopInfo(
+                    loop_id,
+                    stmt,
+                    tuple((name, locals_map[name]) for name in cp_names),
+                    frozenset(modified),
+                )
+                walk_block(stmt.body)
+
+        for stmt in function.body:
+            walk_stmt(stmt)
+        return infos
+
+    def make_user_hook(self, callee: FunctionDecl):
+        verifier = self
+
+        class UserCallHook(angr.SimProcedure):
+            def run(self):
+                return verifier.run_user_hook(callee, self.state)
+
+        return UserCallHook()
+
+    def run_user_hook(self, callee: FunctionDecl, state):
+        stack_rsp = state.solver.eval(state.regs.rsp, cast_to=int)
+        gp_idx = [0]
+        sse_idx = [0]
+        stack_off = [8]
+
+        def next_gp():
+            if gp_idx[0] < len(GP_REGS):
+                val = getattr(state.regs, GP_REGS[gp_idx[0]])
+                gp_idx[0] += 1
+                return val
+            val = self.load64(state, stack_rsp + stack_off[0])
+            stack_off[0] += 8
+            return val
+
+        def next_sse():
+            if sse_idx[0] < len(SSE_REGS):
+                val = claripy.Extract(31, 0, getattr(state.regs, SSE_REGS[sse_idx[0]]))
+                sse_idx[0] += 1
+                return val
+            val = state.memory.load(stack_rsp + stack_off[0], 4, endness=LE)
+            stack_off[0] += 8
+            return val
+
+        hidden = None
+        if _is_memory_class(callee.return_type):
+            hidden = state.solver.eval(next_gp(), cast_to=int)
+
+        callee_env: dict[str, BinSym] = {}
+        for param in callee.params:
+            t = param.type
+            if _is_memory_class(t):
+                sym = self.read_value(state, t, stack_rsp + stack_off[0])
+                stack_off[0] += _align_up(_size_align(t)[0], 8)
+            elif isinstance(t, ScalarType):
+                if t.name == "f32":
+                    sym = BinFloat(next_sse())
+                elif t.name == "bool":
+                    sym = BinBool(next_gp() & 1)
+                elif t.name == "int":
+                    sym = BinInt(next_gp())
+                else:
+                    sym = BinStr(next_gp(), next_gp())
+            elif isinstance(t, WeightsType):
+                sym = BinWeights(next_gp(), next_gp())
+            elif isinstance(t, ToolResultType):
+                r0, r1 = next_gp(), next_gp()
+                sym = BinToolResult(
+                    claripy.Extract(7, 0, r0),
+                    BinInt(r1),
+                    BinStr(claripy.BVV(0, 64), claripy.BVV(0, 64)),
+                )
+            else:
+                raise AssertionError(t)
+            callee_env[param.name] = sym
+
+        for clause in callee.contracts:
+            if clause.kind == "requires":
+                cond = self.condition_of(
+                    self.eval_binary_expr(clause.expr, callee_env, None, callee.name, state),
+                    callee.name,
+                )
+                if state.solver.satisfiable(extra_constraints=[claripy.Not(cond)]):
+                    self.fail(
+                        self.current_function,
+                        f"call to '{callee.name}' violates requires at binary level",
+                    )
+
+        result_sym = self.fresh_sym(state, callee.return_type, f"call_{callee.name}")
+        for clause in callee.contracts:
+            if clause.kind == "ensures":
+                cond = self.condition_of(
+                    self.eval_binary_expr(clause.expr, callee_env, result_sym, callee.name, state),
+                    callee.name,
+                )
+                state.solver.add(cond)
+
+        if hidden is not None:
+            self.write_value(state, callee.return_type, result_sym, hidden)
+            return claripy.BVV(0, 64)
+        rt = callee.return_type
+        if isinstance(rt, ScalarType):
+            if rt.name == "int":
+                return result_sym.value
+            if rt.name == "bool":
+                return result_sym.value
+            if rt.name == "f32":
+                state.regs.xmm0 = result_sym.value.zero_extend(96)
+                return claripy.BVV(0, 64)
+            state.regs.rdx = result_sym.length
+            return result_sym.data
+        if isinstance(rt, WeightsType):
+            state.regs.rdx = result_sym.size
+            return result_sym.id
+        if isinstance(rt, ToolResultType):
+            state.regs.rdx = result_sym.value.value
+            return result_sym.is_ok.zero_extend(56)
+        raise AssertionError(rt)
+
+    def handle_loop_cutpoint(self, proc, state):
+        phase = state.solver.eval(state.regs.rdi, cast_to=int)
+        loop_id = state.solver.eval(state.regs.rsi, cast_to=int)
+        ptrs_addr = state.solver.eval(state.regs.rdx, cast_to=int)
+        count = state.solver.eval(state.regs.rcx, cast_to=int)
+        info = self.loop_infos[loop_id]
+        base_env = self.current_base_env
+        loops = dict(state.globals.get("loops", {}))
+
+        if phase == 0:
+            if loop_id not in loops:
+                ptrs = [
+                    state.solver.eval(self.load64(state, ptrs_addr + i * 8), cast_to=int)
+                    for i in range(count)
+                ]
+                entry_env = dict(base_env)
+                for (name, type_), addr in zip(info.cutpoint_vars, ptrs):
+                    entry_env[name] = self.read_value(state, type_, addr)
+                for inv in info.stmt.invariants:
+                    cond = self.condition_of(
+                        self.eval_binary_expr(inv, entry_env, None, self.current_function, state),
+                        self.current_function,
+                    )
+                    if state.solver.satisfiable(extra_constraints=[claripy.Not(cond)]):
+                        self.fail(self.current_function, "loop invariant base case violated at binary level")
+
+                havoc_env = dict(entry_env)
+                for (name, type_), addr in zip(info.cutpoint_vars, ptrs):
+                    if name in info.modified:
+                        fresh = self.fresh_sym(state, type_, f"loop{loop_id}_{name}")
+                        self.write_value(state, type_, fresh, addr)
+                        havoc_env[name] = fresh
+                for inv in info.stmt.invariants:
+                    cond = self.condition_of(
+                        self.eval_binary_expr(inv, havoc_env, None, self.current_function, state),
+                        self.current_function,
+                    )
+                    state.solver.add(cond)
+                if not state.solver.satisfiable():
+                    self.fail(self.current_function, "loop invariant unsatisfiable at binary level")
+                loops[loop_id] = {"ptrs": ptrs, "old_dec": None}
+                state.globals["loops"] = loops
+                return claripy.BVV(0, 64)
+
+            entry = dict(loops[loop_id])
+            ptrs = entry["ptrs"]
+            old_dec = entry["old_dec"]
+            post_env = dict(base_env)
+            for (name, type_), addr in zip(info.cutpoint_vars, ptrs):
+                post_env[name] = self.read_value(state, type_, addr)
+            for inv in info.stmt.invariants:
+                cond = self.condition_of(
+                    self.eval_binary_expr(inv, post_env, None, self.current_function, state),
+                    self.current_function,
+                )
+                if state.solver.satisfiable(extra_constraints=[claripy.Not(cond)]):
+                    self.fail(self.current_function, "loop invariant not preserved at binary level")
+            new_dec = self.eval_binary_expr(
+                info.stmt.decreases, post_env, None, self.current_function, state
+            ).value
+            dec_ok = claripy.And(new_dec.SGE(0), new_dec.SLT(old_dec))
+            if state.solver.satisfiable(extra_constraints=[claripy.Not(dec_ok)]):
+                self.fail(
+                    self.current_function,
+                    "loop decreases measure not strictly decreasing at binary level",
+                )
+            proc.jump(LOOP_STEP_DONE)
+            return None
+
+        if phase == 1:
+            entry = dict(loops[loop_id])
+            ptrs = entry["ptrs"]
+            body_env = dict(base_env)
+            for (name, type_), addr in zip(info.cutpoint_vars, ptrs):
+                body_env[name] = self.read_value(state, type_, addr)
+            old_dec = self.eval_binary_expr(
+                info.stmt.decreases, body_env, None, self.current_function, state
+            ).value
+            if state.solver.satisfiable(extra_constraints=[old_dec.SLT(0)]):
+                self.fail(self.current_function, "loop decreases measure may be negative at binary level")
+            entry["old_dec"] = old_dec
+            loops[loop_id] = entry
+            state.globals["loops"] = loops
+            return claripy.BVV(0, 64)
+
+        if phase == 2:
+            loops.pop(loop_id, None)
+            state.globals["loops"] = loops
+            return claripy.BVV(0, 64)
+
+        raise AssertionError(f"unknown cutpoint phase {phase}")
 
     def hook_fresh_id(self, state, prefix: str, maximum: int):
         var = self.fresh_bv(state, prefix)
@@ -513,10 +842,21 @@ class BinaryVerifier:
         symbol = main_object.get_symbol(_c_name(function.name))
         if symbol is None:
             self.fail(function.name, f"symbol '{_c_name(function.name)}' not found in binary")
+        for other in self.program.functions:
+            other_sym = main_object.get_symbol(_c_name(other.name))
+            if other_sym is None:
+                continue
+            if other.name == function.name:
+                if self.project.is_hooked(other_sym.rebased_addr):
+                    self.project.unhook(other_sym.rebased_addr)
+            else:
+                self.project.hook(other_sym.rebased_addr, self.make_user_hook(other))
         self.scratch_counter = 0
         self.predicate_cache = {}
         self.literal_addrs = {}
+        self.loop_infos = self.collect_loop_infos(function)
         state = self.project.factory.blank_state(addr=symbol.rebased_addr)
+        state.globals["loops"] = {}
         for reg in ALL_GP:
             setattr(state.regs, reg, claripy.BVV(0, 64))
         for reg in SSE_REGS:
@@ -581,10 +921,14 @@ class BinaryVerifier:
         if not state.solver.satisfiable():
             self.fail(function.name, "requires clauses are unsatisfiable at binary level")
 
+        self.current_base_env = env
         simgr = self.project.factory.simgr(state)
-        simgr.explore(find=SENTINEL, num_find=10000, n=MAX_STEPS)
+        simgr.explore(find=SENTINEL, avoid=LOOP_STEP_DONE, num_find=10000, n=MAX_STEPS)
         if simgr.errored:
-            self.fail(function.name, f"symbolic execution error: {simgr.errored[0].error!r}")
+            err = simgr.errored[0].error
+            if isinstance(err, BinaryVerificationError):
+                raise err
+            self.fail(function.name, f"symbolic execution error: {err!r}")
         if simgr.active:
             self.fail(function.name, f"symbolic execution exceeded step budget ({MAX_STEPS})")
         if not simgr.found:

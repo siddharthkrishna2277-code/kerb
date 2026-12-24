@@ -118,4 +118,9 @@ bool kerb_path_safe(KerbStr root, KerbStr target);
  * (';', '|', '`', "$(", "&&", newline). */
 bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd);
 
+/* kerb_loop_cutpoint: no-op cut-point marker emitted around generated
+ * while loops so Stage 6 (angr) can identify loop headers/exits and
+ * force stack-homed live variables without -O3 unrolling. */
+void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t count);
+
 #endif

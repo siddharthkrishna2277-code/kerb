@@ -28,7 +28,7 @@ Kerb is engineered to build and verify smoothly on modest local hardware without
 | **Host Hardware** | Intel Core i5-8250U (x86-64, AVX2), 12 GB RAM | — | Local development & compilation target | < 2.0 GB total |
 | **Bootstrap Compiler** | `kerbc` (Python 3) | MIT (Kerb's own code) | Frontend, type/shape checker, Z3 bridge, C99 codegen, build driver | ~50–120 MB |
 | **SMT Verifier** | `z3-solver` (`pip install z3-solver`) | MIT | Proves contracts, tensor shapes, weight bounds, and `int64_t` overflow safety at source level | ~100–500 MB |
-| **Native Compiler** | `gcc` / `clang` (system `cc`) | System compiler (not redistributed) | Compiles generated C99 + `kerb_kernels.c` (`-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm`) into a standalone x86-64 ELF | ~50–150 MB |
+| **Native Compiler** | `gcc` / `clang` (system `cc`) | System compiler (not redistributed) | Compiles `kerb_kernels.c` (`-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c`) + generated C99 (`-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`) and links with `-lm` into a standalone x86-64 ELF | ~50–150 MB |
 | **Binary Verifier** | `angr` (`pip install angr`) | BSD-2-Clause | Symbolically executes the compiled ELF; confirms machine code obeys contracts | ~200 MB–1.0 GB |
 
 > **Critical Constraint:** Peak RAM for compiler + Z3 + `angr` combined must stay **under 2 GB** on the 12 GB target. `angr` therefore treats every `kerb_kernels.c` call as a hooked contract (see Stage 6) instead of symbolically executing AVX2 kernel loops, which keeps binary verification fast and small.
@@ -59,12 +59,14 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
          │  Strips proven contracts; emits clean, flat, deterministic C99
          ▼
   Stage 5: Native Build (backend.py + gcc/clang)
-         │  gcc/clang (-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm) compiles generated C99
-         │  directly with runtime/kerb_kernels.c -> standalone x86-64 ELF
+         │  Plane B (kerb_kernels.c): -std=c99 -O3 -mavx2 -mfma -Wall -Werror -c
+         │  Plane A (generated C99):  -std=c99 -O1 -fno-unroll-loops -Wall -Werror -c
+         │  Linked together with -lm -> standalone x86-64 ELF
          ▼
   Stage 6: Machine-Code Confirmation (verify_binary.py + angr)
          │  Symbolically executes the real ELF instructions of each
-         │  Kerb function; kernel calls hooked as contracts
+         │  Kerb function; kernel calls hooked as contracts;
+         │  loops verified inductively at cut-points
          │  [FAIL on mismatch/crash path -> DELETE binary & ABORT]
          ▼
   [ Standalone x86-64 Linux Executable — verified twice ]
@@ -73,13 +75,13 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
 ### Stage 1: Frontend (`lexer.py`, `parser.py`, `ast_nodes.py`)
 
 * **Lexer:** Produces a flat stream of tokens with exact `(file, line, col)` source spans for precise error and counter-example reporting.
-* **Parser:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.kerb` syntax, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `ToolResult<T>`, immutable `let` bindings, `if`/`else` expressions, and `ToolResult<T>` matching.
+* **Parser:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.kerb` syntax, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `ToolResult<T>`, `let`/`let mut` bindings, assignments, `if`/`else`, `while ... invariant ... decreases ...` loops, and `ToolResult<T>` matching.
 * **AST:** Immutable Python `@dataclass` nodes representing the complete program.
 
 ### Stage 2: Type & Shape Checker (`typecheck.py`)
 
-* **Symbol Resolution:** Resolves all local bindings, function signatures, and built-in primitives.
-* **Static Type Checking:** Enforces exact type equality (`int`, `f32`, `bool`, `str`, `Weights`, `Tensor<DType, [D...]>`, `ToolResult<T>`); no implicit coercion.
+* **Symbol Resolution:** Resolves all local bindings, function signatures, and built-in primitives. Tracks `mutable: bool` per binding so only `let mut` locals may be reassigned (`parameters`, plain `let`, and `match` arm bindings are immutable).
+* **Static Type Checking:** Enforces exact type equality (`int`, `f32`, `bool`, `str`, `Weights`, `Tensor<DType, [D...]>`, `ToolResult<T>`); no implicit coercion. Enforces `bool` `while` conditions, pure `bool` `invariant`s, and pure `int` `decreases` clauses, and does not assume `while` bodies always execute when checking exhaustive returns.
 * **Symbolic Dimension Extraction:** Extracts symbolic dimension variables (e.g., `M`, `K`, `N`) and literal dimension expressions from function signatures and registers them as positive integer constraints (`M > 0`, `K > 0`, `N > 0`) for Stage 3.
 * **Tensor Shape Split:** Stage 2 validates only the tensor `DType` (`f32`/`i8`/`q4`) and that tensors are exactly 2D. All dimension equalities and shape compatibility (e.g., `a.cols == b.rows` for `matmul`) are proven in Stage 3 by Z3 — which is why `examples/broken_shape.kerb` passes Stage 2 and aborts at Stage 3.
 * **Contract Purity Check:** Guarantees that expressions inside `requires` and `ensures` contain zero side effects (no I/O, no `fs_write`, no `exec_cmd`).
@@ -99,7 +101,8 @@ For every function $f(p_1, \dots, p_n) \to \text{result}$:
 2. **Precondition Injection:** Assert all `requires` clauses into the Z3 solver.
 3. **Symbolic Execution:**
    * Walk the AST top-to-bottom.
-   * `let x = expr`: bind `x` to its symbolic Z3 expression.
+   * `let x = expr` / `let mut x = expr`: bind `x` to its symbolic Z3 expression; `x = expr` updates `x`'s binding in the current scope, and `if`/`match` branches merge modified bindings with `z3.If`.
+   * `while cond invariant ... decreases dec { body }`: Hoare-logic loop verification — (1) prove each `invariant` base case on entry, (2) havoc all loop-modified `let mut` variables with fresh type-constrained symbolic values, (3) assume `And(invariants)` and `cond`, prove `old_dec >= 0`, symbolically check `body`, and on every non-returning path reaching the back-edge prove `And(invariants)` and `0 <= new_dec < old_dec`, and (4) havoc modified variables again and assert `And(invariants) && !cond` for statements after the loop.
    * `if`/`else` and `match` are **statements** (not expressions): walk each branch under its path condition (`cond_sym` for the `then`/`ok` arm, `Not(cond_sym)` for the `else`/`err` arm), and verify the function's `ensures` (and every call-site/division/overflow obligation) at **every `return` inside the branches** under that branch's path conditions. There is no single final return expression.
    * **Call-Site Verification:** When calling `g(a_1, ..., a_k)` (including built-ins like `matmul` or `weights_slice_f32`):
      * Push a new solver frame (`solver.push()`).
@@ -119,18 +122,22 @@ For every function $f(p_1, \dots, p_n) \to \text{result}$:
 Once Stage 3 succeeds for every function:
 
 * All `requires` and `ensures` clauses are erased (zero runtime overhead).
-* Every generated Kerb function (except the C `main` entry point) is marked `__attribute__((noinline, used))` so `-O3` cannot inline small functions into `main` or emit `.constprop`/`.isra` clones that would break symbol lookup and calling conventions in Stage 6. `runtime/kerb_kernels.c` is compiled without this restriction.
+* Every generated Kerb function (except the C `main` entry point) is marked `__attribute__((noinline, used))` so compiler optimization passes cannot inline small functions into `main` or emit `.constprop`/`.isra` clones that would break symbol lookup and calling conventions in Stage 6. `runtime/kerb_kernels.c` is compiled separately without this restriction.
 * Kerb AST nodes translate 1-to-1 into clean, flat, deterministic **C99**:
   * Kerb `int` $\to$ C `int64_t` (with `<stdint.h>`); `f32` $\to$ `float`; `bool` $\to$ `bool` (`<stdbool.h>`); `str` $\to$ `KerbStr` (`const char *data; int64_t len`).
-  * Kerb `let x = e` $\to$ a C99 block-scoped declaration `int64_t x = e;` (type per the Stage 2 checker).
+  * Kerb `let x = e` / `let mut x = e` $\to$ a C99 block-scoped declaration `int64_t x = e;` (and `x = e;` for `AssignStmt`).
   * Kerb `if c { a } else { b }` $\to$ C99 `if (c) { ... } else { ... }`.
+  * Kerb `while c invariant ... decreases d { body }` $\to$ C99 `while` loop instrumented with lightweight `kerb_loop_cutpoint` markers (header/body/exit) referencing the loop's stack-homed variables so Stage 6 can identify loop headers deterministically without `-O3` unrolling.
   * Kerb `ToolResult<T>` $\to$ a tagged C struct, e.g. `typedef struct { bool is_ok; T value; KerbStr err; } KerbToolResult_T;`, matched by C99 `if (res.is_ok) { ... } else { ... }`.
   * Kerb `Tensor<...>` $\to$ `KerbTensor` and `Weights` $\to$ `KerbWeights` handle structs (see Section 4).
   * Kerb built-in AI/tool primitives $\to$ direct C99 calls into `runtime/kerb_kernels.c` (`kerb_matmul_f32(...)`, `kerb_weights_open(...)`, `kerb_fs_read(...)`, etc.). Kerb code and kernels are both C, so there is **zero FFI glue** — no translation layer, no byte-array encoding, no boundary to cross.
 
 ### Stage 5: Native Build (`backend.py` + `gcc`/`clang`)
 
-1. Invoke `gcc`/`clang` (system `cc`) on the generated C99 file together with `runtime/kerb_kernels.c`, with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm`, producing a standalone x86-64 Linux ELF binary.
+1. Split compilation keeps compute kernels maximally optimized while preserving clean control-flow structure for Stage 6:
+   * **Plane B (`runtime/kerb_kernels.c`):** compiled with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c`.
+   * **Plane A (generated Kerb C99):** compiled with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c` (portable across GCC and Clang) so `angr` can verify `while` loops cleanly without `-O3` loop-unrolling mangling.
+   * Both object files are linked together with `-lm` into a standalone x86-64 Linux ELF binary.
 2. Any compiler warning is an error (`-Werror`); a failed build produces no surviving binary.
 3. The binary is written to a temporary build path first — it only becomes the requested output after Stage 6 passes.
 
@@ -141,12 +148,16 @@ Immediately after compilation, before the binary is handed to the user:
 1. Load the actual x86-64 ELF into `angr` (`pip install angr`, BSD-2-Clause).
 2. For each compiled Kerb function, symbolically execute its **real x86-64 instructions**, starting from the function's entry point with symbolic inputs constrained by its `requires` contract (argument registers/stack slots concretized per the Stage 4 calling convention).
 3. **Hook the kernels:** every call into `kerb_kernels.c` (`kerb_matmul_f32`, `kerb_weights_open`, `kerb_fs_read`, …) is replaced by a hooked contract — `angr` assumes the kernel's documented `ensures` for its return values and constrains its arguments to the proven `requires`, instead of executing AVX2 loops symbolically. Symbolic execution therefore never stalls on kernel internals.
-4. **System V AMD64 ABI handling:** entry states are built per the SysV classification of each Kerb type. Structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`) are MEMORY-class: passed by stack contents in the stack argument area and returned via a hidden `sret` pointer in `rdi`; smaller structs (`KerbStr`, `KerbWeights`) and scalars use GP/XMM registers. Symbolic `KerbStr` data pointers are always backed by concrete zeroed scratch memory (mapped by `verify_binary.py`), so string arguments never fault on unconstrained pointers; `str_len` is evaluated from the string's length field.
-4. Confirm, over the explored paths, that:
+4. **Inductive cut-point loop confirmation:** at `kerb_loop_cutpoint` markers, `verify_binary.py` verifies `while` loops inductively without path explosion:
+   * **Base case (loop entry):** reads live stack-homed variables and confirms all `invariant` clauses hold.
+   * **Havoc & exit split:** havocs all loop-modified variables in stack memory, assumes `And(invariants)`, and lets the real machine code evaluate the loop condition `cond` — the false branch exits via the exit marker with `And(invariants) && !cond` active for post-loop code, while the true branch enters the body.
+   * **Inductive step & termination:** at body entry checks `old_dec >= 0`, executes the body's real instructions (checking `ensures` on any early `return`), and at the back-edge verifies `And(invariants)` and `0 <= new_dec < old_dec` before retiring the step path.
+5. **System V AMD64 ABI handling:** entry states are built per the SysV classification of each Kerb type. Structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`) are MEMORY-class: passed by stack contents in the stack argument area and returned via a hidden `sret` pointer in `rdi`; smaller structs (`KerbStr`, `KerbWeights`) and scalars use GP/XMM registers. Symbolic `KerbStr` data pointers are always backed by concrete zeroed scratch memory (mapped by `verify_binary.py`), so string arguments never fault on unconstrained pointers; `str_len` is evaluated from the string's length field.
+6. Confirm, over the explored paths, that:
    * the function's `ensures` postconditions hold on return,
    * no path reaches a crash or invalid-path sink (undefined behavior traps, out-of-contract kernel calls, unresolvable jumps, or `angr` errors), and
    * exploration terminates within the configured state/time budget with every path accounted for.
-5. **Fail-closed:** if `angr` finds any mismatch, crash/invalid path, or unconfirmed path, `kerbc` **deletes the binary and aborts the build** with a diagnostic naming the function and failing path. No binary survives a Stage 6 failure.
+7. **Fail-closed:** if `angr` finds any mismatch, crash/invalid path, or unconfirmed path, `kerbc` **deletes the binary and aborts the build** with a diagnostic naming the function and failing path. No binary survives a Stage 6 failure.
 
 ---
 
@@ -175,8 +186,8 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v1.1 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0/v1.1.0 completed)
+├── SPEC.md                   # Formal v1.2 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0/v1.1.0 completed, v1.2.0)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
 ├── SKILL.md                  # Coding-agent guide (contracts, --json, --freeze-contracts)
 ├── kerbc.py                 # CLI driver: `kerbc build|check|run [--json] [--freeze-contracts <ref.kerb>]`, `--version`
@@ -199,7 +210,9 @@ kerb/
 │   ├── safe_file_tool.kerb    # Verified AI coding-agent file writer
 │   ├── tiny_mlp.kerb          # End-to-end 2-layer MLP over dummy_weights.bin
 │   ├── agent_patch_tool.kerb  # End-to-end verified coding-agent patch tool
-│   └── sandboxed_agent.kerb   # Verified sandbox writer + allowlisted command runner (v1.1)
+│   ├── sandboxed_agent.kerb   # Verified sandbox writer + allowlisted command runner (v1.1)
+│   ├── multi_layer_mlp.kerb   # Verified N-layer MLP using while/invariant/decreases (v1.2)
+│   └── retry_agent.kerb       # Verified bounded retry loop for sandboxed agent op (v1.2)
 └── tests/
     ├── test_lexer_parser.py
     ├── test_typecheck.py
@@ -212,13 +225,13 @@ kerb/
 
 ## 6. Trusted Computing Base (TCB) & Roadmap to Self-Hosting
 
-Kerb is transparent about what is machine-checked versus what is trusted in v1.1:
+Kerb is transparent about what is machine-checked versus what is trusted in v1.2:
 
 * **Machine-Checked:**
-  * All function contracts, tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, Stage 3).
-  * All compiled Kerb functions' real x86-64 machine code against the same contracts, with no reachable crash/invalid path (`angr`, Stage 6).
-* **Trusted / Manually Audited in v1.1:**
-  1. `kerbc` (thin Python bootstrap compiler, strictly capped under ~1,200 LOC).
-  2. `kerb_kernels.c` (fixed ~500 LOC of C99/AVX2 math and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts. Its fixed-capacity arenas (64 weights / 1024 tensors, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err` results rather than proof violations, and generated programs are assumed to stay within capacity.
+  * All function contracts, loop invariants/termination (`decreases`), tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, Stage 3).
+  * All compiled Kerb functions' real x86-64 machine code against the same contracts and loop cut-points, with no reachable crash/invalid path (`angr`, Stage 6).
+* **Trusted / Manually Audited in v1.2:**
+  1. `kerbc` (thin Python bootstrap compiler).
+  2. `kerb_kernels.c` (fixed ~608 LOC of C99/AVX2 math and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts. Its fixed-capacity arenas (64 weights / 1024 tensors, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err` results rather than proof violations, and generated programs are assumed to stay within capacity.
   3. Z3 solver, the system C compiler/linker (`gcc`/`clang`), and `angr`'s symbolic execution engine.
-* **Future Self-Hosting (v2.0+):** Once Kerb adds verified structs, slices, and loop invariants, `kerbc` can be rewritten in Kerb itself—eliminating Python from the bootstrap chain entirely.
+* **Future Self-Hosting (v2.0+):** Once Kerb adds verified structs and slices, `kerbc` can be rewritten in Kerb itself—eliminating Python from the bootstrap chain entirely.
