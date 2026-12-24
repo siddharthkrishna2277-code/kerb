@@ -15,9 +15,13 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 #define KERB_MAX_WEIGHTS 64
 #define KERB_MAX_TENSORS 1024
+#define KERB_OMP_THRESHOLD 4096
 
 typedef struct {
     bool in_use;
@@ -28,8 +32,8 @@ typedef struct {
 typedef struct {
     bool in_use;
     float *data;
-    int64_t rows;
-    int64_t cols;
+    int64_t rank;
+    int64_t dims[4];
 } TensorEntry;
 
 static WeightsEntry kerb_weights_table[KERB_MAX_WEIGHTS];
@@ -63,12 +67,26 @@ static KerbWeights kerb_weights_handle(int64_t id, int64_t size) {
     return handle;
 }
 
-static KerbTensor kerb_tensor_handle(int64_t id, int64_t rows, int64_t cols) {
+static KerbTensor kerb_tensor_handle(int64_t id, int64_t rank, const int64_t *dims) {
     KerbTensor handle;
+    int64_t i;
     handle.id = id;
-    handle.rows = rows;
-    handle.cols = cols;
+    handle.rank = rank;
+    for (i = 0; i < 4; i++) {
+        handle.dims[i] = (dims != NULL && i < rank) ? dims[i] : 0;
+    }
     return handle;
+}
+
+static KerbTensor kerb_invalid_tensor_dims(int64_t rank, const int64_t *dims) {
+    return kerb_tensor_handle(-1, rank, dims);
+}
+
+static KerbTensor kerb_invalid_tensor_2d(int64_t rows, int64_t cols) {
+    int64_t d[2];
+    d[0] = rows;
+    d[1] = cols;
+    return kerb_invalid_tensor_dims(2, d);
 }
 
 static WeightsEntry *kerb_weights_entry(KerbWeights handle) {
@@ -109,46 +127,72 @@ static int kerb_range_ok(KerbWeights handle, int64_t offset, uint64_t bytes) {
     return bytes <= (uint64_t)(entry->size - offset);
 }
 
-static int kerb_element_count(int64_t rows, int64_t cols, uint64_t *out) {
-    if (rows <= 0 || cols <= 0) {
+static int kerb_element_count_dims(int64_t rank, const int64_t *dims, uint64_t *out) {
+    uint64_t total = 1u;
+    int64_t i;
+    if (rank < 2 || rank > 4 || dims == NULL) {
         return 0;
     }
-    if ((uint64_t)rows > (uint64_t)-1 / (uint64_t)cols) {
-        return 0;
+    for (i = 0; i < rank; i++) {
+        if (dims[i] <= 0 || total > (uint64_t)-1 / (uint64_t)dims[i]) {
+            return 0;
+        }
+        total *= (uint64_t)dims[i];
     }
-    *out = (uint64_t)rows * (uint64_t)cols;
+    *out = total;
     return 1;
 }
 
-static KerbTensor kerb_new_tensor(int64_t rows, int64_t cols, float **data_out) {
+static KerbTensor kerb_new_tensor_dims(int64_t rank, const int64_t *dims, float **data_out) {
     uint64_t elements;
     int64_t i;
     *data_out = NULL;
-    if (!kerb_element_count(rows, cols, &elements)) {
-        return kerb_tensor_handle(-1, rows, cols);
-    }
-    if (elements > (uint64_t)-1 / sizeof(float)) {
-        return kerb_tensor_handle(-1, rows, cols);
+    if (!kerb_element_count_dims(rank, dims, &elements) ||
+        elements > (uint64_t)-1 / sizeof(float)) {
+        return kerb_invalid_tensor_dims(rank, dims);
     }
     for (i = 0; i < KERB_MAX_TENSORS; i++) {
         if (!kerb_tensor_table[i].in_use) {
             float *data = (float *)malloc((size_t)elements * sizeof(float));
+            int64_t k;
             if (data == NULL) {
-                return kerb_tensor_handle(-1, rows, cols);
+                return kerb_invalid_tensor_dims(rank, dims);
             }
             kerb_tensor_table[i].in_use = true;
             kerb_tensor_table[i].data = data;
-            kerb_tensor_table[i].rows = rows;
-            kerb_tensor_table[i].cols = cols;
+            kerb_tensor_table[i].rank = rank;
+            for (k = 0; k < 4; k++) {
+                kerb_tensor_table[i].dims[k] = k < rank ? dims[k] : 0;
+            }
             *data_out = data;
-            return kerb_tensor_handle(i, rows, cols);
+            return kerb_tensor_handle(i, rank, dims);
         }
     }
-    return kerb_tensor_handle(-1, rows, cols);
+    return kerb_invalid_tensor_dims(rank, dims);
 }
 
-static KerbTensor kerb_invalid_tensor(int64_t rows, int64_t cols) {
-    return kerb_tensor_handle(-1, rows, cols);
+static KerbTensor kerb_view_tensor_dims(KerbWeights w, int64_t offset, int64_t rank, const int64_t *dims) {
+    WeightsEntry *entry;
+    uint64_t elements;
+    int64_t i;
+    if (!kerb_element_count_dims(rank, dims, &elements) ||
+        elements > (uint64_t)-1 / 4u || !kerb_range_ok(w, offset, elements * 4u)) {
+        return kerb_invalid_tensor_dims(rank, dims);
+    }
+    entry = kerb_weights_entry(w);
+    for (i = 0; i < KERB_MAX_TENSORS; i++) {
+        if (!kerb_tensor_table[i].in_use) {
+            int64_t k;
+            kerb_tensor_table[i].in_use = true;
+            kerb_tensor_table[i].data = (float *)((const char *)entry->map + offset);
+            kerb_tensor_table[i].rank = rank;
+            for (k = 0; k < 4; k++) {
+                kerb_tensor_table[i].dims[k] = k < rank ? dims[k] : 0;
+            }
+            return kerb_tensor_handle(i, rank, dims);
+        }
+    }
+    return kerb_invalid_tensor_dims(rank, dims);
 }
 
 KerbToolResultWeights kerb_weights_open(KerbStr path) {
@@ -198,27 +242,27 @@ KerbToolResultWeights kerb_weights_open(KerbStr path) {
 }
 
 KerbTensor kerb_weights_slice_f32(KerbWeights w, int64_t offset, int64_t rows, int64_t cols) {
-    WeightsEntry *entry;
-    uint64_t elements;
-    int64_t i;
-    if (!kerb_element_count(rows, cols, &elements)) {
-        return kerb_invalid_tensor(rows, cols);
-    }
-    if (elements > (uint64_t)-1 / 4u || !kerb_range_ok(w, offset, elements * 4u)) {
-        return kerb_invalid_tensor(rows, cols);
-    }
-    entry = kerb_weights_entry(w);
-    for (i = 0; i < KERB_MAX_TENSORS; i++) {
-        if (!kerb_tensor_table[i].in_use) {
-            kerb_tensor_table[i].in_use = true;
-            kerb_tensor_table[i].data =
-                (float *)((const char *)entry->map + offset);
-            kerb_tensor_table[i].rows = rows;
-            kerb_tensor_table[i].cols = cols;
-            return kerb_tensor_handle(i, rows, cols);
-        }
-    }
-    return kerb_invalid_tensor(rows, cols);
+    int64_t d[2];
+    d[0] = rows;
+    d[1] = cols;
+    return kerb_view_tensor_dims(w, offset, 2, d);
+}
+
+KerbTensor kerb_weights_slice_f32_3d(KerbWeights w, int64_t offset, int64_t d0, int64_t d1, int64_t d2) {
+    int64_t d[3];
+    d[0] = d0;
+    d[1] = d1;
+    d[2] = d2;
+    return kerb_view_tensor_dims(w, offset, 3, d);
+}
+
+KerbTensor kerb_weights_slice_f32_4d(KerbWeights w, int64_t offset, int64_t b, int64_t h, int64_t t, int64_t d) {
+    int64_t dims[4];
+    dims[0] = b;
+    dims[1] = h;
+    dims[2] = t;
+    dims[3] = d;
+    return kerb_view_tensor_dims(w, offset, 4, dims);
 }
 
 KerbTensor kerb_weights_dequant_q4(KerbWeights w, int64_t offset, int64_t rows, int64_t cols) {
@@ -226,15 +270,18 @@ KerbTensor kerb_weights_dequant_q4(KerbWeights w, int64_t offset, int64_t rows, 
     uint64_t elements;
     uint64_t i;
     float *data = NULL;
+    int64_t d[2];
     KerbTensor result;
-    if (!kerb_element_count(rows, cols, &elements) || elements % 2u != 0u) {
-        return kerb_invalid_tensor(rows, cols);
+    d[0] = rows;
+    d[1] = cols;
+    if (!kerb_element_count_dims(2, d, &elements) || elements % 2u != 0u) {
+        return kerb_invalid_tensor_2d(rows, cols);
     }
     if (!kerb_range_ok(w, offset, elements / 2u)) {
-        return kerb_invalid_tensor(rows, cols);
+        return kerb_invalid_tensor_2d(rows, cols);
     }
     entry = kerb_weights_entry(w);
-    result = kerb_new_tensor(rows, cols, &data);
+    result = kerb_new_tensor_dims(2, d, &data);
     if (data == NULL) {
         return result;
     }
@@ -249,12 +296,15 @@ KerbTensor kerb_weights_dequant_q4(KerbWeights w, int64_t offset, int64_t rows, 
 
 KerbTensor kerb_tensor_create_f32(const float *data, int64_t rows, int64_t cols) {
     float *copy = NULL;
+    int64_t d[2];
     KerbTensor result;
     uint64_t elements;
-    if (data == NULL || !kerb_element_count(rows, cols, &elements)) {
-        return kerb_invalid_tensor(rows, cols);
+    d[0] = rows;
+    d[1] = cols;
+    if (data == NULL || !kerb_element_count_dims(2, d, &elements)) {
+        return kerb_invalid_tensor_2d(rows, cols);
     }
-    result = kerb_new_tensor(rows, cols, &copy);
+    result = kerb_new_tensor_dims(2, d, &copy);
     if (copy == NULL) {
         return result;
     }
@@ -270,47 +320,150 @@ const float *kerb_tensor_data_f32(KerbTensor tensor) {
     return entry->data;
 }
 
+static void kerb_matmul_row(const float *arow, const float *bmat, float *orow, int64_t K, int64_t N) {
+    int64_t k;
+    for (k = 0; k < K; k++) {
+        int64_t j = 0;
+        float aik = arow[k];
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 av = _mm256_set1_ps(aik);
+        for (; j + 8 <= N; j += 8) {
+            __m256 bv = _mm256_loadu_ps(bmat + k * N + j);
+            __m256 cv = _mm256_loadu_ps(orow + j);
+            _mm256_storeu_ps(orow + j, _mm256_fmadd_ps(av, bv, cv));
+        }
+#endif
+        for (; j < N; j++) {
+            orow[j] += aik * bmat[k * N + j];
+        }
+    }
+}
+
 KerbTensor kerb_matmul_f32(KerbTensor a, KerbTensor b) {
     TensorEntry *ea = kerb_tensor_entry(a);
     TensorEntry *eb = kerb_tensor_entry(b);
     float *out = NULL;
+    int64_t d[2];
     KerbTensor result;
     int64_t i;
-    int64_t k;
-    if (ea == NULL || eb == NULL || a.cols != b.rows) {
-        return kerb_invalid_tensor(a.rows, b.cols);
+    int64_t M = a.dims[0], K = a.dims[1], N = b.dims[1];
+    d[0] = M;
+    d[1] = N;
+    if (ea == NULL || eb == NULL || a.rank != 2 || b.rank != 2 || K != b.dims[0]) {
+        return kerb_invalid_tensor_dims(2, d);
     }
-    result = kerb_new_tensor(a.rows, b.cols, &out);
+    result = kerb_new_tensor_dims(2, d, &out);
     if (out == NULL) {
         return result;
     }
-    memset(out, 0, (size_t)a.rows * (size_t)b.cols * sizeof(float));
-#if defined(__AVX2__) && defined(__FMA__)
-    for (i = 0; i < a.rows; i++) {
-        for (k = 0; k < a.cols; k++) {
-            __m256 av = _mm256_set1_ps(ea->data[i * a.cols + k]);
-            int64_t j = 0;
-            for (; j + 8 <= b.cols; j += 8) {
-                __m256 bv = _mm256_loadu_ps(eb->data + k * b.cols + j);
-                __m256 cv = _mm256_loadu_ps(out + i * b.cols + j);
-                _mm256_storeu_ps(out + i * b.cols + j, _mm256_fmadd_ps(av, bv, cv));
-            }
-            for (; j < b.cols; j++) {
-                out[i * b.cols + j] += ea->data[i * a.cols + k] * eb->data[k * b.cols + j];
-            }
-        }
-    }
-#else
-    for (i = 0; i < a.rows; i++) {
-        for (k = 0; k < a.cols; k++) {
-            int64_t j;
-            float aik = ea->data[i * a.cols + k];
-            for (j = 0; j < b.cols; j++) {
-                out[i * b.cols + j] += aik * eb->data[k * b.cols + j];
-            }
-        }
-    }
+    memset(out, 0, (size_t)M * (size_t)N * sizeof(float));
+#if defined(_OPENMP)
+    uint64_t work = (uint64_t)M * (uint64_t)K * (uint64_t)N;
+#pragma omp parallel for schedule(static) if (work >= KERB_OMP_THRESHOLD)
 #endif
+    for (i = 0; i < M; i++) {
+        kerb_matmul_row(ea->data + i * K, eb->data, out + i * N, K, N);
+    }
+    return result;
+}
+
+KerbTensor kerb_matmul_batched_4d_f32(KerbTensor a, KerbTensor b) {
+    TensorEntry *ea = kerb_tensor_entry(a);
+    TensorEntry *eb = kerb_tensor_entry(b);
+    float *out = NULL;
+    int64_t d[4];
+    KerbTensor result;
+    int64_t B = a.dims[0], H = a.dims[1], M = a.dims[2], K = a.dims[3], N = b.dims[3];
+    int64_t total_rows;
+    int64_t idx;
+    d[0] = B;
+    d[1] = H;
+    d[2] = M;
+    d[3] = N;
+    if (ea == NULL || eb == NULL || a.rank != 4 || b.rank != 4 ||
+        B != b.dims[0] || H != b.dims[1] || K != b.dims[2]) {
+        return kerb_invalid_tensor_dims(4, d);
+    }
+    result = kerb_new_tensor_dims(4, d, &out);
+    if (out == NULL) {
+        return result;
+    }
+    memset(out, 0, (size_t)B * (size_t)H * (size_t)M * (size_t)N * sizeof(float));
+    total_rows = B * H * M;
+#if defined(_OPENMP)
+    uint64_t work = (uint64_t)total_rows * (uint64_t)K * (uint64_t)N;
+#pragma omp parallel for schedule(static) if (work >= KERB_OMP_THRESHOLD)
+#endif
+    for (idx = 0; idx < total_rows; idx++) {
+        int64_t bh = idx / M;
+        int64_t i = idx % M;
+        const float *pa = ea->data + (bh * M + i) * K;
+        const float *pb = eb->data + bh * K * N;
+        float *po = out + (bh * M + i) * N;
+        kerb_matmul_row(pa, pb, po, K, N);
+    }
+    return result;
+}
+
+KerbTensor kerb_transpose_4d_last2_f32(KerbTensor x) {
+    TensorEntry *ex = kerb_tensor_entry(x);
+    float *out = NULL;
+    int64_t d[4];
+    KerbTensor result;
+    int64_t B = x.dims[0], H = x.dims[1], T = x.dims[2], D = x.dims[3];
+    int64_t bh_total;
+    int64_t idx;
+    d[0] = B;
+    d[1] = H;
+    d[2] = D;
+    d[3] = T;
+    if (ex == NULL || x.rank != 4) {
+        return kerb_invalid_tensor_dims(4, d);
+    }
+    result = kerb_new_tensor_dims(4, d, &out);
+    if (out == NULL) {
+        return result;
+    }
+    bh_total = B * H * D;
+#if defined(_OPENMP)
+    uint64_t work = (uint64_t)bh_total * (uint64_t)T;
+#pragma omp parallel for schedule(static) if (work >= KERB_OMP_THRESHOLD)
+#endif
+    for (idx = 0; idx < bh_total; idx++) {
+        int64_t bh = idx / D;
+        int64_t col = idx % D;
+        int64_t t;
+        const float *src = ex->data + bh * T * D + col;
+        float *dst = out + idx * T;
+        for (t = 0; t < T; t++) {
+            dst[t] = src[t * D];
+        }
+    }
+    return result;
+}
+
+KerbTensor kerb_scale_4d_f32(KerbTensor x, float factor) {
+    TensorEntry *ex = kerb_tensor_entry(x);
+    float *out = NULL;
+    KerbTensor result;
+    uint64_t elements = 0;
+    int64_t n;
+    int64_t i;
+    if (ex == NULL || x.rank != 4) {
+        return kerb_invalid_tensor_dims(4, x.dims);
+    }
+    result = kerb_new_tensor_dims(4, x.dims, &out);
+    if (out == NULL) {
+        return result;
+    }
+    (void)kerb_element_count_dims(4, x.dims, &elements);
+    n = (int64_t)elements;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (elements >= KERB_OMP_THRESHOLD)
+#endif
+    for (i = 0; i < n; i++) {
+        out[i] = ex->data[i] * factor;
+    }
     return result;
 }
 
@@ -321,14 +474,15 @@ KerbTensor kerb_tensor_add_f32(KerbTensor a, KerbTensor b) {
     KerbTensor result;
     uint64_t elements = 0;
     uint64_t i;
-    if (ea == NULL || eb == NULL || a.rows != b.rows || a.cols != b.cols) {
-        return kerb_invalid_tensor(a.rows, a.cols);
+    if (ea == NULL || eb == NULL || a.rank != 2 || b.rank != 2 ||
+        a.dims[0] != b.dims[0] || a.dims[1] != b.dims[1]) {
+        return kerb_invalid_tensor_dims(2, a.dims);
     }
-    result = kerb_new_tensor(a.rows, a.cols, &out);
+    result = kerb_new_tensor_dims(2, a.dims, &out);
     if (out == NULL) {
         return result;
     }
-    (void)kerb_element_count(a.rows, a.cols, &elements);
+    (void)kerb_element_count_dims(2, a.dims, &elements);
     for (i = 0; i < elements; i++) {
         out[i] = ea->data[i] + eb->data[i];
     }
@@ -341,50 +495,78 @@ KerbTensor kerb_relu_f32(KerbTensor x) {
     KerbTensor result;
     uint64_t elements = 0;
     uint64_t i;
-    if (ex == NULL) {
-        return kerb_invalid_tensor(x.rows, x.cols);
+    if (ex == NULL || x.rank != 2) {
+        return kerb_invalid_tensor_dims(2, x.dims);
     }
-    result = kerb_new_tensor(x.rows, x.cols, &out);
+    result = kerb_new_tensor_dims(2, x.dims, &out);
     if (out == NULL) {
         return result;
     }
-    (void)kerb_element_count(x.rows, x.cols, &elements);
+    (void)kerb_element_count_dims(2, x.dims, &elements);
     for (i = 0; i < elements; i++) {
         out[i] = ex->data[i] > 0.0f ? ex->data[i] : 0.0f;
     }
     return result;
 }
 
+static void kerb_softmax_row(const float *row, float *orow, int64_t cols) {
+    float max = row[0];
+    float sum = 0.0f;
+    int64_t j;
+    for (j = 1; j < cols; j++) {
+        if (row[j] > max) {
+            max = row[j];
+        }
+    }
+    for (j = 0; j < cols; j++) {
+        orow[j] = expf(row[j] - max);
+        sum += orow[j];
+    }
+    for (j = 0; j < cols; j++) {
+        orow[j] /= sum;
+    }
+}
+
 KerbTensor kerb_softmax_f32(KerbTensor x) {
     TensorEntry *ex = kerb_tensor_entry(x);
     float *out = NULL;
     KerbTensor result;
+    int64_t rows = x.dims[0], cols = x.dims[1];
     int64_t i;
-    int64_t j;
-    if (ex == NULL) {
-        return kerb_invalid_tensor(x.rows, x.cols);
+    if (ex == NULL || x.rank != 2) {
+        return kerb_invalid_tensor_dims(2, x.dims);
     }
-    result = kerb_new_tensor(x.rows, x.cols, &out);
+    result = kerb_new_tensor_dims(2, x.dims, &out);
     if (out == NULL) {
         return result;
     }
-    for (i = 0; i < x.rows; i++) {
-        const float *row = ex->data + i * x.cols;
-        float *orow = out + i * x.cols;
-        float max = row[0];
-        float sum = 0.0f;
-        for (j = 1; j < x.cols; j++) {
-            if (row[j] > max) {
-                max = row[j];
-            }
-        }
-        for (j = 0; j < x.cols; j++) {
-            orow[j] = expf(row[j] - max);
-            sum += orow[j];
-        }
-        for (j = 0; j < x.cols; j++) {
-            orow[j] /= sum;
-        }
+    for (i = 0; i < rows; i++) {
+        kerb_softmax_row(ex->data + i * cols, out + i * cols, cols);
+    }
+    return result;
+}
+
+KerbTensor kerb_softmax_4d_f32(KerbTensor x) {
+    TensorEntry *ex = kerb_tensor_entry(x);
+    float *out = NULL;
+    KerbTensor result;
+    int64_t nrows;
+    int64_t cols = x.dims[3];
+    int64_t i;
+    if (ex == NULL || x.rank != 4) {
+        return kerb_invalid_tensor_dims(4, x.dims);
+    }
+    result = kerb_new_tensor_dims(4, x.dims, &out);
+    if (out == NULL) {
+        return result;
+    }
+    nrows = x.dims[0] * x.dims[1] * x.dims[2];
+#if defined(_OPENMP)
+    uint64_t work = (uint64_t)nrows * (uint64_t)cols;
+#pragma omp parallel for schedule(static) if (work >= KERB_OMP_THRESHOLD)
+#endif
+    for (i = 0; i < nrows; i++) {
+        kerb_softmax_row(ex->data + i * cols, out + i * cols, cols);
     }
     return result;
 }
@@ -393,13 +575,35 @@ int64_t kerb_tensor_print_f32(KerbTensor tensor) {
     TensorEntry *entry = kerb_tensor_entry(tensor);
     int64_t i;
     int64_t j;
-    if (entry == NULL) {
+    if (entry == NULL || tensor.rank != 2) {
         return 0;
     }
-    for (i = 0; i < tensor.rows; i++) {
-        for (j = 0; j < tensor.cols; j++) {
-            printf("%.7g%s", (double)entry->data[i * tensor.cols + j],
-                   j + 1 < tensor.cols ? " " : "\n");
+    for (i = 0; i < tensor.dims[0]; i++) {
+        for (j = 0; j < tensor.dims[1]; j++) {
+            printf("%.7g%s", (double)entry->data[i * tensor.dims[1] + j],
+                   j + 1 < tensor.dims[1] ? " " : "\n");
+        }
+    }
+    (void)fflush(stdout);
+    return 0;
+}
+
+int64_t kerb_tensor_print_4d_f32(KerbTensor tensor) {
+    TensorEntry *entry = kerb_tensor_entry(tensor);
+    int64_t b, h, t, d;
+    if (entry == NULL || tensor.rank != 4) {
+        return 0;
+    }
+    for (b = 0; b < tensor.dims[0]; b++) {
+        for (h = 0; h < tensor.dims[1]; h++) {
+            int64_t base = ((b * tensor.dims[1] + h) * tensor.dims[2]) * tensor.dims[3];
+            printf("[%lld, %lld]\n", (long long)b, (long long)h);
+            for (t = 0; t < tensor.dims[2]; t++) {
+                for (d = 0; d < tensor.dims[3]; d++) {
+                    printf("%.7g%s", (double)entry->data[base + t * tensor.dims[3] + d],
+                           d + 1 < tensor.dims[3] ? " " : "\n");
+                }
+            }
         }
     }
     (void)fflush(stdout);

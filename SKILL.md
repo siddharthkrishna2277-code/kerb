@@ -24,8 +24,9 @@ cannot prove them, nothing is compiled.
 4. **Codegen** — verified AST → flat C99; contracts erased; `while` loops
    emit `kerb_loop_cutpoint` markers.
 5. **Native build** — Plane B (`kerb_kernels.c`) with
-   `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c`; Plane A (generated C99) with
-   `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`; linked with `-lm`.
+   `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c`; Plane A (generated
+   C99) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`; linked with
+   `-fopenmp -lm`.
 6. **angr confirmation** — the real ELF is symbolically executed against the
    same contracts and loop cut-points; failure deletes the binary.
 
@@ -37,7 +38,7 @@ kerbc check --json <file.kerb>                   # single JSON object on stdout
 kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
 kerbc run <file.kerb>                            # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 1.4.0
+kerbc --version                                  # kerbc 1.5.0
 ```
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
@@ -48,9 +49,9 @@ Parse JSON instead of scraping stderr in automation.
 ## Writing contracts
 
 - `requires` = caller obligations; `ensures` may use `result`. Contracts are
-  pure: arithmetic, comparisons, field access (`.rows`/`.cols`/`.size`/`.len`
-  and struct fields `s.field`), `str_len`, `path_safe`, `cmd_allowed`,
-  `arg_count` — no I/O calls or `s[i]` indexing.
+  pure: arithmetic, comparisons, field access (`.rows`/`.cols`/`.dim0`–`.dim3`/
+  `.size`/`.len` and struct fields `s.field`), `str_len`, `path_safe`,
+  `cmd_allowed`, `arg_count` — no I/O calls or `s[i]` indexing.
 - Prove call sites by carrying the callee's `requires` in your own
   `requires`, or by guarding with `if path_safe(root, target) { ... }` /
   `if cmd_allowed(prefix, cmd) { ... }`. Unguarded sandboxed calls fail at
@@ -113,6 +114,21 @@ Parse JSON instead of scraping stderr in automation.
   unbounded parameters.
 - `env_get(name)` requires `str_len(name) > 0` and returns `ToolResult<str>`;
   always `match` both `ok` and `err`.
+
+## 3D & 4D batched tensors (v1.5)
+
+- `Tensor<DType, [D...]>` supports 2D (`[R, C]`), 3D (`[D0, D1, D2]`), and 4D
+  (`[B, H, T, D]`) shapes. Access `.dim0`, `.dim1`, `.dim2` (3D/4D), `.dim3`
+  (4D), and inner `.rows`/`.cols` (all implicitly `> 0`) in expressions and
+  pure contracts.
+- Batched 4D attention primitives: `weights_slice_f32_3d`,
+  `weights_slice_f32_4d`, `matmul_batched_4d(a, b)` (requires
+  `a.dim0 == b.dim0 && a.dim1 == b.dim1 && a.cols == b.rows`),
+  `transpose_4d_last2(x)`, `scale_4d(x, factor)`, `softmax_4d(x)`, and
+  `tensor_print_4d(t)`.
+- `weights_slice_f32_3d` / `weights_slice_f32_4d` prove total element count and
+  byte offset stay within `int64_t` and `<= w.size` at Stage 3; Plane B executes
+  batched ops with AVX2/FMA and OpenMP (`libgomp.so.1`).
 
 ## Fixing counter-examples (do not weaken)
 

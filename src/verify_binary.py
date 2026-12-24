@@ -51,12 +51,19 @@ ALL_GP = GP_REGS + ["rax", "rbx", "rbp", "r10", "r11", "r12", "r13", "r14", "r15
 KERNEL_HOOKS = [
     "kerb_weights_open",
     "kerb_weights_slice_f32",
+    "kerb_weights_slice_f32_3d",
+    "kerb_weights_slice_f32_4d",
     "kerb_weights_dequant_q4",
     "kerb_matmul_f32",
+    "kerb_matmul_batched_4d_f32",
+    "kerb_transpose_4d_last2_f32",
+    "kerb_scale_4d_f32",
+    "kerb_softmax_4d_f32",
     "kerb_tensor_add_f32",
     "kerb_relu_f32",
     "kerb_softmax_f32",
     "kerb_tensor_print_f32",
+    "kerb_tensor_print_4d_f32",
     "kerb_fs_read",
     "kerb_fs_write",
     "kerb_exec_cmd",
@@ -132,8 +139,41 @@ class BinWeights:
 @dataclass(frozen=True)
 class BinTensor:
     id: claripy.ast.bv.BV
-    rows: claripy.ast.bv.BV
-    cols: claripy.ast.bv.BV
+    rank: claripy.ast.bv.BV
+    dims: tuple[claripy.ast.bv.BV, ...]
+
+    @property
+    def rows(self) -> claripy.ast.bv.BV:
+        if not self.rank.symbolic:
+            r = self.rank.concrete_value
+            if r in (2, 3, 4):
+                return self.dims[r - 2]
+        return claripy.If(
+            self.rank == 2,
+            self.dims[0],
+            claripy.If(self.rank == 3, self.dims[1], self.dims[2]),
+        )
+
+    @property
+    def cols(self) -> claripy.ast.bv.BV:
+        if not self.rank.symbolic:
+            r = self.rank.concrete_value
+            if r in (2, 3, 4):
+                return self.dims[r - 1]
+        return claripy.If(
+            self.rank == 2,
+            self.dims[1],
+            claripy.If(self.rank == 3, self.dims[2], self.dims[3]),
+        )
+
+    def get_dim_field(self, field: str) -> claripy.ast.bv.BV:
+        if field == "rows":
+            return self.rows
+        if field == "cols":
+            return self.cols
+        if field.startswith("dim") and field[3:].isdigit():
+            return self.dims[int(field[3:])]
+        raise AssertionError(f"unknown tensor field {field}")
 
 
 @dataclass(frozen=True)
@@ -192,7 +232,7 @@ def _size_align(type_: Type, structs: dict[str, StructDecl] | None = None) -> tu
     if isinstance(type_, (WeightsType, SliceType)):
         return (16, 8)
     if isinstance(type_, TensorType):
-        return (24, 8)
+        return (48, 8)
     if isinstance(type_, StructType):
         assert structs is not None
         size, align, _ = _struct_layout(type_.name, structs)
@@ -249,7 +289,7 @@ class BinaryVerifier:
         state.memory.store(addr, b"\x00" * size)
         return addr
 
-    def fresh_sym(self, state, type_: Type, prefix: str) -> BinSym:
+    def fresh_sym(self, state, type_: Type, prefix: str, dim_bvs: dict[str, claripy.ast.bv.BV] | None = None) -> BinSym:
         if isinstance(type_, ScalarType):
             if type_.name == "int":
                 return BinInt(self.fresh_bv(state, prefix))
@@ -270,10 +310,27 @@ class BinaryVerifier:
             return BinWeights(weight_id, size)
         if isinstance(type_, TensorType):
             tensor_id = self.fresh_bv(state, f"{prefix}_id")
-            rows = self.fresh_bv(state, f"{prefix}_rows")
-            cols = self.fresh_bv(state, f"{prefix}_cols")
-            state.solver.add(tensor_id.ULE(1023), rows.SGT(0), cols.SGT(0))
-            return BinTensor(tensor_id, rows, cols)
+            rank_val = len(type_.dims) if type_.dims else 2
+            rank_bv = claripy.BVV(rank_val, 64)
+            dims: list[claripy.ast.bv.BV] = []
+            state.solver.add(tensor_id.ULE(1023))
+            for i in range(4):
+                if i < rank_val:
+                    dim_node = type_.dims[i] if i < len(type_.dims) else None
+                    if isinstance(dim_node, IntLit):
+                        d = claripy.BVV(dim_node.value, 64)
+                    elif isinstance(dim_node, Ident) and dim_bvs is not None and dim_node.name in dim_bvs:
+                        d = dim_bvs[dim_node.name]
+                    else:
+                        suffix = ("rows" if i == 0 else "cols") if rank_val == 2 else f"dim{i}"
+                        d = self.fresh_bv(state, f"{prefix}_{suffix}")
+                        state.solver.add(d.SGT(0))
+                        if isinstance(dim_node, Ident) and dim_bvs is not None:
+                            dim_bvs[dim_node.name] = d
+                    dims.append(d)
+                else:
+                    dims.append(claripy.BVV(0, 64))
+            return BinTensor(tensor_id, rank_bv, tuple(dims))
         if isinstance(type_, SliceType):
             slice_id = self.fresh_bv(state, f"{prefix}_id")
             length = self.fresh_bv(state, f"{prefix}_len")
@@ -323,8 +380,9 @@ class BinaryVerifier:
             return
         if isinstance(type_, TensorType):
             self.store_bv(state, addr, sym.id, 64)
-            self.store_bv(state, addr + 8, sym.rows, 64)
-            self.store_bv(state, addr + 16, sym.cols, 64)
+            self.store_bv(state, addr + 8, sym.rank, 64)
+            for idx in range(4):
+                self.store_bv(state, addr + 16 + idx * 8, sym.dims[idx], 64)
             return
         if isinstance(type_, StructType):
             _, _, offsets = _struct_layout(type_.name, self.structs)
@@ -355,7 +413,7 @@ class BinaryVerifier:
             return BinTensor(
                 self.load64(state, addr),
                 self.load64(state, addr + 8),
-                self.load64(state, addr + 16),
+                tuple(self.load64(state, addr + 16 + idx * 8) for idx in range(4)),
             )
         if isinstance(type_, StructType):
             _, _, offsets = _struct_layout(type_.name, self.structs)
@@ -939,7 +997,7 @@ class BinaryVerifier:
             assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
             return zero64
 
-        if kind == "kerb_tensor_print_f32":
+        if kind in ("kerb_tensor_print_f32", "kerb_tensor_print_4d_f32"):
             # KerbTensor is passed by stack contents (SysV MEMORY class);
             # the hook reads the struct from the stack slot and returns 0.
             stack_rsp = state.solver.eval(state.regs.rsp)
@@ -970,26 +1028,101 @@ class BinaryVerifier:
                 total = offset.zero_extend(64) + rows.zero_extend(64) * cols.zero_extend(64) / 2
                 assume(total.ULE(w_size.zero_extend(64)))
                 assume((rows * cols) & 1 == 0)
-            result = BinTensor(self.hook_fresh_id(state, "slice_id", 1023), rows, cols)
+            result = BinTensor(
+                self.hook_fresh_id(state, "slice_id", 1023),
+                claripy.BVV(2, 64),
+                (rows, cols, zero64, zero64),
+            )
+            return self._write_memory_return(state, TENSOR_F32, result, hidden)
+        if kind == "kerb_weights_slice_f32_3d":
+            w_size, offset, d0, d1 = regs[2], regs[3], regs[4], regs[5]
+            stack_rsp = state.solver.eval(state.regs.rsp)
+            d2 = self.load64(state, stack_rsp + 8)
+            assume(offset.SGE(0), d0.SGT(0), d1.SGT(0), d2.SGT(0))
+            total = offset.zero_extend(256) + d0.zero_extend(256) * d1.zero_extend(256) * d2.zero_extend(256) * 4
+            assume(total.ULE(w_size.zero_extend(256)))
+            result = BinTensor(
+                self.hook_fresh_id(state, "slice3d_id", 1023),
+                claripy.BVV(3, 64),
+                (d0, d1, d2, zero64),
+            )
+            return self._write_memory_return(state, TENSOR_F32, result, hidden)
+        if kind == "kerb_weights_slice_f32_4d":
+            w_size, offset, b, h = regs[2], regs[3], regs[4], regs[5]
+            stack_rsp = state.solver.eval(state.regs.rsp)
+            t = self.load64(state, stack_rsp + 8)
+            d = self.load64(state, stack_rsp + 16)
+            assume(offset.SGE(0), b.SGT(0), h.SGT(0), t.SGT(0), d.SGT(0))
+            total = (
+                offset.zero_extend(256)
+                + b.zero_extend(256) * h.zero_extend(256) * t.zero_extend(256) * d.zero_extend(256) * 4
+            )
+            assume(total.ULE(w_size.zero_extend(256)))
+            result = BinTensor(
+                self.hook_fresh_id(state, "slice4d_id", 1023),
+                claripy.BVV(4, 64),
+                (b, h, t, d),
+            )
             return self._write_memory_return(state, TENSOR_F32, result, hidden)
         if kind == "kerb_matmul_f32":
             stack_rsp = state.solver.eval(state.regs.rsp)
             a = self.read_value(state, TENSOR_F32, stack_rsp + 8)
-            b = self.read_value(state, TENSOR_F32, stack_rsp + 8 + 24)
+            b = self.read_value(state, TENSOR_F32, stack_rsp + 8 + 48)
             assume(a.cols == b.rows)
-            result = BinTensor(self.hook_fresh_id(state, "matmul_id", 1023), a.rows, b.cols)
+            result = BinTensor(
+                self.hook_fresh_id(state, "matmul_id", 1023),
+                claripy.BVV(2, 64),
+                (a.rows, b.cols, zero64, zero64),
+            )
+            return self._write_memory_return(state, TENSOR_F32, result, hidden)
+        if kind == "kerb_matmul_batched_4d_f32":
+            stack_rsp = state.solver.eval(state.regs.rsp)
+            a = self.read_value(state, TENSOR_F32, stack_rsp + 8)
+            b = self.read_value(state, TENSOR_F32, stack_rsp + 8 + 48)
+            assume(a.dims[0] == b.dims[0], a.dims[1] == b.dims[1], a.dims[3] == b.dims[2])
+            result = BinTensor(
+                self.hook_fresh_id(state, "bmm4d_id", 1023),
+                claripy.BVV(4, 64),
+                (a.dims[0], a.dims[1], a.dims[2], b.dims[3]),
+            )
+            return self._write_memory_return(state, TENSOR_F32, result, hidden)
+        if kind == "kerb_transpose_4d_last2_f32":
+            stack_rsp = state.solver.eval(state.regs.rsp)
+            x = self.read_value(state, TENSOR_F32, stack_rsp + 8)
+            result = BinTensor(
+                self.hook_fresh_id(state, "t4d_id", 1023),
+                claripy.BVV(4, 64),
+                (x.dims[0], x.dims[1], x.dims[3], x.dims[2]),
+            )
+            return self._write_memory_return(state, TENSOR_F32, result, hidden)
+        if kind in ("kerb_scale_4d_f32", "kerb_softmax_4d_f32"):
+            stack_rsp = state.solver.eval(state.regs.rsp)
+            x = self.read_value(state, TENSOR_F32, stack_rsp + 8)
+            result = BinTensor(
+                self.hook_fresh_id(state, "act4d_id", 1023),
+                claripy.BVV(4, 64),
+                x.dims,
+            )
             return self._write_memory_return(state, TENSOR_F32, result, hidden)
         if kind == "kerb_tensor_add_f32":
             stack_rsp = state.solver.eval(state.regs.rsp)
             a = self.read_value(state, TENSOR_F32, stack_rsp + 8)
-            b = self.read_value(state, TENSOR_F32, stack_rsp + 8 + 24)
+            b = self.read_value(state, TENSOR_F32, stack_rsp + 8 + 48)
             assume(a.rows == b.rows, a.cols == b.cols)
-            result = BinTensor(self.hook_fresh_id(state, "add_id", 1023), a.rows, a.cols)
+            result = BinTensor(
+                self.hook_fresh_id(state, "add_id", 1023),
+                claripy.BVV(2, 64),
+                (a.rows, a.cols, zero64, zero64),
+            )
             return self._write_memory_return(state, TENSOR_F32, result, hidden)
         if kind in ("kerb_relu_f32", "kerb_softmax_f32"):
             stack_rsp = state.solver.eval(state.regs.rsp)
             x = self.read_value(state, TENSOR_F32, stack_rsp + 8)
-            result = BinTensor(self.hook_fresh_id(state, "act_id", 1023), x.rows, x.cols)
+            result = BinTensor(
+                self.hook_fresh_id(state, "act_id", 1023),
+                claripy.BVV(2, 64),
+                (x.rows, x.cols, zero64, zero64),
+            )
             return self._write_memory_return(state, TENSOR_F32, result, hidden)
         if kind in ("kerb_fs_read", "kerb_exec_cmd", "kerb_env_get"):
             assume(regs[2].SGT(0))
@@ -1069,7 +1202,7 @@ class BinaryVerifier:
         if isinstance(expr, FieldAccess):
             obj = self.eval_binary_expr(expr.obj, env, result_sym, function, state)
             if isinstance(obj, BinTensor):
-                return BinInt(obj.rows if expr.field == "rows" else obj.cols)
+                return BinInt(obj.get_dim_field(expr.field))
             if isinstance(obj, BinWeights):
                 return BinInt(obj.size)
             if isinstance(obj, BinSlice):
@@ -1236,11 +1369,20 @@ class BinaryVerifier:
         if return_slot is not None:
             next_gp(claripy.BVV(return_slot, 64))
 
+        dim_bvs: dict[str, claripy.ast.bv.BV] = {}
         env: dict[str, BinSym] = {}
         for param in function.params:
-            sym = self.fresh_sym(state, param.type, f"{function.name}_{param.name}")
-            env[param.name] = sym
-            self.place_arg(state, param.type, sym, next_gp, next_sse, alloc_down, alloc_stack)
+            if not isinstance(param.type, TensorType):
+                sym = self.fresh_sym(state, param.type, f"{function.name}_{param.name}", dim_bvs)
+                env[param.name] = sym
+                if isinstance(param.type, ScalarType) and param.type.name == "int":
+                    assert isinstance(sym, BinInt)
+                    dim_bvs[param.name] = sym.value
+        for param in function.params:
+            if isinstance(param.type, TensorType):
+                env[param.name] = self.fresh_sym(state, param.type, f"{function.name}_{param.name}", dim_bvs)
+        for param in function.params:
+            self.place_arg(state, param.type, env[param.name], next_gp, next_sse, alloc_down, alloc_stack)
 
         for clause in function.contracts:
             if clause.kind == "requires":
@@ -1289,8 +1431,13 @@ class BinaryVerifier:
             elif isinstance(sym, BinBool):
                 values[prefix] = bool(state.solver.eval(sym.value))
             elif isinstance(sym, BinTensor):
-                values[f"{prefix}.rows"] = state.solver.eval(sym.rows, cast_to=int)
-                values[f"{prefix}.cols"] = state.solver.eval(sym.cols, cast_to=int)
+                rank_val = state.solver.eval(sym.rank, cast_to=int)
+                if rank_val == 2:
+                    values[f"{prefix}.rows"] = state.solver.eval(sym.dims[0], cast_to=int)
+                    values[f"{prefix}.cols"] = state.solver.eval(sym.dims[1], cast_to=int)
+                else:
+                    for i in range(min(max(rank_val, 0), 4)):
+                        values[f"{prefix}.dim{i}"] = state.solver.eval(sym.dims[i], cast_to=int)
             elif isinstance(sym, BinWeights):
                 values[f"{prefix}.size"] = state.solver.eval(sym.size, cast_to=int)
             elif isinstance(sym, BinSlice):

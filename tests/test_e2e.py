@@ -287,7 +287,10 @@ def _assert_only_standard_libraries(binary):
     for line in output.splitlines():
         stripped = line.strip()
         if "=>" in stripped:
-            assert any(stripped.startswith(name) for name in ("libc.so", "libm.so", "linux-vdso")), line
+            assert any(
+                stripped.startswith(name)
+                for name in ("libc.so", "libm.so", "libgomp.so", "linux-vdso")
+            ), line
 
 
 def test_tiny_mlp_builds_runs_and_matches_reference(tmp_path):
@@ -1020,5 +1023,94 @@ def test_cli_tool_build_peak_rss_under_2gb(tmp_path):
     assert output.is_file()
     match = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", result.stderr)
     assert match is not None, result.stderr
+    peak_kb = int(match.group(1))
+    assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"
+
+
+# v1.5: 3D/4D batched tensors and OpenMP multi-threading
+
+
+def test_multi_head_attention_builds_runs_and_matches_reference(tmp_path):
+    import importlib.util
+    import os
+
+    spec = importlib.util.spec_from_file_location("gen_mha_weights", ROOT / "scripts" / "gen_mha_weights.py")
+    gen = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(gen)
+
+    gen.write_weights(tmp_path / "mha_weights.bin")
+    ref = gen.reference_output()
+
+    binary = tmp_path / "mha"
+    result = run_kerbc("build", "examples/multi_head_attention.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    outputs = {}
+    for threads in ("1", "4", "8"):
+        env = dict(os.environ)
+        env["OMP_NUM_THREADS"] = threads
+        run = subprocess.run([str(binary)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+        assert run.returncode == 0, run.stderr
+        outputs[threads] = run.stdout
+
+    assert outputs["1"] == outputs["4"] == outputs["8"]
+    lines = [ln.strip() for ln in outputs["1"].strip().splitlines()]
+    idx = 0
+    for b in range(gen.B):
+        for h in range(gen.H):
+            assert lines[idx] == f"[{b}, {h}]"
+            idx += 1
+            for t in range(gen.T):
+                vals = [float(v) for v in lines[idx].split()]
+                idx += 1
+                assert len(vals) == gen.D
+                for d in range(gen.D):
+                    assert abs(vals[d] - ref[b][h][t][d]) < 1e-5
+    assert idx == len(lines)
+
+
+def test_4d_negative_stage3_and_mha_peak_rss_under_2gb(tmp_path):
+    import json
+
+    bad_src = (
+        "fn bad_mha(q Tensor<f32, [B, H1, T, D]>, k Tensor<f32, [B, H2, T, D]>) Tensor<f32, [B, H1, T, T]> {\n"
+        "    return matmul_batched_4d(q, transpose_4d_last2(k))\n"
+        "}\n"
+        "fn main() int { return 0 }\n"
+    )
+    bad_path = tmp_path / "bad_mha.kerb"
+    bad_path.write_text(bad_src, encoding="utf-8")
+    bad_out = tmp_path / "bad_mha_bin"
+    res = run_kerbc("build", "--json", str(bad_path), "-o", str(bad_out))
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert payload["stage"] == 3
+    assert payload["function"] == "bad_mha"
+    assert "matmul_batched_4d requires" in payload["violated_contract"]
+    assert payload["counter_example"] is not None
+    assert not bad_out.exists()
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".c"] == []
+
+    if shutil.which("time") is None or not Path("/usr/bin/time").exists():
+        pytest.skip("/usr/bin/time not available")
+    rss_out = tmp_path / "mha_rss"
+    t_res = subprocess.run(
+        [
+            "/usr/bin/time", "-v",
+            sys.executable, str(ROOT / "kerbc.py"), "build",
+            "examples/multi_head_attention.kerb", "-o", str(rss_out),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert t_res.returncode == 0, t_res.stderr
+    assert rss_out.is_file()
+    match = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", t_res.stderr)
+    assert match is not None, t_res.stderr
     peak_kb = int(match.group(1))
     assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"

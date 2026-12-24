@@ -62,7 +62,7 @@ static void test_weights(void) {
     CHECK(opened.is_ok);
     CHECK(opened.value.size == (int64_t)sizeof(values));
     slice = kerb_weights_slice_f32(opened.value, 0, 2, 2);
-    CHECK(slice.id >= 0 && slice.rows == 2 && slice.cols == 2);
+    CHECK(slice.id >= 0 && slice.rank == 2 && slice.dims[0] == 2 && slice.dims[1] == 2);
     data = kerb_tensor_data_f32(slice);
     CHECK(data != NULL);
     if (data != NULL) {
@@ -78,7 +78,7 @@ static void test_weights(void) {
     q4w = kerb_weights_open(cstr(path2));
     CHECK(q4w.is_ok);
     dequant = kerb_weights_dequant_q4(q4w.value, 0, 2, 2);
-    CHECK(dequant.id >= 0 && dequant.rows == 2 && dequant.cols == 2);
+    CHECK(dequant.id >= 0 && dequant.rank == 2 && dequant.dims[0] == 2 && dequant.dims[1] == 2);
     qdata = kerb_tensor_data_f32(dequant);
     CHECK(qdata != NULL);
     if (qdata != NULL) {
@@ -119,7 +119,7 @@ static void test_tensor_math(void) {
     const float *wdata = kerb_tensor_data_f32(wide_product);
 
     CHECK(a.id >= 0 && b.id >= 0);
-    CHECK(product.id >= 0 && product.rows == 2 && product.cols == 2);
+    CHECK(product.id >= 0 && product.rank == 2 && product.dims[0] == 2 && product.dims[1] == 2);
     CHECK(pdata != NULL);
     if (pdata != NULL) {
         int i;
@@ -154,8 +154,11 @@ static void test_tensor_math(void) {
     {
         KerbTensor invalid;
         invalid.id = -1;
-        invalid.rows = 1;
-        invalid.cols = 1;
+        invalid.rank = 2;
+        invalid.dims[0] = 1;
+        invalid.dims[1] = 1;
+        invalid.dims[2] = 0;
+        invalid.dims[3] = 0;
         CHECK(kerb_tensor_data_f32(invalid) == NULL);
         CHECK(kerb_tensor_print_f32(invalid) == 0);
     }
@@ -294,6 +297,45 @@ static void test_stdlib_v14(void) {
     CHECK(!missing_env.is_ok && missing_env.err.len > 0);
 }
 
+static void test_tensor_4d_and_openmp(void) {
+    char path[] = "/tmp/kerb_kernels_4d_XXXXXX";
+    float wdata[32];
+    KerbToolResultWeights w;
+    KerbTensor t3, q, k, kt, scores, scaled, attn;
+    const float *sdata;
+    const float *adata;
+    int i;
+    for (i = 0; i < 32; i++) {
+        wdata[i] = (float)(i + 1) * 0.25f;
+    }
+    CHECK(write_temp_file(path, wdata, sizeof(wdata)));
+    w = kerb_weights_open(cstr(path));
+    CHECK(w.is_ok);
+    t3 = kerb_weights_slice_f32_3d(w.value, 0, 2, 2, 4);
+    CHECK(t3.id >= 0 && t3.rank == 3 && t3.dims[0] == 2 && t3.dims[1] == 2 && t3.dims[2] == 4);
+    q = kerb_weights_slice_f32_4d(w.value, 0, 1, 2, 2, 2);
+    k = kerb_weights_slice_f32_4d(w.value, 32, 1, 2, 2, 2);
+    CHECK(q.id >= 0 && q.rank == 4 && q.dims[0] == 1 && q.dims[1] == 2 && q.dims[2] == 2 && q.dims[3] == 2);
+    kt = kerb_transpose_4d_last2_f32(k);
+    CHECK(kt.id >= 0 && kt.rank == 4 && kt.dims[2] == 2 && kt.dims[3] == 2);
+    scores = kerb_matmul_batched_4d_f32(q, kt);
+    CHECK(scores.id >= 0 && scores.rank == 4);
+    scaled = kerb_scale_4d_f32(scores, 0.5f);
+    CHECK(scaled.id >= 0 && scaled.rank == 4);
+    sdata = kerb_tensor_data_f32(scaled);
+    CHECK(sdata != NULL);
+    attn = kerb_softmax_4d_f32(scaled);
+    CHECK(attn.id >= 0 && attn.rank == 4);
+    adata = kerb_tensor_data_f32(attn);
+    CHECK(adata != NULL);
+    if (adata != NULL) {
+        CHECK(close_to(adata[0] + adata[1], 1.0f));
+        CHECK(close_to(adata[6] + adata[7], 1.0f));
+    }
+    CHECK(kerb_tensor_print_4d_f32(attn) == 0);
+    unlink(path);
+}
+
 int main(void) {
     test_weights();
     test_tensor_math();
@@ -301,6 +343,7 @@ int main(void) {
     test_sandbox_predicates();
     test_slices();
     test_stdlib_v14();
+    test_tensor_4d_and_openmp();
     if (failures != 0) {
         fprintf(stderr, "test_kernels: %d failure(s)\n", failures);
         return 1;

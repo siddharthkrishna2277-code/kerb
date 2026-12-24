@@ -698,3 +698,44 @@ def test_unbounded_str_concat_overflow_rejected():
         "int64 overflow",
     )
     assert error.function == "bad_concat"
+
+
+# 3D/4D batched tensors (v1.5)
+
+
+def test_multi_head_attention_and_3d_slice_verified():
+    verify_file(EXAMPLES / "multi_head_attention.kerb")
+    check(
+        "fn slice3(w Weights) int requires w.size >= 96 {\n"
+        "    let t = weights_slice_f32_3d(w, 0, 2, 3, 4)\n"
+        "    if t.dim0 == 2 && t.rows == 3 && t.cols == 4 { return 0 } else { return 1 }\n"
+        "}"
+    )
+
+
+def test_mismatched_head_count_and_inner_dim_rejected_at_stage3():
+    err_heads = check_error(
+        "fn bad_heads(q Tensor<f32, [B, H1, T, D]>, k Tensor<f32, [B, H2, D, T]>) Tensor<f32, [B, H1, T, T]> {\n"
+        "    return matmul_batched_4d(q, k)\n"
+        "}",
+        "matmul_batched_4d requires a.dim0 == b.dim0 && a.dim1 == b.dim1 && a.cols == b.rows",
+    )
+    assert err_heads.function == "bad_heads"
+
+    err_inner = check_error(
+        "fn bad_inner(q Tensor<f32, [B, H, T, D]>, k Tensor<f32, [B, H, T, D]>) Tensor<f32, [B, H, T, D]> {\n"
+        "    return matmul_batched_4d(q, k)\n"
+        "}",
+        "matmul_batched_4d requires a.dim0 == b.dim0 && a.dim1 == b.dim1 && a.cols == b.rows",
+    )
+    assert err_inner.function == "bad_inner"
+
+
+def test_oob_4d_weight_slice_rejected_at_stage3():
+    error = check_error(
+        "fn bad_slice4(w Weights) Tensor<f32, [2, 4, 8, 8]> requires w.size == 1000 {\n"
+        "    return weights_slice_f32_4d(w, 0, 2, 4, 8, 8)\n"
+        "}",
+        "weights_slice_f32_4d requires",
+    )
+    assert error.function == "bad_slice4"

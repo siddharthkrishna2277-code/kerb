@@ -11,7 +11,7 @@ KERNEL_SOURCE = RUNTIME_DIR / "kerb_kernels.c"
 CC = os.environ.get("CC", "cc")
 CFLAGS = ["-std=c99", "-O3", "-mavx2", "-mfma", "-Wall", "-Werror"]
 PLANE_A_CFLAGS = ["-std=c99", "-O1", "-fno-unroll-loops", "-Wall", "-Werror"]
-PLANE_B_CFLAGS = CFLAGS
+PLANE_B_CFLAGS = ["-std=c99", "-O3", "-mavx2", "-mfma", "-fopenmp", "-Wall", "-Werror"]
 
 
 class BackendError(Exception):
@@ -32,7 +32,7 @@ def _run_cc(cmd: list[str], output_path: Path) -> None:
 
 def compile_c(generated_path: str | Path, output_path: str | Path) -> None:
     """Compile generated C99 (Plane A: -O1 -fno-unroll-loops) and
-    kerb_kernels.c (Plane B: -O3 -mavx2 -mfma) into an ELF.
+    kerb_kernels.c (Plane B: -O3 -mavx2 -mfma -fopenmp) into an ELF.
 
     Writes only to output_path on success; on failure any partial output
     is removed and BackendError carries the compiler diagnostics.
@@ -56,6 +56,6 @@ def compile_c(generated_path: str | Path, output_path: str | Path) -> None:
             output_path,
         )
         _run_cc(
-            [CC, str(plane_a_obj), str(plane_b_obj), "-lm", "-o", str(output_path)],
+            [CC, str(plane_a_obj), str(plane_b_obj), "-fopenmp", "-lm", "-o", str(output_path)],
             output_path,
         )

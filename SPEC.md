@@ -1,8 +1,8 @@
-# Kerb (`.kerb`) — v1.4 Language Specification
+# Kerb (`.kerb`) — v1.5 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v1.4** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v1.5** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
 Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
 
@@ -147,12 +147,14 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
 
 ### 4.2 AI-Native & Tool Types
 
-* **`Tensor<DType, [R, C]>`**
-  * Represents a 2D numeric buffer (1D vectors are represented as `[1, N]` or `[N, 1]` in v1.0 for simplicity).
-  * Carries compile-time-accessible integer properties: `.rows` and `.cols` (both implicitly guaranteed `> 0`).
+* **`Tensor<DType, [D...]>`**
+  * Represents a 2D (`[R, C]`), 3D (`[D0, D1, D2]`), or 4D (`[B, H, T, D]`) numeric buffer (1D vectors are represented as `[1, N]` or `[N, 1]`).
+  * Carries compile-time-accessible positive integer properties:
+    * `.dim0`, `.dim1` (valid on 2D, 3D, and 4D tensors), `.dim2` (valid on 3D and 4D tensors), and `.dim3` (valid on 4D tensors) — all implicitly guaranteed `> 0`.
+    * `.rows` (`dims[rank - 2]`) and `.cols` (`dims[rank - 1]`) for 2D and inner-matrix dimensions of 3D/4D tensors (`> 0`).
   * `DType` is one of `f32` (4 bytes/elem), `i8` (1 byte/elem), or `q4` (4-bit quantized, 0.5 bytes/elem, requires even element count).
-  * C99 mapping: `KerbTensor { int64_t id; int64_t rows; int64_t cols; }`, a handle into the fixed arena in `runtime/kerb_kernels.c`.
-  * **Stage split:** Stage 2 (`typecheck.py`) validates the `DType` and that tensors are exactly 2D; Stage 3 (`verifier.py` + Z3) proves all dimension equalities and shape compatibility — e.g., `examples/broken_shape.kerb` typechecks cleanly and aborts at Stage 3.
+  * C99 mapping: `KerbTensor { int64_t id; int64_t rank; int64_t dims[4]; }` (`48` bytes, `MEMORY`-class in Stage 6), a handle into the fixed arena in `runtime/kerb_kernels.c`.
+  * **Stage split:** Stage 2 (`typecheck.py`) validates the `DType` and exact rank (2D vs. 3D vs. 4D); Stage 3 (`verifier.py` + Z3) proves all dimension equalities and shape compatibility — e.g., `examples/broken_shape.kerb` typechecks cleanly and aborts at Stage 3.
 * **`Weights`**
   * Represents a read-only, memory-mapped (`mmap`) binary weight file.
   * Carries compile-time-accessible integer property: `.size` (total file size in bytes, guaranteed `>= 0`).
@@ -236,7 +238,7 @@ output). `--freeze-contracts` composes with `--json`.
 
 ---
 
-## 6. Standard Built-in Primitives (v1.4)
+## 6. Standard Built-in Primitives (v1.5)
 
 All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Kerb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
 
@@ -247,12 +249,26 @@ All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built
 fn weights_open(path str) ToolResult<Weights>
     requires str_len(path) > 0
 
-// Creates a zero-copy f32 Tensor view into a mapped Weights file.
+// Creates a zero-copy 2D f32 Tensor view into a mapped Weights file.
 fn weights_slice_f32(w Weights, offset int, rows int, cols int) Tensor<f32, [rows, cols]>
     requires offset >= 0
     requires rows > 0 && cols > 0
     requires offset + (rows * cols * 4) <= w.size
     ensures  result.rows == rows && result.cols == cols
+
+// Creates a zero-copy 3D f32 Tensor view into a mapped Weights file.
+fn weights_slice_f32_3d(w Weights, offset int, d0 int, d1 int, d2 int) Tensor<f32, [d0, d1, d2]>
+    requires offset >= 0
+    requires d0 > 0 && d1 > 0 && d2 > 0
+    requires offset + (d0 * d1 * d2 * 4) <= w.size
+    ensures  result.dim0 == d0 && result.dim1 == d1 && result.dim2 == d2
+
+// Creates a zero-copy 4D f32 Tensor view into a mapped Weights file.
+fn weights_slice_f32_4d(w Weights, offset int, b int, h int, t int, d int) Tensor<f32, [b, h, t, d]>
+    requires offset >= 0
+    requires b > 0 && h > 0 && t > 0 && d > 0
+    requires offset + (b * h * t * d * 4) <= w.size
+    ensures  result.dim0 == b && result.dim1 == h && result.dim2 == t && result.dim3 == d
 
 // Dequantizes a 4-bit quantized weight slice into an f32 Tensor.
 fn weights_dequant_q4(w Weights, offset int, rows int, cols int) Tensor<f32, [rows, cols]>
@@ -267,6 +283,23 @@ fn weights_dequant_q4(w Weights, offset int, rows int, cols int) Tensor<f32, [ro
 fn matmul(a Tensor<f32, [M, K]>, b Tensor<f32, [K, N]>) Tensor<f32, [M, N]>
     requires a.cols == b.rows
     ensures  result.rows == a.rows && result.cols == b.cols
+
+// Batched 4D AVX2/OpenMP matrix multiplication: [B, H, M, K] * [B, H, K, N] -> [B, H, M, N].
+fn matmul_batched_4d(a Tensor<f32, [B, H, M, K]>, b Tensor<f32, [B, H, K, N]>) Tensor<f32, [B, H, M, N]>
+    requires a.dim0 == b.dim0 && a.dim1 == b.dim1 && a.cols == b.rows
+    ensures  result.dim0 == a.dim0 && result.dim1 == a.dim1 && result.rows == a.rows && result.cols == b.cols
+
+// Transposes the last two dimensions of a 4D f32 tensor: [B, H, T, D] -> [B, H, D, T].
+fn transpose_4d_last2(x Tensor<f32, [B, H, T, D]>) Tensor<f32, [B, H, D, T]>
+    ensures result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim3 && result.dim3 == x.dim2
+
+// Multiplies every element of a 4D f32 tensor by scalar factor.
+fn scale_4d(x Tensor<f32, [B, H, T, D]>, factor f32) Tensor<f32, [B, H, T, D]>
+    ensures result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim2 && result.dim3 == x.dim3
+
+// Last-axis (row-wise) Softmax over a 4D f32 tensor [B, H, T, S].
+fn softmax_4d(x Tensor<f32, [B, H, T, S]>) Tensor<f32, [B, H, T, S]>
+    ensures result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim2 && result.dim3 == x.dim3
 
 // Element-wise tensor addition.
 fn tensor_add(a Tensor<f32, [M, N]>, b Tensor<f32, [M, N]>) Tensor<f32, [M, N]>
@@ -284,6 +317,10 @@ fn softmax(x Tensor<f32, [M, N]>) Tensor<f32, [M, N]>
 // Prints an f32 tensor row-by-row to stdout (space-separated %.7g
 // values, one row per line).
 fn tensor_print(t Tensor<f32, [M, N]>) int
+    ensures result == 0
+
+// Prints a 4D f32 tensor slice-by-slice ([B, H] headers + [T, D] rows) to stdout.
+fn tensor_print_4d(t Tensor<f32, [B, H, T, D]>) int
     ensures result == 0
 ```
 
@@ -538,9 +575,8 @@ emitted.
 
 ---
 
-## 8. Explicitly Deferred Features (Post-v1.4)
+## 8. Explicitly Deferred Features (Post-v1.5)
 
-To keep v1.4 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.4:
+To keep v1.5 auditable and fast to build on 12 GB RAM, the following is deferred beyond v1.5:
 
-* 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.5)
 * Self-hosted `kerbc` compiler written in Kerb (v2.0)

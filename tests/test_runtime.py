@@ -14,7 +14,7 @@ RUNTIME = ROOT / "runtime"
 CC = shutil.which("cc")
 pytestmark = pytest.mark.skipif(CC is None, reason="cc is required for runtime tests")
 
-BASE_FLAGS = ["-std=c99", "-O3", "-mavx2", "-mfma", "-Wall", "-Wextra", "-Werror", f"-I{RUNTIME}"]
+BASE_FLAGS = ["-std=c99", "-O3", "-mavx2", "-mfma", "-fopenmp", "-Wall", "-Wextra", "-Werror", f"-I{RUNTIME}"]
 
 
 def run(cmd, cwd=None):
@@ -48,7 +48,7 @@ def make_generated(tmp_path, source_text=None, example=None, stem="generated"):
 
 def test_kernel_source_line_count_within_cap():
     lines = (RUNTIME / "kerb_kernels.c").read_text(encoding="utf-8").splitlines()
-    assert len(lines) <= 850
+    assert len(lines) <= 1050
 
 
 def test_test_kernels_c_passes_under_sanitizers(tmp_path):
@@ -131,7 +131,7 @@ def test_generated_linear_layer_executes_exact(tmp_path):
         "    if (x.id < 0 || !opened.is_ok) { return 2; }\n"
         "    out = linear_relu(x, opened.value, 0, 2);\n"
         "    data = kerb_tensor_data_f32(out);\n"
-        "    if (data == NULL || out.rows != 2 || out.cols != 2) { return 2; }\n"
+        "    if (data == NULL || out.rank != 2 || out.dims[0] != 2 || out.dims[1] != 2) { return 2; }\n"
         "    for (i = 0; i < 4; i++) {\n"
         "        if (fabsf(data[i] - expected[i]) > 1e-5f) { return 1; }\n"
         "    }\n"

@@ -1,0 +1,39 @@
+fn sdpa(
+    q Tensor<f32, [B, H, T, D]>,
+    k Tensor<f32, [B, H, T, D]>,
+    v Tensor<f32, [B, H, T, D]>,
+    inv_sqrt_d f32
+) Tensor<f32, [B, H, T, D]>
+    requires q.dim0 == k.dim0 && q.dim1 == k.dim1 && q.dim3 == k.dim3
+    requires q.dim0 == v.dim0 && q.dim1 == v.dim1 && k.dim2 == v.dim2
+    ensures  result.dim0 == q.dim0 && result.dim1 == q.dim1
+    ensures  result.dim2 == q.dim2 && result.dim3 == v.dim3
+{
+    let kt = transpose_4d_last2(k)
+    let scores = scale_4d(matmul_batched_4d(q, kt), inv_sqrt_d)
+    let attn = softmax_4d(scores)
+    return matmul_batched_4d(attn, v)
+}
+
+fn main() int {
+    let opened = weights_open("mha_weights.bin")
+    match opened {
+        ok(w) => {
+            if w.size >= 49152 {
+                let q = weights_slice_f32_4d(w, 0, 2, 4, 32, 16)
+                let k = weights_slice_f32_4d(w, 16384, 2, 4, 32, 16)
+                let v = weights_slice_f32_4d(w, 32768, 2, 4, 32, 16)
+                let out = sdpa(q, k, v, 0.25)
+                tensor_print_4d(out)
+                return 0
+            } else {
+                print("mha weights file too small")
+                return 1
+            }
+        }
+        err(msg) => {
+            print(msg)
+            return 1
+        }
+    }
+}

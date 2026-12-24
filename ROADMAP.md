@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.4 Implementation Roadmap
+# Kerb (`.kerb`) — v1.5 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -251,7 +251,14 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v1.4 Milestones (Deferred)
+### v1.5.0 — 3D/4D Batched Tensors & OpenMP Multi-Threading ✅
 
-* **v1.5:** 3D/4D batched tensors (`[B, H, T, D]`) and OpenMP multi-threading in `kerb_kernels.c`.
+* **3D/4D Tensor Types & Contracts (`ast_nodes.py`, `parser.py`, `typecheck.py`, `verifier.py`):** Support `Tensor<DType, [D...]>` for ranks 2, 3, and 4 with `.dim0`–`.dim3` and inner `.rows`/`.cols`, generalized `SymTensor(dims)` in Z3 (`dims[i] > 0`), and all 7 3D/4D built-ins (`weights_slice_f32_3d`, `weights_slice_f32_4d`, `matmul_batched_4d`, `transpose_4d_last2`, `scale_4d`, `softmax_4d`, `tensor_print_4d`).
+* **Runtime & OpenMP (`kerb_kernels.{h,c}`, `backend.py`, `verify_binary.py`):** Generalized `KerbTensor { int64_t id; int64_t rank; int64_t dims[4]; }` (`48` bytes, `MEMORY`-class ABI), AVX2/FMA + OpenMP (`#pragma omp parallel for schedule(static)`) parallelized kernels compiled with `-fopenmp` in Plane B and linked with `-fopenmp -lm`, plus Stage 6 `angr` contract hooks for all 3D/4D kernels.
+* **Gate Metrics:** `301 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `986` LOC, `examples/multi_head_attention.kerb` building in `3.98s` at `223,944 KiB` (`≈219 MB`) peak RSS and matching Python reference across `OMP_NUM_THREADS=1/4/8`.
+
+---
+
+## Post-v1.5 Milestones (Deferred)
+
 * **v2.0:** Self-hosted `kerbc` rewritten in Kerb.

@@ -122,8 +122,28 @@ class SymWeights:
 
 @dataclass(frozen=True)
 class SymTensor:
-    rows: z3.ArithRef
-    cols: z3.ArithRef
+    dims: tuple[z3.ArithRef, ...]
+
+    @property
+    def rank(self) -> int:
+        return len(self.dims)
+
+    @property
+    def rows(self) -> z3.ArithRef:
+        return self.dims[-2]
+
+    @property
+    def cols(self) -> z3.ArithRef:
+        return self.dims[-1]
+
+    def get_dim_field(self, field: str) -> z3.ArithRef:
+        if field == "rows":
+            return self.rows
+        if field == "cols":
+            return self.cols
+        if field.startswith("dim") and field[3:].isdigit():
+            return self.dims[int(field[3:])]
+        raise AssertionError(f"unknown tensor field {field}")
 
 
 @dataclass(frozen=True)
@@ -265,6 +285,17 @@ class Verifier:
         self.solver.add(var >= INT64_MIN, var <= INT64_MAX)
         return var
 
+    def _fresh_sym_tensor(self, rank: int, prefix: str, register_name: str | None = None) -> SymTensor:
+        dims: list[z3.ArithRef] = []
+        for i in range(rank):
+            suffix = ("rows" if i == 0 else "cols") if rank == 2 else f"dim{i}"
+            d = self.fresh_int(f"{prefix}.{suffix}")
+            self.solver.add(d > 0)
+            if register_name is not None:
+                self.register_display(d, f"{register_name}.{suffix}")
+            dims.append(d)
+        return SymTensor(tuple(dims))
+
     def fresh_sym(self, type_: Type, prefix: str, register: bool = False) -> Sym:
         if isinstance(type_, ScalarType):
             if type_.name == "int":
@@ -295,13 +326,7 @@ class Verifier:
                 self.register_display(size, f"{prefix}.size")
             return SymWeights(size)
         if isinstance(type_, TensorType):
-            rows = self.fresh_int(f"{prefix}.rows")
-            cols = self.fresh_int(f"{prefix}.cols")
-            self.solver.add(rows > 0, cols > 0)
-            if register:
-                self.register_display(rows, f"{prefix}.rows")
-                self.register_display(cols, f"{prefix}.cols")
-            return SymTensor(rows, cols)
+            return self._fresh_sym_tensor(len(type_.dims), prefix, prefix if register else None)
         if isinstance(type_, SliceType):
             length = self.fresh_int(f"{prefix}.len")
             self.solver.add(length >= 0)
@@ -359,13 +384,9 @@ class Verifier:
                 self.register_display(size, f"{register_name}.size")
             return SymWeights(size)
         if isinstance(sym, SymTensor):
-            rows = self.fresh_int(f"{prefix}.rows")
-            cols = self.fresh_int(f"{prefix}.cols")
-            self.solver.add(rows > 0, cols > 0)
-            if register_name is not None:
-                self.register_display(rows, f"{register_name}.rows")
-                self.register_display(cols, f"{register_name}.cols")
-            return SymTensor(rows, cols)
+            return self._fresh_sym_tensor(
+                sym.rank, prefix, register_name if register_name is not None else None
+            )
         if isinstance(sym, SymSlice):
             length = self.fresh_int(f"{prefix}.len")
             self.solver.add(length >= 0)
@@ -412,11 +433,8 @@ class Verifier:
             assert isinstance(else_sym, SymWeights)
             return SymWeights(z3.If(cond, then_sym.size, else_sym.size))
         if isinstance(then_sym, SymTensor):
-            assert isinstance(else_sym, SymTensor)
-            return SymTensor(
-                z3.If(cond, then_sym.rows, else_sym.rows),
-                z3.If(cond, then_sym.cols, else_sym.cols),
-            )
+            assert isinstance(else_sym, SymTensor) and then_sym.rank == else_sym.rank
+            return SymTensor(tuple(z3.If(cond, td, ed) for td, ed in zip(then_sym.dims, else_sym.dims)))
         if isinstance(then_sym, SymSlice):
             assert isinstance(else_sym, SymSlice)
             return SymSlice(
@@ -540,15 +558,21 @@ class Verifier:
 
         for param in function.params:
             if isinstance(param.type, TensorType):
-                rows = dim_expr(param.type.dims[0], f"{param.name}.rows")
-                cols = dim_expr(param.type.dims[1], f"{param.name}.cols")
-                syms[param.name] = SymTensor(rows, cols)
+                rank = len(param.type.dims)
+                dims = tuple(
+                    dim_expr(
+                        dim_node,
+                        f"{param.name}.{('rows' if i == 0 else 'cols') if rank == 2 else f'dim{i}'}",
+                    )
+                    for i, dim_node in enumerate(param.type.dims)
+                )
+                syms[param.name] = SymTensor(dims)
             elif isinstance(param.type, (ToolResultType, SliceType, StructType)):
                 syms[param.name] = self.fresh_sym(param.type, param.name, register=True)
 
         def collect_vars(sym: Sym):
             if isinstance(sym, SymTensor):
-                return [sym.rows, sym.cols]
+                return list(sym.dims)
             if isinstance(sym, SymStr):
                 return [sym.length]
             if isinstance(sym, SymWeights):
@@ -929,7 +953,7 @@ class Verifier:
         if isinstance(expr, FieldAccess):
             obj = self.eval_expr(expr.obj)
             if isinstance(obj, SymTensor):
-                return SymInt(obj.rows if expr.field == "rows" else obj.cols)
+                return SymInt(obj.get_dim_field(expr.field))
             if isinstance(obj, SymWeights):
                 return SymInt(obj.size)
             if isinstance(obj, SymSlice):

@@ -20,8 +20,8 @@ typedef struct {
 
 typedef struct {
     int64_t id;
-    int64_t rows;
-    int64_t cols;
+    int64_t rank;
+    int64_t dims[4];
 } KerbTensor;
 
 typedef struct {
@@ -59,22 +59,33 @@ KerbToolResultWeights kerb_weights_open(KerbStr path);
 
 /* weights_slice_f32: requires offset >= 0, rows > 0, cols > 0, and
  * offset + rows * cols * 4 <= w.size.
- * Ensures result.rows == rows && result.cols == cols (zero-copy view;
+ * Ensures result.dims[0] == rows && result.dims[1] == cols (zero-copy view;
  * on invalid input result.id == -1). */
 KerbTensor kerb_weights_slice_f32(KerbWeights w, int64_t offset, int64_t rows, int64_t cols);
+
+/* weights_slice_f32_3d / weights_slice_f32_4d: zero-copy 3D/4D f32 views. */
+KerbTensor kerb_weights_slice_f32_3d(KerbWeights w, int64_t offset, int64_t d0, int64_t d1, int64_t d2);
+KerbTensor kerb_weights_slice_f32_4d(KerbWeights w, int64_t offset, int64_t b, int64_t h, int64_t t, int64_t d);
 
 /* weights_dequant_q4: requires offset >= 0, rows > 0, cols > 0,
  * (rows * cols) % 2 == 0, rows * cols <= INT64_MAX, and
  * offset + (rows * cols) / 2 <= w.size.
  * Each byte unpacks to two f32 elements, low nibble first, converted
  * directly from the unsigned nibble value (0..15).
- * Ensures result.rows == rows && result.cols == cols (on invalid
+ * Ensures result.dims[0] == rows && result.dims[1] == cols (on invalid
  * input result.id == -1). */
 KerbTensor kerb_weights_dequant_q4(KerbWeights w, int64_t offset, int64_t rows, int64_t cols);
 
-/* matmul: requires a.cols == b.rows. Ensures result.rows == a.rows &&
- * result.cols == b.cols (on invalid input result.id == -1). */
+/* matmul: requires a.dims[1] == b.dims[0]. Ensures result.dims[0] == a.dims[0] &&
+ * result.dims[1] == b.dims[1] (on invalid input result.id == -1). */
 KerbTensor kerb_matmul_f32(KerbTensor a, KerbTensor b);
+
+/* 4D batched tensor operations (AVX2/FMA + OpenMP in kerb_kernels.c). */
+KerbTensor kerb_matmul_batched_4d_f32(KerbTensor a, KerbTensor b);
+KerbTensor kerb_transpose_4d_last2_f32(KerbTensor x);
+KerbTensor kerb_scale_4d_f32(KerbTensor x, float factor);
+KerbTensor kerb_softmax_4d_f32(KerbTensor x);
+int64_t kerb_tensor_print_4d_f32(KerbTensor t);
 
 /* tensor_add: requires a.rows == b.rows && a.cols == b.cols.
  * Ensures result.rows == a.rows && result.cols == a.cols. */

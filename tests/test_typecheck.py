@@ -26,11 +26,14 @@ def check_error(source, substring, filename="test.kerb"):
 
 def test_builtin_registry_has_exact_names():
     assert set(BUILTINS) == {
-        "weights_open", "weights_slice_f32", "weights_dequant_q4", "matmul",
-        "tensor_add", "relu", "softmax", "tensor_print", "str_len", "fs_read",
-        "fs_write", "exec_cmd", "print", "path_safe", "cmd_allowed",
-        "slice_zeros_int", "slice_zeros_f32", "slice_zeros_bool",
-        "arg_count", "arg_at", "str_concat", "int_to_str", "env_get",
+        "weights_open", "weights_slice_f32", "weights_slice_f32_3d",
+        "weights_slice_f32_4d", "weights_dequant_q4", "matmul",
+        "matmul_batched_4d", "transpose_4d_last2", "scale_4d", "softmax_4d",
+        "tensor_add", "relu", "softmax", "tensor_print", "tensor_print_4d",
+        "str_len", "fs_read", "fs_write", "exec_cmd", "print",
+        "path_safe", "cmd_allowed", "slice_zeros_int", "slice_zeros_f32",
+        "slice_zeros_bool", "arg_count", "arg_at", "str_concat",
+        "int_to_str", "env_get",
     }
 
 
@@ -38,12 +41,19 @@ def test_builtin_registry_signatures_exact():
     expected = {
         "weights_open": (["str"], "ToolResult<Weights>"),
         "weights_slice_f32": (["Weights", "int", "int", "int"], "Tensor<f32, [rows, cols]>"),
+        "weights_slice_f32_3d": (["Weights", "int", "int", "int", "int"], "Tensor<f32, [d0, d1, d2]>"),
+        "weights_slice_f32_4d": (["Weights", "int", "int", "int", "int", "int"], "Tensor<f32, [b, h, t, d]>"),
         "weights_dequant_q4": (["Weights", "int", "int", "int"], "Tensor<f32, [rows, cols]>"),
         "matmul": (["Tensor<f32, [M, K]>", "Tensor<f32, [K, N]>"], "Tensor<f32, [M, N]>"),
+        "matmul_batched_4d": (["Tensor<f32, [B, H, M, K]>", "Tensor<f32, [B, H, K, N]>"], "Tensor<f32, [B, H, M, N]>"),
+        "transpose_4d_last2": (["Tensor<f32, [B, H, T, D]>"], "Tensor<f32, [B, H, D, T]>"),
+        "scale_4d": (["Tensor<f32, [B, H, T, D]>", "f32"], "Tensor<f32, [B, H, T, D]>"),
+        "softmax_4d": (["Tensor<f32, [B, H, T, S]>"], "Tensor<f32, [B, H, T, S]>"),
         "tensor_add": (["Tensor<f32, [M, N]>", "Tensor<f32, [M, N]>"], "Tensor<f32, [M, N]>"),
         "relu": (["Tensor<f32, [M, N]>"], "Tensor<f32, [M, N]>"),
         "softmax": (["Tensor<f32, [M, N]>"], "Tensor<f32, [M, N]>"),
         "tensor_print": (["Tensor<f32, [M, N]>"], "int"),
+        "tensor_print_4d": (["Tensor<f32, [B, H, T, D]>"], "int"),
         "str_len": (["str"], "int"),
         "fs_read": (["str"], "ToolResult<str>"),
         "fs_write": (["str", "str"], "ToolResult<bool>"),
@@ -305,8 +315,10 @@ def test_err_binder_is_str_and_ok_binder_has_inner_type():
 @pytest.mark.parametrize(
     "source,substring",
     [
-        ("fn f(x Tensor<f32, [M]>) int { return 0 }", "exactly 2 dimensions"),
-        ("fn f(x Tensor<f32, [M, K, N]>) int { return 0 }", "exactly 2 dimensions"),
+        ("fn f(x Tensor<f32, [M]>) int { return 0 }", "must have 2, 3, or 4 dimensions"),
+        ("fn f(x Tensor<f32, [A, B, C, D, E]>) int { return 0 }", "must have 2, 3, or 4 dimensions"),
+        ("fn f(x Tensor<f32, [M, N]>) int { return x.dim2 }", "field '.dim2' is not defined"),
+        ("fn f(x Tensor<f32, [A, B, C]>) int { return x.dim3 }", "field '.dim3' is not defined"),
         ("fn f(x Tensor<f32, [0, N]>) int { return 0 }", "must be positive"),
         ("fn f() Tensor<f32, [Z, N]> { return g() }\nfn g() Tensor<f32, [1, 1]> { return relu(g2()) }\nfn g2() Tensor<f32, [1, 1]> { return relu(g) }", "unbound Tensor dimension 'Z'"),
         ("fn f(s str) Tensor<f32, [s, N]> { return g() }\nfn g() Tensor<f32, [1, 1]> { return g() }", "Tensor dimension 's' must be an int"),
@@ -620,4 +632,31 @@ def test_arg_count_pure_and_stdlib_types_enforced():
     check_error(
         "fn f() int { let r = env_get(\"HOME\")\n return 0 }",
         "unhandled ToolResult<str>",
+    )
+
+
+# 3D/4D batched tensors (v1.5)
+
+
+def test_3d_and_4d_tensor_dims_and_rank_checks():
+    check(
+        "fn dims_check(\n"
+        "    t3 Tensor<f32, [D0, D1, D2]>,\n"
+        "    t4 Tensor<f32, [B, H, T, D]>\n"
+        ") int\n"
+        "    requires t3.dim0 > 0 && t3.dim2 == t4.dim3\n"
+        "    requires t4.rows == t4.dim2 && t4.cols == t4.dim3\n"
+        "{\n"
+        "    return t3.dim1 + t4.dim0 + t4.dim1\n"
+        "}"
+    )
+    check(
+        "fn attn_ops(q Tensor<f32, [B, H, T, D]>, k Tensor<f32, [B, H, T, D]>) Tensor<f32, [B, H, T, T]> {\n"
+        "    let kt = transpose_4d_last2(k)\n"
+        "    return softmax_4d(scale_4d(matmul_batched_4d(q, kt), 0.25))\n"
+        "}"
+    )
+    check_error(
+        "fn bad_3d_to_4d(x Tensor<f32, [A, B, C]>) int { return tensor_print_4d(x) }",
+        "argument type mismatch in call to 'tensor_print_4d'",
     )

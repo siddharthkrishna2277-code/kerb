@@ -37,12 +37,19 @@ from .typecheck import BUILTINS
 BUILTIN_CALLS = {
     "weights_open": "kerb_weights_open",
     "weights_slice_f32": "kerb_weights_slice_f32",
+    "weights_slice_f32_3d": "kerb_weights_slice_f32_3d",
+    "weights_slice_f32_4d": "kerb_weights_slice_f32_4d",
     "weights_dequant_q4": "kerb_weights_dequant_q4",
     "matmul": "kerb_matmul_f32",
+    "matmul_batched_4d": "kerb_matmul_batched_4d_f32",
+    "transpose_4d_last2": "kerb_transpose_4d_last2_f32",
+    "scale_4d": "kerb_scale_4d_f32",
+    "softmax_4d": "kerb_softmax_4d_f32",
     "tensor_add": "kerb_tensor_add_f32",
     "relu": "kerb_relu_f32",
     "softmax": "kerb_softmax_f32",
     "tensor_print": "kerb_tensor_print_f32",
+    "tensor_print_4d": "kerb_tensor_print_4d_f32",
     "fs_read": "kerb_fs_read",
     "fs_write": "kerb_fs_write",
     "exec_cmd": "kerb_exec_cmd",
@@ -430,6 +437,18 @@ class CodeGen:
         if isinstance(expr, BinaryOp):
             return self.gen_binary(expr)
         if isinstance(expr, FieldAccess):
+            obj_type = self.infer(expr.obj)
+            if isinstance(obj_type, TensorType):
+                rank = len(obj_type.dims)
+                dim_index = {
+                    "dim0": 0,
+                    "dim1": 1,
+                    "dim2": 2,
+                    "dim3": 3,
+                    "rows": rank - 2,
+                    "cols": rank - 1,
+                }[expr.field]
+                return f"(({self.gen_expr(expr.obj)}).dims[{dim_index}])"
             return f"(({self.gen_expr(expr.obj)}).{expr.field})"
         if isinstance(expr, StructLit):
             decl = self.structs[expr.name]

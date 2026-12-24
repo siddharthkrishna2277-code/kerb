@@ -753,3 +753,17 @@ def test_parse_file_rejects_missing_circular_and_duplicate_imports(tmp_path):
     with pytest.raises(ParseError) as exc3:
         parse_file(dup_entry)
     assert "duplicate function 'clash'" in str(exc3.value)
+
+
+def test_parse_3d_and_4d_tensor_types():
+    prog = parse(
+        "fn attn(a Tensor<f32, [2, H, T, D]>, b Tensor<f32, [D0, D1, D2]>) Tensor<f32, [2, H, T, D]> {\n"
+        "    return a\n"
+        "}"
+    )
+    fn = prog.functions[0]
+    assert isinstance(fn.params[0].type, TensorType)
+    assert len(fn.params[0].type.dims) == 4
+    assert [d.value if isinstance(d, IntLit) else d.name for d in fn.params[0].type.dims] == [2, "H", "T", "D"]
+    assert isinstance(fn.params[1].type, TensorType)
+    assert [d.name for d in fn.params[1].type.dims] == ["D0", "D1", "D2"]

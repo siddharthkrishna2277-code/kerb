@@ -163,6 +163,41 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             ],
         ),
         _builtin(
+            "weights_slice_f32_3d",
+            [
+                _param("w", _weights("weights_slice_f32_3d"), "weights_slice_f32_3d"),
+                _param("offset", _scalar("int", "weights_slice_f32_3d"), "weights_slice_f32_3d"),
+                _param("d0", _scalar("int", "weights_slice_f32_3d"), "weights_slice_f32_3d"),
+                _param("d1", _scalar("int", "weights_slice_f32_3d"), "weights_slice_f32_3d"),
+                _param("d2", _scalar("int", "weights_slice_f32_3d"), "weights_slice_f32_3d"),
+            ],
+            _tensor("f32", ("d0", "d1", "d2"), "weights_slice_f32_3d"),
+            [
+                ("requires", "offset >= 0"),
+                ("requires", "d0 > 0 && d1 > 0 && d2 > 0"),
+                ("requires", "offset + (d0 * d1 * d2 * 4) <= w.size"),
+                ("ensures", "result.dim0 == d0 && result.dim1 == d1 && result.dim2 == d2"),
+            ],
+        ),
+        _builtin(
+            "weights_slice_f32_4d",
+            [
+                _param("w", _weights("weights_slice_f32_4d"), "weights_slice_f32_4d"),
+                _param("offset", _scalar("int", "weights_slice_f32_4d"), "weights_slice_f32_4d"),
+                _param("b", _scalar("int", "weights_slice_f32_4d"), "weights_slice_f32_4d"),
+                _param("h", _scalar("int", "weights_slice_f32_4d"), "weights_slice_f32_4d"),
+                _param("t", _scalar("int", "weights_slice_f32_4d"), "weights_slice_f32_4d"),
+                _param("d", _scalar("int", "weights_slice_f32_4d"), "weights_slice_f32_4d"),
+            ],
+            _tensor("f32", ("b", "h", "t", "d"), "weights_slice_f32_4d"),
+            [
+                ("requires", "offset >= 0"),
+                ("requires", "b > 0 && h > 0 && t > 0 && d > 0"),
+                ("requires", "offset + (b * h * t * d * 4) <= w.size"),
+                ("ensures", "result.dim0 == b && result.dim1 == h && result.dim2 == t && result.dim3 == d"),
+            ],
+        ),
+        _builtin(
             "weights_dequant_q4",
             [
                 _param("w", _weights("weights_dequant_q4"), "weights_dequant_q4"),
@@ -220,6 +255,51 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             "tensor_print",
             [_param("t", _tensor("f32", ("M", "N"), "tensor_print"), "tensor_print")],
             _scalar("int", "tensor_print"),
+            [("ensures", "result == 0")],
+        ),
+        _builtin(
+            "matmul_batched_4d",
+            [
+                _param("a", _tensor("f32", ("B", "H", "M", "K"), "matmul_batched_4d"), "matmul_batched_4d"),
+                _param("b", _tensor("f32", ("B", "H", "K", "N"), "matmul_batched_4d"), "matmul_batched_4d"),
+            ],
+            _tensor("f32", ("B", "H", "M", "N"), "matmul_batched_4d"),
+            [
+                ("requires", "a.dim0 == b.dim0 && a.dim1 == b.dim1 && a.cols == b.rows"),
+                ("ensures", "result.dim0 == a.dim0 && result.dim1 == a.dim1 && result.rows == a.rows && result.cols == b.cols"),
+            ],
+        ),
+        _builtin(
+            "transpose_4d_last2",
+            [_param("x", _tensor("f32", ("B", "H", "T", "D"), "transpose_4d_last2"), "transpose_4d_last2")],
+            _tensor("f32", ("B", "H", "D", "T"), "transpose_4d_last2"),
+            [
+                ("ensures", "result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim3 && result.dim3 == x.dim2"),
+            ],
+        ),
+        _builtin(
+            "scale_4d",
+            [
+                _param("x", _tensor("f32", ("B", "H", "T", "D"), "scale_4d"), "scale_4d"),
+                _param("factor", _scalar("f32", "scale_4d"), "scale_4d"),
+            ],
+            _tensor("f32", ("B", "H", "T", "D"), "scale_4d"),
+            [
+                ("ensures", "result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim2 && result.dim3 == x.dim3"),
+            ],
+        ),
+        _builtin(
+            "softmax_4d",
+            [_param("x", _tensor("f32", ("B", "H", "T", "S"), "softmax_4d"), "softmax_4d")],
+            _tensor("f32", ("B", "H", "T", "S"), "softmax_4d"),
+            [
+                ("ensures", "result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim2 && result.dim3 == x.dim3"),
+            ],
+        ),
+        _builtin(
+            "tensor_print_4d",
+            [_param("t", _tensor("f32", ("B", "H", "T", "D"), "tensor_print_4d"), "tensor_print_4d")],
+            _scalar("int", "tensor_print_4d"),
             [("ensures", "result == 0")],
         ),
         _builtin(
@@ -436,8 +516,8 @@ class TypeChecker:
                 self.fail(type_.span, f"unknown type '{type_.name}'")
             return
         if isinstance(type_, TensorType):
-            if len(type_.dims) != 2:
-                self.fail(type_.span, f"Tensor type must have exactly 2 dimensions, got {format_type(type_)}")
+            if len(type_.dims) not in (2, 3, 4):
+                self.fail(type_.span, f"Tensor type must have 2, 3, or 4 dimensions, got {format_type(type_)}")
             for dim in type_.dims:
                 if isinstance(dim, IntLit):
                     if dim.value <= 0:
@@ -900,8 +980,14 @@ class TypeChecker:
 
     def check_field(self, expr: FieldAccess) -> Type:
         obj_type = self.check_expr(expr.obj, toolresult="defer")
-        if isinstance(obj_type, TensorType) and expr.field in ("rows", "cols"):
-            return INT
+        if isinstance(obj_type, TensorType):
+            rank = len(obj_type.dims)
+            if expr.field in ("rows", "cols", "dim0", "dim1"):
+                return INT
+            if expr.field == "dim2" and rank >= 3:
+                return INT
+            if expr.field == "dim3" and rank >= 4:
+                return INT
         if isinstance(obj_type, WeightsType) and expr.field == "size":
             return INT
         if isinstance(obj_type, SliceType) and expr.field == "len":
