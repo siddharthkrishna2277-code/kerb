@@ -35,7 +35,7 @@ def make_generated(tmp_path, source_text=None, example=None, stem="generated"):
     if example is not None:
         program = parse_file(ROOT / "examples" / example)
     else:
-        program = parse(source_text, filename=f"{stem}.kerb")
+        program = parse(source_text, filename=f"{stem}.krb")
     typecheck(program)
     verify(program)
     c_path = tmp_path / f"{stem}.c"
@@ -83,7 +83,7 @@ def test_test_kernels_c_passes_without_sanitizers(tmp_path):
 # Codegen: compilation of generated C99
 
 
-@pytest.mark.parametrize("example", ["linear_layer.kerb", "safe_file_tool.kerb"])
+@pytest.mark.parametrize("example", ["linear_layer.krb", "safe_file_tool.krb"])
 def test_generated_examples_compile_clean(tmp_path, example):
     c_path = make_generated(tmp_path, example=example, stem=example.replace(".", "_"))
     obj = tmp_path / "generated.o"
@@ -93,7 +93,7 @@ def test_generated_examples_compile_clean(tmp_path, example):
 
 
 def test_generated_safe_file_tool_links_and_executes(tmp_path):
-    c_path = make_generated(tmp_path, example="safe_file_tool.kerb", stem="safe")
+    c_path = make_generated(tmp_path, example="safe_file_tool.krb", stem="safe")
     binary = tmp_path / "safe_file_tool"
     compile_ok([c_path, RUNTIME / "kerb_kernels.c"], binary, extra_flags=["-lm"])
     # Rebuild with -lm after sources via explicit command to avoid link-order
@@ -105,7 +105,7 @@ def test_generated_safe_file_tool_links_and_executes(tmp_path):
 
 
 def test_generated_linear_layer_executes_exact(tmp_path):
-    c_path = make_generated(tmp_path, example="linear_layer.kerb", stem="linear")
+    c_path = make_generated(tmp_path, example="linear_layer.krb", stem="linear")
     driver = tmp_path / "driver.c"
     driver.write_text(
         '#include "kerb_kernels.h"\n'
@@ -186,7 +186,7 @@ def test_generated_nested_toolresult_typedefs_compile(tmp_path):
 
 
 def test_codegen_is_deterministic():
-    program = parse_file(ROOT / "examples" / "linear_layer.kerb")
+    program = parse_file(ROOT / "examples" / "linear_layer.krb")
     typecheck(program)
     assert generate_c(program) == generate_c(program)
     text = generate_c(program)

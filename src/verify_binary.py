@@ -43,6 +43,10 @@ LE = "Iend_LE"
 SENTINEL = 0xDEAD0000
 LOOP_STEP_DONE = 0xDEAD0008
 SCRATCH_BASE = 0x70000000
+SLICE_BASE = 0x500000000000
+SLICE_STRIDE = 0x100000000
+SLICE_MID_OFFSET = 0x80000000
+MAX_SLICE_SLOTS = 65536
 MAX_STEPS = 20000
 GP_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
 SSE_REGS = [f"xmm{i}" for i in range(8)]
@@ -76,6 +80,10 @@ KERNEL_HOOKS = [
     "kerb_slice_zeros_f32",
     "kerb_slice_zeros_bool",
     "kerb_slice_zeros_str",
+    "kerb_slice_clone_i64",
+    "kerb_slice_clone_f32",
+    "kerb_slice_clone_bool",
+    "kerb_slice_clone_str",
     "kerb_slice_get_int",
     "kerb_slice_set_int",
     "kerb_slice_get_f32",
@@ -93,6 +101,8 @@ KERNEL_HOOKS = [
     "kerb_str_byte_at",
     "kerb_str_slice",
     "kerb_exec_cmd_status",
+    "kerb_getpid",
+    "kerb_gen_str_equal",
 ]
 
 
@@ -277,6 +287,9 @@ class BinaryVerifier:
         self.hook_counter = 0
         self.scratch_counter = 0
         self.argc_bv = None
+        self.slice_table_addr: int | None = None
+        self.slice_next_slot = 1
+        self.slice_regions: dict[int, tuple[str, object]] = {}
         self.loop_infos: dict[int, LoopInfo] = {}
         self.current_base_env: dict[str, BinSym] = {}
         self.functions: dict[str, FunctionDecl] = {f.name: f for f in program.functions}
@@ -296,6 +309,107 @@ class BinaryVerifier:
         self.scratch_counter += 1
         state.memory.store(addr, b"\x00" * size)
         return addr
+
+    def alloc_slice_backing(self, state, elem_name: str, length_bv):
+        elem_sz = {"int": 8, "f32": 4, "bool": 1, "str": 16}.get(elem_name, 8)
+        state.solver.add(length_bv.SGE(0), length_bv.SLE(((1 << 63) - 1) // elem_sz))
+        slot = self.slice_next_slot
+        self.slice_next_slot = (slot % (MAX_SLICE_SLOTS - 2)) + 1
+        buf_addr = SLICE_BASE + slot * SLICE_STRIDE + SLICE_MID_OFFSET
+        self.slice_regions[buf_addr] = (elem_name, length_bv)
+        if self.slice_table_addr is not None:
+            state.memory.store(self.slice_table_addr + slot * 8, claripy.BVV(buf_addr, 64), endness=LE)
+        return claripy.BVV(slot, 64)
+
+    def _slice_slot_info(self, state, addr_expr):
+        if addr_expr is None or not self.slice_regions:
+            return None
+        hi_limit = SLICE_BASE + MAX_SLICE_SLOTS * SLICE_STRIDE
+        if isinstance(addr_expr, int) or getattr(addr_expr, "op", None) == "BVV":
+            c = addr_expr if isinstance(addr_expr, int) else addr_expr.args[0]
+            if not (SLICE_BASE <= c < hi_limit):
+                return None
+            slot = (c - SLICE_BASE) // SLICE_STRIDE
+            base = SLICE_BASE + slot * SLICE_STRIDE + SLICE_MID_OFFSET
+            info = self.slice_regions.get(base)
+            return (base, info) if info is not None else None
+        stack = [addr_expr]
+        seen = set()
+        while stack:
+            node = stack.pop()
+            nid = id(node)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            op = getattr(node, "op", None)
+            if op == "BVV":
+                c = node.args[0]
+                if isinstance(c, int) and SLICE_BASE <= c < hi_limit:
+                    slot = (c - SLICE_BASE) // SLICE_STRIDE
+                    base = SLICE_BASE + slot * SLICE_STRIDE + SLICE_MID_OFFSET
+                    info = self.slice_regions.get(base)
+                    if info is not None and state.solver.satisfiable(
+                        extra_constraints=[addr_expr.UGE(base - 0x40000000), addr_expr.ULT(base + 0x40000000)]
+                    ):
+                        return base, info
+            elif op == "If":
+                for child in node.args[1:]:
+                    if hasattr(child, "op"):
+                        stack.append(child)
+            else:
+                for child in getattr(node, "args", ()):
+                    if hasattr(child, "op"):
+                        stack.append(child)
+        return None
+
+    def _on_slice_mem_before(self, state, is_write: bool):
+        if self.project is not None and not self.project.loader.main_object.contains_addr(state.addr):
+            return
+        addr = state.inspect.attrs.mem_write_address if is_write else state.inspect.attrs.mem_read_address
+        found = self._slice_slot_info(state, addr)
+        if found is None:
+            return
+        base, (elem_name, length_bv) = found
+        elem_sz = {"int": 8, "f32": 4, "bool": 1, "str": 16}.get(elem_name, 8)
+        is_concrete = isinstance(addr, int) or getattr(addr, "op", None) == "BVV"
+        addr_bv = claripy.BVV(addr, 64) if isinstance(addr, int) else addr
+        byte_off = (addr_bv - base).sign_extend(64)
+        max_bytes = length_bv.zero_extend(64) * elem_sz
+        if state.solver.satisfiable(extra_constraints=[claripy.Or(byte_off.SLT(0), byte_off.SGE(max_bytes))]):
+            self.fail(self.current_function, f"slice access out of bounds in binary ({elem_name})")
+        if not is_concrete:
+            dummy_off = 0x7FFFF000
+            if elem_name == "str" and not state.solver.satisfiable(extra_constraints=[((addr_bv - base) & 15) != 8]):
+                dummy_off = 0x7FFFF008
+            if is_write:
+                state.inspect.attrs.mem_write_address = claripy.BVV(base + dummy_off, 64)
+            else:
+                state.inspect.attrs.mem_read_address = claripy.BVV(base + dummy_off, 64)
+
+    def _on_slice_mem_read_after(self, state):
+        addr = state.inspect.attrs.mem_read_address
+        found = self._slice_slot_info(state, addr)
+        if found is None:
+            return
+        base, (elem_name, _) = found
+        expr = state.inspect.attrs.mem_read_expr
+        if expr is None or isinstance(expr, int):
+            return
+        addr_bv = claripy.BVV(addr, 64) if isinstance(addr, int) else addr
+        c_addr = addr if isinstance(addr, int) else (addr.args[0] if getattr(addr, "op", None) == "BVV" else None)
+        if c_addr in (base + 0x7FFFF000, base + 0x7FFFF008):
+            expr = self.fresh_bv(state, f"slice_{elem_name}", expr.size())
+            state.inspect.attrs.mem_read_expr = expr
+        if elem_name == "bool":
+            state.solver.add(expr.ULE(1))
+        elif elem_name == "str":
+            if expr.size() == 128:
+                state.solver.add(claripy.Extract(63, 0, expr).ULT(SLICE_BASE), claripy.Extract(63, 0, expr) != 0)
+                state.solver.add(claripy.Extract(127, 64, expr).SGE(0))
+            elif c_addr == base + 0x7FFFF008 or not state.solver.satisfiable(extra_constraints=[((addr_bv - base) & 15) != 8]):
+                state.solver.add(expr.SGE(0))
+            elif c_addr == base + 0x7FFFF000 or not state.solver.satisfiable(extra_constraints=[((addr_bv - base) & 15) != 0]):
+                state.solver.add(expr.ULT(SLICE_BASE), expr != 0)
 
     def fresh_sym(self, state, type_: Type, prefix: str, dim_bvs: dict[str, claripy.ast.bv.BV] | None = None) -> BinSym:
         if isinstance(type_, ScalarType):
@@ -340,9 +454,10 @@ class BinaryVerifier:
                     dims.append(claripy.BVV(0, 64))
             return BinTensor(tensor_id, rank_bv, tuple(dims))
         if isinstance(type_, SliceType):
-            slice_id = self.fresh_bv(state, f"{prefix}_id")
             length = self.fresh_bv(state, f"{prefix}_len")
-            state.solver.add(slice_id.ULE(65535), length.SGE(0))
+            state.solver.add(length.SGE(0))
+            elem_name = type_.elem.name if isinstance(type_.elem, ScalarType) else "int"
+            slice_id = self.alloc_slice_backing(state, elem_name, length)
             return BinSlice(slice_id, length)
         if isinstance(type_, StructType):
             decl = self.structs[type_.name]
@@ -999,10 +1114,50 @@ class BinaryVerifier:
             assume(regs[1].SGT(0))
             return self.fresh_bv(state, "cmd_status")
 
+        if kind == "kerb_getpid":
+            pid = self.fresh_bv(state, "getpid")
+            assume(pid.SGT(0))
+            return pid
+
+        if kind == "kerb_gen_str_equal":
+            a_data, a_len, b_data, b_len = regs[0], regs[1], regs[2], regs[3]
+            assume(a_len.SGE(0), b_len.SGE(0))
+            eq_sym = self.fresh_bv(state, "str_eq")
+            assume(eq_sym.ULE(1))
+            eq_val = claripy.If(
+                a_len != b_len,
+                zero64,
+                claripy.If(
+                    a_len == 0,
+                    claripy.BVV(1, 64),
+                    claripy.If(a_data == b_data, claripy.BVV(1, 64), eq_sym),
+                ),
+            )
+            return eq_val
+
+        if kind in ("kerb_slice_clone_i64", "kerb_slice_clone_f32", "kerb_slice_clone_bool", "kerb_slice_clone_str"):
+            elem_map = {"i64": "int", "f32": "f32", "bool": "bool", "str": "str"}
+            elem_name = elem_map[kind.rsplit("_", 1)[-1]]
+            assume(regs[1].SGE(0))
+            new_id = self.alloc_slice_backing(state, elem_name, regs[1])
+            state.regs.rdx = regs[1]
+            elem_sz = {"int": 8, "f32": 4, "bool": 1, "str": 16}[elem_name]
+            if self.slice_table_addr is not None and not regs[0].symbolic and not regs[1].symbolic:
+                src_slot = state.solver.eval(regs[0], cast_to=int)
+                src_len = state.solver.eval(regs[1], cast_to=int)
+                if 0 < src_slot < MAX_SLICE_SLOTS and 0 < src_len <= 64:
+                    src_ptr = self.load64(state, self.slice_table_addr + src_slot * 8)
+                    dst_slot = state.solver.eval(new_id, cast_to=int)
+                    dst_ptr = self.load64(state, self.slice_table_addr + dst_slot * 8)
+                    data = state.memory.load(src_ptr, src_len * elem_sz)
+                    state.memory.store(dst_ptr, data)
+            return new_id
+
         if kind in ("kerb_slice_zeros_int", "kerb_slice_zeros_f32", "kerb_slice_zeros_bool", "kerb_slice_zeros_str"):
             assume(regs[0].SGE(0))
             state.regs.rdx = regs[0]
-            return self.hook_fresh_id(state, "slice_id", 65535)
+            elem_name = kind.rsplit("_", 1)[-1]
+            return self.alloc_slice_backing(state, elem_name, regs[0])
 
         if kind == "kerb_slice_get_str":
             assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
@@ -1381,12 +1536,19 @@ class BinaryVerifier:
                     self.project.hook(other_sym.rebased_addr, self.make_user_hook(other))
         self.scratch_counter = 0
         self.argc_bv = None
+        self.slice_next_slot = 1
+        self.slice_regions = {}
+        tbl_sym = self.project.loader.find_symbol("g_kerb_slice_ptrs")
+        self.slice_table_addr = tbl_sym.rebased_addr if tbl_sym is not None else None
         self.predicate_cache = {}
         self.byte_cache = {}
         self.literal_addrs = {}
         self.loop_infos = self.collect_loop_infos(function)
         state = self.project.factory.blank_state(addr=symbol.rebased_addr)
         state.globals["loops"] = {}
+        state.inspect.b("mem_read", when=angr.BP_BEFORE, action=lambda st: self._on_slice_mem_before(st, False))
+        state.inspect.b("mem_write", when=angr.BP_BEFORE, action=lambda st: self._on_slice_mem_before(st, True))
+        state.inspect.b("mem_read", when=angr.BP_AFTER, action=self._on_slice_mem_read_after)
         for reg in ALL_GP:
             setattr(state.regs, reg, claripy.BVV(0, 64))
         for reg in SSE_REGS:
@@ -1469,6 +1631,21 @@ class BinaryVerifier:
             if isinstance(err, BinaryVerificationError):
                 raise err
             self.fail(function.name, f"symbolic execution error: {err!r}")
+        if simgr.unconstrained:
+            self.fail(
+                function.name,
+                f"symbolic execution hit unconstrained path ({len(simgr.unconstrained)} state(s))",
+            )
+        if simgr.deadended:
+            bad = [
+                s for s in simgr.deadended
+                if s.solver.eval(s.regs.rip, cast_to=int) != SENTINEL
+            ]
+            if bad:
+                self.fail(
+                    function.name,
+                    f"symbolic execution hit unexpected deadended path ({len(bad)} state(s))",
+                )
         if simgr.active:
             self.fail(function.name, f"symbolic execution exceeded step budget ({MAX_STEPS})")
         if not simgr.found:
@@ -1641,6 +1818,7 @@ verify_binary = confirm_binary
 
 if __name__ == "__main__":
     import argparse
+    import hashlib
     import json
     import sys
 
@@ -1657,6 +1835,9 @@ if __name__ == "__main__":
         prog = parse_file(ns.source)
         typecheck(prog)
         confirm_binary(bin_path, prog)
+        digest = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        fn_count = len(prog.functions)
+        handshake = f"KERB_STAGE6_VERIFIED:{digest}:{fn_count}"
         if ns.json:
             print(json.dumps({
                 "status": "verified",
@@ -1667,8 +1848,13 @@ if __name__ == "__main__":
                 "violated_contract": None,
                 "counter_example": None,
                 "binary_path": ns.binary,
+                "binary_sha256": digest,
+                "verified_fn_count": fn_count,
+                "handshake": handshake,
                 "error": None,
             }))
+        else:
+            print(handshake)
     except (ParseError, TypeCheckError, BinaryVerificationError, OSError) as exc:
         bin_path.unlink(missing_ok=True)
         if ns.json:

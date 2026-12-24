@@ -9,11 +9,11 @@ ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES = ROOT / "examples"
 
 
-def check(source, filename="test.kerb"):
+def check(source, filename="test.krb"):
     typecheck(parse(source, filename=filename))
 
 
-def check_error(source, substring, filename="test.kerb"):
+def check_error(source, substring, filename="test.krb"):
     with pytest.raises(TypeCheckError) as excinfo:
         check(source, filename)
     assert substring in str(excinfo.value)
@@ -34,7 +34,7 @@ def test_builtin_registry_has_exact_names():
         "path_safe", "cmd_allowed", "slice_zeros_int", "slice_zeros_f32",
         "slice_zeros_bool", "slice_zeros_str", "arg_count", "arg_at",
         "str_concat", "int_to_str", "env_get", "str_byte_at", "str_slice",
-        "exec_cmd_status",
+        "exec_cmd_status", "getpid",
     }
 
 
@@ -88,7 +88,7 @@ def test_builtin_registry_param_names_and_contracts():
     assert [p.name for p in BUILTINS["fs_write"].params] == ["path", "content"]
     assert [c.kind for c in BUILTINS["matmul"].contracts] == ["requires", "ensures"]
     assert [c.kind for c in BUILTINS["weights_slice_f32"].contracts] == [
-        "requires", "requires", "requires", "ensures",
+        "requires", "requires", "requires", "requires", "ensures",
     ]
     assert [c.kind for c in BUILTINS["weights_dequant_q4"].contracts] == [
         "requires", "requires", "requires", "requires", "requires", "ensures",
@@ -120,9 +120,9 @@ def test_builtin_registry_param_names_and_contracts():
 
 
 def test_examples_pass_typecheck():
-    # broken_shape.kerb is a Phase 3 (Z3) shape failure; at Stage 2 its
+    # broken_shape.krb is a Phase 3 (Z3) shape failure; at Stage 2 its
     # scalar/dtype types are consistent, so it must pass typechecking.
-    for name in ("linear_layer.kerb", "broken_shape.kerb", "safe_file_tool.kerb"):
+    for name in ("linear_layer.krb", "broken_shape.krb", "safe_file_tool.krb"):
         typecheck(parse_file(EXAMPLES / name))
 
 
@@ -404,9 +404,9 @@ def test_impure_contract_error_position_exact():
     message = check_error(
         'fn f(path str) int\n    requires print(path) == 0\n{ return 0 }',
         "impure call 'print'",
-        filename="bad.kerb",
+        filename="bad.krb",
     )
-    assert str(message).startswith("bad.kerb:2:14: error:")
+    assert str(message).startswith("bad.krb:2:14: error:")
 
 
 # Unhandled ToolResult failures
@@ -453,9 +453,9 @@ def test_error_format_includes_file_line_col():
     message = check_error(
         "fn f() int {\n    return missing\n}",
         "undefined identifier 'missing'",
-        filename="pos.kerb",
+        filename="pos.krb",
     )
-    assert str(message).startswith("pos.kerb:2:12: error:")
+    assert str(message).startswith("pos.krb:2:12: error:")
     assert message.span.line == 2
     assert message.span.col == 12
 

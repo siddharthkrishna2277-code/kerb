@@ -157,6 +157,7 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             _tensor("f32", ("rows", "cols"), "weights_slice_f32"),
             [
                 ("requires", "offset >= 0"),
+                ("requires", "offset % 4 == 0"),
                 ("requires", "rows > 0 && cols > 0"),
                 ("requires", "offset + (rows * cols * 4) <= w.size"),
                 ("ensures", "result.rows == rows && result.cols == cols"),
@@ -174,6 +175,7 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             _tensor("f32", ("d0", "d1", "d2"), "weights_slice_f32_3d"),
             [
                 ("requires", "offset >= 0"),
+                ("requires", "offset % 4 == 0"),
                 ("requires", "d0 > 0 && d1 > 0 && d2 > 0"),
                 ("requires", "offset + (d0 * d1 * d2 * 4) <= w.size"),
                 ("ensures", "result.dim0 == d0 && result.dim1 == d1 && result.dim2 == d2"),
@@ -192,6 +194,7 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             _tensor("f32", ("b", "h", "t", "d"), "weights_slice_f32_4d"),
             [
                 ("requires", "offset >= 0"),
+                ("requires", "offset % 4 == 0"),
                 ("requires", "b > 0 && h > 0 && t > 0 && d > 0"),
                 ("requires", "offset + (b * h * t * d * 4) <= w.size"),
                 ("ensures", "result.dim0 == b && result.dim1 == h && result.dim2 == t && result.dim3 == d"),
@@ -449,6 +452,12 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             [_param("cmd", _scalar("str", "exec_cmd_status"), "exec_cmd_status")],
             _scalar("int", "exec_cmd_status"),
             [("requires", "str_len(cmd) > 0")],
+        ),
+        _builtin(
+            "getpid",
+            [],
+            _scalar("int", "getpid"),
+            [("ensures", "result > 0")],
         ),
     ]
     return {decl.name: decl for decl in decls}

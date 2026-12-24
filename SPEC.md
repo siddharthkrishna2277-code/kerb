@@ -1,10 +1,10 @@
-# Kerb (`.kerb`) — v2.1 Language Specification
+# Kerb (`.krb`) — v2.2 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.1** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.2** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
-Kerb is self-hosted in `compiler/*.kerb` (`lexer.kerb`, `parser.kerb`, `typecheck.kerb`, `verifier.kerb`, `codegen_c.kerb`, `kerbc_main.kerb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.kerb` sources → Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations to native `z3` (and independently to `cvc5` when `--dual-solver` is enabled, proving all contracts before any C exists) → Stage 4 streams deterministic C99 → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF. No binary survives a failed gate at any stage.
+Kerb is self-hosted in `compiler/*.krb` (`lexer.krb`, `parser.krb`, `typecheck.krb`, `verifier.krb`, `codegen_c.krb`, `kerbc_main.krb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.krb` sources → Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations to native `z3` (and independently to `cvc5` when `--dual-solver` is enabled, proving all contracts before any C exists) → Stage 4 streams deterministic C99 with zero-cost proven-unchecked slice accessors → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF (including machine-level slice bounds checking). No binary survives a failed gate at any stage.
 
 ---
 
@@ -12,9 +12,9 @@ Kerb is self-hosted in `compiler/*.kerb` (`lexer.kerb`, `parser.kerb`, `typechec
 
 ### 2.1 File Format & Comments
 
-* **Extension:** `.kerb` (UTF-8 encoded).
+* **Extension:** `.krb` (UTF-8 encoded; `.kerb` is accepted as a backward-compatible legacy alias on the CLI).
 * **Line Comments:** `// ...` until newline. (No block comments in v1.0 to keep lexing unambiguous.)
-* **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required. Newlines are ignored inside `(...)` and `[...]` (e.g., multi-line parameter lists and tensor dimension lists) and between `requires`/`ensures` clauses and the following block, matching multi-line signatures such as `examples/linear_layer.kerb`.
+* **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required. Newlines are ignored inside `(...)` and `[...]` (e.g., multi-line parameter lists and tensor dimension lists) and between `requires`/`ensures` clauses and the following block, matching multi-line signatures such as `examples/linear_layer.krb`.
 
 ### 2.2 Reserved Keywords
 
@@ -115,7 +115,7 @@ IndexExpr      ::= Expr "[" Expr "]"
 
 **Module resolution (`import`):**
 
-* `import "rel/path.kerb"` resolves relative to the importing file's directory (canonicalized via absolute path) and loads transitively.
+* `import "rel/path.krb"` resolves relative to the importing file's directory (canonicalized via absolute path) and loads transitively.
 * Already-loaded canonical modules are deduplicated (diamond imports load once).
 * Circular imports are rejected at Stage 1 with the exact import cycle; missing files are rejected at Stage 1; duplicate top-level `fn` or `struct` names across loaded modules are rejected (only the entry file may provide `main`).
 
@@ -152,9 +152,9 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
   * Carries compile-time-accessible positive integer properties:
     * `.dim0`, `.dim1` (valid on 2D, 3D, and 4D tensors), `.dim2` (valid on 3D and 4D tensors), and `.dim3` (valid on 4D tensors) — all implicitly guaranteed `> 0`.
     * `.rows` (`dims[rank - 2]`) and `.cols` (`dims[rank - 1]`) for 2D and inner-matrix dimensions of 3D/4D tensors (`> 0`).
-  * `DType` is one of `f32` (4 bytes/elem), `i8` (1 byte/elem), or `q4` (4-bit quantized, 0.5 bytes/elem, requires even element count).
+  * `DType` is one of `f32` (4 bytes/elem, executed in Plane B runtime kernels), `i8` (1 byte/elem, reserved/parsed at the type level only — no `i8` runtime compute kernels yet), or `q4` (4-bit quantized, 0.5 bytes/elem, requires even element count, unpacked to `f32` by `weights_dequant_q4`).
   * C99 mapping: `KerbTensor { int64_t id; int64_t rank; int64_t dims[4]; }` (`48` bytes, `MEMORY`-class in Stage 6), a handle into the fixed arena in `runtime/kerb_kernels.c`.
-  * **Stage split:** Stage 2 (`typecheck.py`) validates the `DType` and exact rank (2D vs. 3D vs. 4D); Stage 3 (`verifier.py` + Z3) proves all dimension equalities and shape compatibility — e.g., `examples/broken_shape.kerb` typechecks cleanly and aborts at Stage 3.
+  * **Stage split:** Stage 2 (`typecheck.py`) validates the `DType` and exact rank (2D vs. 3D vs. 4D); Stage 3 (`verifier.py` + Z3) proves all dimension equalities and shape compatibility — e.g., `examples/broken_shape.krb` typechecks cleanly and aborts at Stage 3.
 * **`Weights`**
   * Represents a read-only, memory-mapped (`mmap`) binary weight file.
   * Carries compile-time-accessible integer property: `.size` (total file size in bytes, guaranteed `>= 0`).
@@ -176,7 +176,7 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
   * Bounds-checked, zero-initialized dynamic-length array handle with `.len` (`int`, implicitly `>= 0`).
   * Indexing `s[idx]` (read) and `s[idx] = val` (write; requires `let mut` root binding) are checked at compile time in Stage 3 with an automatic obligation `0 <= idx && idx < s.len` (plus `int64_t` overflow safety on `idx` and `val`). Out-of-bounds access fails at Stage 3 with a concrete counter-example.
   * Z3 mapping: `SymSlice(elem_type, len: z3.Int, arr: z3.Array, ...)` with `z3.Select`/`z3.Store` (`z3.K(IntSort(), zero)` for `slice_zeros_*`). For `Slice<str>`, Z3 maintains parallel `z3.Array` maps for element length (`>= 0`, initialized to `0` for `""`) and symbolic identity (`sym_id`, distinct across indices unless written from the same `SymStr`) so stored strings never falsely alias in `path_safe` / `cmd_allowed`.
-  * C99 mapping: `KerbSlice { int64_t id; int64_t len; }` backed by the slice arena in `runtime/kerb_kernels.c` (`kerb_slice_zeros_*`, `kerb_slice_get_*`, `kerb_slice_set_*`).
+  * C99 mapping: `KerbSlice { int64_t id; int64_t len; }` backed by the slice arena in `runtime/kerb_kernels.c` (`kerb_slice_zeros_*`, `kerb_slice_clone_*`, `kerb_slice_get_*`, `kerb_slice_set_*`). To match Z3's value-copied `z3.Array` semantics without sacrificing zero-copy hot loops, Stage 4 emits `kerb_slice_clone_*` when copying a `Slice<T>` binding/field or on entry to functions that mutate or forward a `Slice<T>` parameter; slice/string OOM or arena exhaustion fails closed via `abort()`.
 
 ---
 
@@ -195,8 +195,8 @@ For every function `f`:
 
 1. **Call-Site Obligation:** At every call `g(args...)` inside `f`, Z3 must prove that `f`'s `requires` + current `if`/`else` path conditions + prior `ensures` facts imply `g`'s `requires`.
 2. **Return Obligation:** On every return path of `f`, Z3 must prove that `f`'s `requires` + path conditions + called functions' `ensures` imply `f`'s `ensures`.
-3. **Division Safety:** For any `/` or `%` expression `a / b`, Z3 automatically enforces an implicit obligation `b != 0`.
-4. **Overflow Safety:** For every arithmetic operation, Z3 must prove the result stays within the `int64_t` range `[-2^63, 2^63 - 1]` (Section 4.1), including derived byte counts such as `rows * cols * 4` and the `INT64_MIN / -1` corner case.
+3. **Division Safety:** For any `/` or `%` expression `a / b`, Z3 automatically enforces an implicit obligation `b != 0` (`b != 0.0` for `f32` division). Because Stage 3 models `f32` as exact reals rather than IEEE-754 floats, `f32` equality and relational comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are **forbidden inside `requires`, `ensures`, and `invariant` contracts**.
+4. **Overflow & Contract Safety:** For every arithmetic operation (including inside `requires`, `ensures`, and `invariant` contracts), Z3 must prove the result stays within the `int64_t` range `[-2^63, 2^63 - 1]` (Section 4.1), including derived byte counts such as `rows * cols * 4` and the `INT64_MIN / -1` corner case. Safety obligations (bounds, div-by-zero, overflow) are also enforced inside contract expressions themselves. `weights_slice_f32*` additionally require `offset % 4 == 0` (checked both in Stage 3 and at runtime before casting to `float *`).
 5. **Slice Bounds Safety:** On every `s[idx]` read or `s[idx] = val` write, Z3 automatically enforces `0 <= idx && idx < s.len`.
 6. **Loop Verification (Hoare-Logic Induction & Termination):** For every `while cond invariant inv_1 ... decreases dec { body }`:
    * **Base case:** Z3 proves every `invariant` holds on loop entry under current path conditions.
@@ -214,7 +214,7 @@ The build has three fail-closed gates; no binary survives a failure at any of th
 * **`sat`:** Verification fails. `kerbc` prints the exact file, line number, violated contract, and Z3 counter-example model, then exits with status code `1`. No C file is generated.
 * **`unknown`:** Solver timed out. `kerbc` prints a timeout diagnostic and exits with status code `1`.
 
-**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile `runtime/kerb_kernels.c` (Plane B) with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c` and the generated C99 (Plane A) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`, then link both object files with `-lm`. Any diagnostic fails the build and no binary is promoted.
+**Gate 2 — Native C99 build (Stage 5):** system `cc` (tested with GCC 13.3.0; `clang` untested) compiles `runtime/kerb_kernels.c` (Plane B) with `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c` and the generated C99 (Plane A) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`, then links both object files with `-fopenmp -lm`. Any diagnostic fails the build and no binary is promoted.
 
 **Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. For functions containing `while` loops, Stage 4 emits lightweight cut-point calls (`kerb_loop_cutpoint`) at loop headers, body entries, and exits, allowing Stage 6 to verify loops inductively (base case, havoc + invariant assumption, step invariant + `0 <= new_dec < old_dec`, and post-loop `invariant && !cond`) without path explosion. If the machine code violates an `ensures` or loop obligation, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered. Two implementation rules make Stage 6 possible: Stage 4 marks every generated Kerb function (except C `main`) with `__attribute__((noinline, used))` so optimization passes cannot inline functions or emit `.constprop`/`.isra` clones that would break symbol lookup; and Stage 6 sets up entry states per the System V AMD64 ABI — MEMORY-class structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`, and user `struct`s `> 16` bytes) are passed by stack contents and returned via a hidden `sret` pointer, register-class structs `<= 16` bytes (`KerbStr`, `KerbWeights`, `KerbSlice`, and small user `struct`s) are packed into GP/SSE eightbyte registers, while symbolic `KerbStr` data pointers are backed by concrete zeroed scratch memory so string arguments never fault on unconstrained pointers.
 
@@ -228,7 +228,7 @@ completed stage), `file`, `line`, `function`, `violated_contract`,
 on successful build, else `null`), and `error` (human-readable message or
 `null`). Exit codes are unchanged (`0` verified, `1` any failure).
 
-Both commands also accept `--freeze-contracts <ref.kerb>`: the reference
+Both commands also accept `--freeze-contracts <ref.krb>`: the reference
 file and the target file are parsed, and every function's `requires` and
 `ensures` clauses are compared by normalized AST equality (spans ignored).
 If any reference function is missing or had a contract clause removed,
@@ -386,16 +386,18 @@ target)` therefore proves only if the caller either (a) carries
 with `if path_safe(root, target) { ... }` so the branch path condition
 asserts the same predicate. Unguarded calls fail at Stage 3.
 
-**C99 runtime rules (Stage 4/5):** `kerb_path_safe` returns `true` only if
-`root.len > 0`, `target.len > 0`, neither contains a NUL byte, `target`
-contains no `..` path segment (a `/`-separated component equal to `..`),
-and `target` is either a safe relative path (not starting with `/`, hence
-resolved under `root` when joined) or starts with `root` ending on a `/`
-directory boundary. `kerb_cmd_allowed` returns `true` only if
-`prefix.len > 0`, `cmd.len >= prefix.len`, `cmd` starts with `prefix`, and
-`cmd` contains none of `;`, `|`, `` ` ``, `$(`, `&&`, or a newline.
-Stage 6 hooks both kernels as their contracts (`ensures` are definitional:
-the predicates are the contracts).
+**C99 runtime rules (Stage 4/5):** `kerb_path_safe(root, target)` rejects
+empty inputs, embedded NUL bytes, and `..` segments; canonicalizes both
+`root` and `target` via `realpath()` (resolving relative paths against CWD
+and falling back to `realpath()` on the nearest existing parent directory
+while rejecting dangling symlinks); and returns `true` only if the resolved
+`target` equals canonical `root` or starts with canonical `root + "/"`
+(blocking `/tmp/root2` prefix spoofing and relative/symlink escapes).
+`kerb_cmd_allowed(prefix, cmd)` rejects empty inputs, embedded NUL bytes,
+and shell metacharacters (`&`, `>`, `<`, `$`, `` ` ``, `;`, `|`, `\n`,
+`\r`, `(`, `)`), and requires `cmd` to match `prefix` on a word boundary
+(exact match or followed by `' '`). Stage 6 hooks both kernels as their
+contracts (`ensures` are definitional: the predicates are the contracts).
 
 ### 6.3 Everyday Stdlib & Self-Hosting Compiler Primitives (v1.4–v1.6)
 
@@ -446,7 +448,7 @@ fn exec_cmd_status(cmd str) int
 
 ## 7. Reference Examples
 
-### 7.1 Verified AI Linear Layer (`examples/linear_layer.kerb`)
+### 7.1 Verified AI Linear Layer (`examples/linear_layer.krb`)
 
 ```go
 fn linear_relu(
@@ -466,7 +468,7 @@ fn linear_relu(
 }
 ```
 
-### 7.2 Failing Shape Proof (`examples/broken_shape.kerb`)
+### 7.2 Failing Shape Proof (`examples/broken_shape.krb`)
 
 ```go
 fn broken_linear(
@@ -488,7 +490,7 @@ fn broken_linear(
 **Expected `kerbc` Output:**
 
 ```text
-[VERIFY FAILED] examples/broken_shape.kerb:12 in broken_linear
+[VERIFY FAILED] examples/broken_shape.krb:12 in broken_linear
   Violated contract: matmul requires a.cols == b.rows
   Counter-example:
     x.cols  = 4
@@ -496,7 +498,7 @@ fn broken_linear(
 Build aborted at Stage 3 (Z3). No C generated. No binary emitted.
 ```
 
-### 7.3 Verified AI Agent File Tool (`examples/safe_file_tool.kerb`)
+### 7.3 Verified AI Agent File Tool (`examples/safe_file_tool.krb`)
 
 ```go
 fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>
@@ -535,7 +537,7 @@ Binary deleted. Build aborted. No binary emitted.
 
 `kerbc build` then exits with status code `1`; the `-o` output path does not exist afterwards.
 
-### 7.5 Verified Sandbox Agent (`examples/sandboxed_agent.kerb`, v1.1)
+### 7.5 Verified Sandbox Agent (`examples/sandboxed_agent.krb`, v1.1)
 
 ```go
 fn write_in_sandbox(root str, target str, content str) ToolResult<bool>
@@ -597,12 +599,11 @@ emitted.
 
 ---
 
-## 8. Self-Hosting & Dual-Solver Status (`v2.0`–`v2.1`) & Post-`v2.1` Planned Features
+## 8. Self-Hosting, Dual-Solver & Zero-Cost Bounds Status (`v2.0`–`v2.2`) & Post-`v2.2` Planned Features
 
-With `v2.0.0`, Kerb achieved a fixed-point self-hosting bootstrap (`compiler/*.kerb`). With `v2.1.0`, Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations with `--dual-solver` (`z3` + `cvc5` fail-closed consensus) backed by `tests/test_soundness_fuzz.py` (42 mutations, 0% false accepts).
+With `v2.0.0`, Kerb achieved a fixed-point self-hosting bootstrap (`compiler/*.krb`). With `v2.1.0`, Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations with opt-in `--dual-solver` (`z3` + `cvc5` fail-closed consensus) backed by `tests/test_soundness_fuzz.py` (a curated adversarial mutation/regression suite). With `v2.2.0`, `.krb` is the canonical source extension (legacy `.kerb` CLI alias preserved), Stage 4 lowers proven `Slice<T>` indexing/writes to branch-free `kerb_slice_{get,set}_*_unchecked` inline accessors while enforcing value-copy cloning on slice aliasing/forwarding, Stage 3/5/6 close all Part B audit findings (fail-closed arenas via `abort()`, fail-closed verifier capacities, solver SMT-LIB2 sanity probes, Stage 6 SHA-256 + function-count handshake, `--allow-tool-overrides` env gating, strict `deadended`/`unconstrained` rejection, `offset % 4 == 0` alignment checks, UTF-8 `str_len` parity, hardened `path_safe`/`cmd_allowed`, PID-scoped temp files, and `--dual-solver`/`--freeze-contracts` parity on `run` including `struct`s).
 
-### Post-`v2.1` Planned Extensions (`v2.2`–`v2.5`)
-- **Proven-unchecked bounds semantics (`v2.2.0`):** Preserve mandatory compile-time Z3 verification (`0 <= idx && idx < s.len`) on every `Slice<T>` access while allowing Stage 4 to emit zero-overhead unchecked inline accesses once bounds are statically proven.
+### Post-`v2.2` Planned Extensions (`v2.3`–`v2.5`)
 - **`spec fn` pure reference functions (`v2.3.0`):** Side-effect-free `spec fn` declarations usable in contract clauses (`ensures result == ref_spec(...)`) to prove equivalence between optimized implementations and concise audit specifications.
 - **Verified `kerb.toml` package imports (`v2.4.0`):** Package-qualified `import` resolution driven by a `kerb.toml` manifest and Git-tag/SHA-256 lockfile where `kerbc pkg install` runs full Z3 + `angr` verification on every dependency prior to linking.
 - **Cross-platform OS targets & hardware-gated GPU backends (`v2.5.0`):** Portable `#ifdef _WIN32` / `#ifdef __APPLE__` / POSIX Plane B abstractions for Linux, macOS, and Windows, plus optional `dlopen` CUDA/ROCm compute backends gated on real NVIDIA/AMD hardware `< 1e-5` parity testing.

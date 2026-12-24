@@ -14,13 +14,13 @@ EXAMPLES = ROOT / "examples"
 KERBC = ROOT / "kerbc.py"
 
 
-def check(source, filename="test.kerb"):
+def check(source, filename="test.krb"):
     program = parse(source, filename=filename)
     typecheck(program)
     verify(program)
 
 
-def check_error(source, substring, filename="test.kerb"):
+def check_error(source, substring, filename="test.krb"):
     with pytest.raises(VerificationError) as excinfo:
         check(source, filename)
     assert substring in excinfo.value.description
@@ -31,17 +31,17 @@ def check_error(source, substring, filename="test.kerb"):
 
 
 def test_linear_layer_example_verifies():
-    program = parse_file(EXAMPLES / "linear_layer.kerb")
+    program = parse_file(EXAMPLES / "linear_layer.krb")
     typecheck(program)
     verify(program)
-    verify_file(EXAMPLES / "linear_layer.kerb")
+    verify_file(EXAMPLES / "linear_layer.krb")
 
 
 def test_safe_file_tool_example_verifies():
-    program = parse_file(EXAMPLES / "safe_file_tool.kerb")
+    program = parse_file(EXAMPLES / "safe_file_tool.krb")
     typecheck(program)
     verify(program)
-    verify_file(EXAMPLES / "safe_file_tool.kerb")
+    verify_file(EXAMPLES / "safe_file_tool.krb")
 
 
 def test_safe_div_passes():
@@ -79,8 +79,8 @@ def test_bounded_arithmetic_passes_no_overflow():
 def test_weights_slice_alignment_passes():
     check(
         "fn f(w Weights, offset int, rows int, cols int) Tensor<f32, [rows, cols]>\n"
-        "    requires offset >= 0\n"
-        "    requires rows > 0 && cols > 0\n"
+        "    requires offset >= 0 && offset % 4 == 0 && offset <= 1000000000\n"
+        "    requires rows > 0 && cols > 0 && rows <= 65536 && cols <= 65536\n"
         "    requires offset + (rows * cols * 4) <= w.size\n"
         "{ return weights_slice_f32(w, offset, rows, cols) }"
     )
@@ -89,8 +89,8 @@ def test_weights_slice_alignment_passes():
 def test_weights_dequant_q4_alignment_passes():
     check(
         "fn f(w Weights, offset int, rows int, cols int) Tensor<f32, [rows, cols]>\n"
-        "    requires offset >= 0\n"
-        "    requires rows > 0 && cols > 0\n"
+        "    requires offset >= 0 && offset <= 1000000000\n"
+        "    requires rows > 0 && cols > 0 && rows <= 65536 && cols <= 65536\n"
         "    requires (rows * cols) % 2 == 0\n"
         "    requires rows * cols <= 9223372036854775807\n"
         "    requires offset + ((rows * cols) / 2) <= w.size\n"
@@ -138,7 +138,11 @@ def test_match_arms_pass():
 
 
 def test_f32_and_bool_pass():
-    check("fn f(x f32) f32 ensures result == x * 2.0 { return x * 2.0 }")
+    check("fn f(x f32) f32 { return x * 2.0 }")
+    check_error(
+        "fn f(x f32) f32 ensures result == x * 2.0 { return x * 2.0 }",
+        "f32 comparisons are forbidden inside contracts",
+    )
     check(
         "fn f(flag bool) int ensures result == 0 || result == 1 "
         "{ if flag { return 1 } else { return 0 } }"
@@ -149,13 +153,13 @@ def test_f32_and_bool_pass():
 
 
 def test_broken_shape_rejected_with_counterexample():
-    program = parse_file(EXAMPLES / "broken_shape.kerb")
+    program = parse_file(EXAMPLES / "broken_shape.krb")
     typecheck(program)
     with pytest.raises(VerificationError) as excinfo:
         verify(program)
     error = excinfo.value
     assert error.function == "broken_linear"
-    assert error.span.file.endswith("broken_shape.kerb")
+    assert error.span.file.endswith("broken_shape.krb")
     assert error.span.line == 13
     assert "matmul requires a.cols == b.rows" in error.description
     assert "x.cols" in error.counterexample
@@ -185,8 +189,8 @@ def test_out_of_bounds_weight_slice_rejected():
 def test_q4_odd_element_count_rejected():
     error = check_error(
         "fn f(w Weights, rows int, cols int) Tensor<f32, [rows, cols]>\n"
-        "    requires rows > 0\n"
-        "    requires cols > 0\n"
+        "    requires rows > 0 && rows <= 65536\n"
+        "    requires cols > 0 && cols <= 65536\n"
         "    requires rows * cols <= 9223372036854775807\n"
         "    requires (rows * cols) / 2 <= w.size\n"
         "{ return weights_dequant_q4(w, 0, rows, cols) }",
@@ -280,10 +284,10 @@ def test_verification_error_format():
     error = check_error(
         "fn f(a int, b int) int { return a / b }",
         "division by zero",
-        filename="div.kerb",
+        filename="div.krb",
     )
     message = str(error)
-    assert message.startswith("[VERIFY FAILED] div.kerb:1 in f")
+    assert message.startswith("[VERIFY FAILED] div.krb:1 in f")
     assert "Counter-example:" in message
     assert "b = 0" in message
     assert "No C generated. No binary emitted." in message
@@ -304,19 +308,19 @@ def run_kerbc(*args):
 
 
 def test_kerbc_check_linear_layer_verified():
-    result = run_kerbc("check", "examples/linear_layer.kerb")
+    result = run_kerbc("check", "examples/linear_layer.krb")
     assert result.returncode == 0
-    assert "[VERIFIED] examples/linear_layer.kerb" in result.stdout
+    assert "[VERIFIED] examples/linear_layer.krb" in result.stdout
 
 
 def test_kerbc_check_safe_file_tool_verified():
-    result = run_kerbc("check", "examples/safe_file_tool.kerb")
+    result = run_kerbc("check", "examples/safe_file_tool.krb")
     assert result.returncode == 0
     assert "[VERIFIED]" in result.stdout
 
 
 def test_kerbc_check_broken_shape_fails_with_counterexample():
-    result = run_kerbc("check", "examples/broken_shape.kerb")
+    result = run_kerbc("check", "examples/broken_shape.krb")
     assert result.returncode == 1
     combined = result.stdout + result.stderr
     assert "[VERIFY FAILED]" in combined
@@ -327,14 +331,14 @@ def test_kerbc_check_broken_shape_fails_with_counterexample():
 
 
 def test_kerbc_check_type_error_and_missing_file_fail_cleanly(tmp_path):
-    bad = tmp_path / "bad.kerb"
+    bad = tmp_path / "bad.krb"
     bad.write_text('fn f() int { return "s" }\n', encoding="utf-8")
     result = run_kerbc("check", str(bad))
     assert result.returncode == 1
     assert "error:" in result.stderr
     assert "Traceback" not in result.stderr
 
-    result = run_kerbc("check", str(tmp_path / "missing.kerb"))
+    result = run_kerbc("check", str(tmp_path / "missing.krb"))
     assert result.returncode == 1
     assert "Traceback" not in result.stderr
 
@@ -467,8 +471,8 @@ def test_while_loop_sum_and_examples_pass():
         "    return acc\n"
         "}"
     )
-    verify_file(EXAMPLES / "multi_layer_mlp.kerb")
-    verify_file(EXAMPLES / "retry_agent.kerb")
+    verify_file(EXAMPLES / "multi_layer_mlp.krb")
+    verify_file(EXAMPLES / "retry_agent.krb")
 
 
 def test_while_loop_post_condition_proves_ensures():
@@ -578,8 +582,8 @@ def test_slice_zeros_and_store_select_verified():
         "    return s[0] + s[1]\n"
         "}"
     )
-    verify_file(EXAMPLES / "verified_ledger.kerb")
-    verify_file(EXAMPLES / "kv_cache_step.kerb")
+    verify_file(EXAMPLES / "verified_ledger.krb")
+    verify_file(EXAMPLES / "kv_cache_step.krb")
 
 
 def test_slice_out_of_bounds_read_rejected():
@@ -624,7 +628,7 @@ def test_struct_field_overflow_rejected():
 
 
 def test_cli_tool_and_stdlib_contracts_verified():
-    verify_file(EXAMPLES / "cli_tool.kerb")
+    verify_file(EXAMPLES / "cli_tool.krb")
     check(
         "fn join_bounded(a str, b str) str\n"
         "    requires str_len(a) <= 100 && str_len(b) <= 100\n"
@@ -704,7 +708,7 @@ def test_unbounded_str_concat_overflow_rejected():
 
 
 def test_multi_head_attention_and_3d_slice_verified():
-    verify_file(EXAMPLES / "multi_head_attention.kerb")
+    verify_file(EXAMPLES / "multi_head_attention.krb")
     check(
         "fn slice3(w Weights) int requires w.size >= 96 {\n"
         "    let t = weights_slice_f32_3d(w, 0, 2, 3, 4)\n"
@@ -745,7 +749,7 @@ def test_oob_4d_weight_slice_rejected_at_stage3():
 
 
 def test_mini_lexer_and_v16_primitives_verified():
-    verify_file(EXAMPLES / "mini_lexer.kerb")
+    verify_file(EXAMPLES / "mini_lexer.krb")
     check(
         "fn scan_first(s str) str requires str_len(s) >= 2 ensures str_len(result) == 1 {\n"
         "    let mut tokens = slice_zeros_str(2)\n"

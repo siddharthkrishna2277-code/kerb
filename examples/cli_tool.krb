@@ -1,4 +1,4 @@
-import "lib/math_utils.kerb"
+import "lib/math_utils.krb"
 
 fn format_banner(prefix str, count int) str
     requires str_len(prefix) <= 1024

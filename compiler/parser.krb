@@ -1,6 +1,6 @@
 // Self-hosted Kerb v2.0.0 Parser & Multi-File Import Loader
 
-import "lexer.kerb"
+import "lexer.krb"
 
 // AST node base offsets in c.ints / c.strs:
 // c.ints: nodes start at 262144 + n*6 (0:kind, 1:a, 2:b, 3:c, 4:d, 5:line)

@@ -1,7 +1,7 @@
-// Self-hosted Kerb v2.1.0 CLI Driver (Stages 1-6)
+// Self-hosted Kerb v2.2.0 CLI Driver (Stages 1-6)
 
-import "verifier.kerb"
-import "codegen_c.kerb"
+import "verifier.krb"
+import "codegen_c.krb"
 
 fn trim_end(s str) str {
     let mut n = str_len(s)
@@ -132,17 +132,18 @@ fn report_failure(c Compiler, entry_file str, json_mode bool) int {
     return 1
 }
 
-fn resolve_kerb_home() str {
-    let eg = env_get("KERB_HOME")
-    match eg {
-        ok(v) => {
-            if str_len(v) > 0 && file_readable(safe_cat(v, "/runtime/kerb_kernels.h")) {
-                return v
+fn resolve_kerb_home(allow_ov bool) str {
+    if allow_ov {
+        let eg = env_get("KERB_HOME")
+        match eg {
+            ok(v) => {
+                if str_len(v) > 0 && file_readable(safe_cat(v, "/runtime/kerb_kernels.h")) {
+                    return v
+                }
             }
+            err(e) => {}
         }
-        err(e) => {}
     }
-    if file_readable("runtime/kerb_kernels.h") { return "." }
     if arg_count() > 0 {
         let self_p = arg_at(0)
         let d1 = path_dirname(self_p)
@@ -152,11 +153,12 @@ fn resolve_kerb_home() str {
         let d3 = path_dirname(d2)
         if file_readable(safe_cat(d3, "/runtime/kerb_kernels.h")) { return d3 }
     }
+    if file_readable("runtime/kerb_kernels.h") { return "." }
     return "."
 }
 
-fn resolve_tool_bin(env_name str, rel_path str, fallback str) str {
-    if str_len(env_name) > 0 {
+fn resolve_tool_bin(env_name str, rel_path str, fallback str, allow_ov bool) str {
+    if allow_ov && str_len(env_name) > 0 {
         let er = env_get(env_name)
         match er {
             ok(v) => {
@@ -169,13 +171,15 @@ fn resolve_tool_bin(env_name str, rel_path str, fallback str) str {
     return fallback
 }
 
-fn resolve_cvc5_bin(kh str) str {
-    let ev = env_get("KERB_CVC5")
-    match ev {
-        ok(v) => {
-            if str_len(v) > 0 { return v }
+fn resolve_cvc5_bin(kh str, allow_ov bool) str {
+    if allow_ov {
+        let ev = env_get("KERB_CVC5")
+        match ev {
+            ok(v) => {
+                if str_len(v) > 0 { return v }
+            }
+            err(e) => {}
         }
-        err(e) => {}
     }
     let venv_p = safe_cat(kh, "/.venv/bin/cvc5")
     if file_readable(venv_p) { return venv_p }
@@ -190,15 +194,16 @@ fn resolve_cvc5_bin(kh str) str {
     return ""
 }
 
-fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool) int {
-    let kh = resolve_kerb_home()
-    let z3 = resolve_tool_bin("KERB_Z3", safe_cat(kh, "/.venv/bin/z3"), "z3")
-    let py = resolve_tool_bin("KERB_PYTHON", safe_cat(kh, "/.venv/bin/python"), "python3")
-    let c5 = resolve_cvc5_bin(kh)
+fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool, allow_ov bool) int {
+    let kh = resolve_kerb_home(allow_ov)
+    let z3 = resolve_tool_bin("KERB_Z3", safe_cat(kh, "/.venv/bin/z3"), "z3", allow_ov)
+    let py = resolve_tool_bin("KERB_PYTHON", safe_cat(kh, "/.venv/bin/python"), "python3", allow_ov)
+    let c5 = resolve_cvc5_bin(kh, allow_ov)
     let mut st = c
-    if st.meta.len > 27 {
+    if st.meta.len > 28 {
         if json_mode { st.meta[15] = 1 } else { st.meta[15] = 0 }
         if dual_solver { st.meta[27] = 1 } else { st.meta[27] = 0 }
+        if allow_ov { st.meta[28] = 1 } else { st.meta[28] = 0 }
     }
     if st.diag.len > 11 {
         st.diag[8] = z3
@@ -211,11 +216,11 @@ fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool) int {
 
 // Contract freeze comparison
 
-fn fn_contract_sigs(c Compiler, fnd int, kind str, out Slice<str>) int
-    requires out.len >= 64
-    ensures result >= 0 && result <= 64
+fn fn_contract_sigs(c Compiler, fnd int, kind str) Slice<str>
+    requires c.meta.len > 31
+    ensures result.len >= 64
 {
-    let mut mout = out
+    let mut mout = slice_zeros_str(64)
     let mut cnt = 0
     let mut cc = node_c(c, fnd)
     let mut steps = 0
@@ -231,21 +236,33 @@ fn fn_contract_sigs(c Compiler, fnd int, kind str, out Slice<str>) int
         cc = ls_next(c, cc)
         steps = steps + 1
     }
-    return cnt
+    let mut st = c
+    if cc >= 0 {
+        st.meta[31] = -1
+    } else {
+        st.meta[31] = cnt
+    }
+    return mout
 }
 
-fn check_freeze_fn_clauses(prog Compiler, rc Compiler, rfnd int, tfnd int, fname str, ref_path str, a_r Slice<str>, a_t Slice<str>) int
-    requires a_r.len >= 64 && a_t.len >= 64
+fn check_freeze_fn_clauses(prog Compiler, rc Compiler, rfnd int, tfnd int, fname str, ref_path str) int
+    requires prog.meta.len > 31 && rc.meta.len > 31
 {
     let mut ki = 0
     while ki < 2
-        invariant ki >= 0 && ki <= 2 && a_r.len >= 64 && a_t.len >= 64
+        invariant ki >= 0 && ki <= 2 && prog.meta.len > 31 && rc.meta.len > 31
         decreases 2 - ki
     {
         let mut kname = "requires"
         if ki == 1 { kname = "ensures" }
-        let rn = fn_contract_sigs(rc, rfnd, kname, a_r)
-        let tn = fn_contract_sigs(prog, tfnd, kname, a_t)
+        let a_r = fn_contract_sigs(rc, rfnd, kname)
+        let rn = rc.meta[31]
+        let a_t = fn_contract_sigs(prog, tfnd, kname)
+        let tn = prog.meta[31]
+        if rn < 0 || tn < 0 {
+            set_err(prog, 1, ref_path, 1, 1, fname, "contract freeze limit", "contract freeze violation: function exceeded 64 contract clauses")
+            return 1
+        }
         let mut mismatch = rn != tn
         let mut idx = 0
         let mut shown = ""
@@ -277,20 +294,73 @@ fn check_freeze_fn_clauses(prog Compiler, rc Compiler, rfnd int, tfnd int, fname
     return 0
 }
 
+fn check_freeze_structs(prog Compiler, rc Compiler, ref_path str) int {
+    if rc.meta.len <= 11 { return 0 }
+    let mut rs = rc.meta[11]
+    let mut rsteps = 0
+    while rs >= 0 && rsteps < 512 && !has_err(prog)
+        invariant rsteps >= 0 && rsteps <= 512
+        decreases 512 - rsteps
+    {
+        let rsd = ls_val(rc, rs)
+        let sname = node_s(rc, rsd)
+        let tsi = find_struct_idx(prog, sname)
+        if tsi < 0 {
+            set_err(prog, 1, ref_path, 1, 1, sname, safe_cat4("struct ", sname, " missing", ""), safe_cat3("contract freeze violation: struct '", sname, "' from the reference file is missing"))
+            return 1
+        }
+        let tsd = st_ast(prog, tsi)
+        let mut rfc = node_a(rc, rsd)
+        let mut tfc = node_a(prog, tsd)
+        let mut fsteps = 0
+        while rfc >= 0 && tfc >= 0 && fsteps < 64
+            invariant fsteps >= 0 && fsteps <= 64
+            decreases 64 - fsteps
+        {
+            let rfld = ls_val(rc, rfc)
+            let tfld = ls_val(prog, tfc)
+            let rty = format_type(rc, nd_ty(rc, rfld))
+            let tty = format_type(prog, nd_ty(prog, tfld))
+            if node_s(rc, rfld) != node_s(prog, tfld) || rty != tty {
+                set_err(prog, 1, ref_path, 1, 1, sname, safe_cat3("struct ", sname, " modified"), safe_cat3("contract freeze violation: struct '", sname, "' fields were modified"))
+                return 1
+            }
+            rfc = ls_next(rc, rfc)
+            tfc = ls_next(prog, tfc)
+            fsteps = fsteps + 1
+        }
+        if rfc >= 0 || tfc >= 0 {
+            set_err(prog, 1, ref_path, 1, 1, sname, safe_cat3("struct ", sname, " modified"), safe_cat3("contract freeze violation: struct '", sname, "' fields were modified or exceeded 64 fields"))
+            return 1
+        }
+        rs = ls_next(rc, rs)
+        rsteps = rsteps + 1
+    }
+    if rs >= 0 && !has_err(prog) {
+        set_err(prog, 1, ref_path, 1, 1, "<freeze>", "contract freeze limit", "contract freeze violation: reference file exceeded 512 structs")
+        return 1
+    }
+    return 0
+}
+
 fn check_freeze_against(prog Compiler, ref_path str) int {
     let rc = new_compiler()
     parse_program_file(rc, ref_path)
-    if rc.meta.len <= 17 || rc.diag.len <= 3 || prog.meta.len <= 21 { return 1 }
+    if rc.meta.len <= 31 || rc.diag.len <= 3 || prog.meta.len <= 31 { return 1 }
     if has_err(rc) {
         set_err(prog, rc.meta[5], rc.diag[0], rc.meta[6], rc.meta[17], rc.diag[1], rc.diag[2], rc.diag[3])
         return 1
     }
-    let a_r = slice_zeros_str(64)
-    let a_t = slice_zeros_str(64)
+    typecheck_program(rc)
+    if has_err(rc) {
+        set_err(prog, rc.meta[5], rc.diag[0], rc.meta[6], rc.meta[17], rc.diag[1], rc.diag[2], rc.diag[3])
+        return 1
+    }
+    if check_freeze_structs(prog, rc, ref_path) != 0 { return 1 }
     let mut rf = rc.meta[9]
     let mut rsteps = 0
     while rf >= 0 && rsteps < 512 && !has_err(prog)
-        invariant rsteps >= 0 && rsteps <= 512 && prog.meta.len > 21 && a_r.len >= 64 && a_t.len >= 64
+        invariant rsteps >= 0 && rsteps <= 512 && prog.meta.len > 31 && rc.meta.len > 31
         decreases 512 - rsteps
     {
         let rfnd = ls_val(rc, rf)
@@ -300,18 +370,22 @@ fn check_freeze_against(prog Compiler, ref_path str) int {
             set_err(prog, 1, ref_path, 1, 1, fname, safe_cat(fname, " missing"), safe_cat3("contract freeze violation: function '", fname, "' from the reference file is missing"))
             return 1
         }
-        if check_freeze_fn_clauses(prog, rc, rfnd, fn_ast(prog, tfi), fname, ref_path, a_r, a_t) != 0 {
+        if check_freeze_fn_clauses(prog, rc, rfnd, fn_ast(prog, tfi), fname, ref_path) != 0 {
             return 1
         }
         rf = ls_next(rc, rf)
         rsteps = rsteps + 1
     }
+    if rf >= 0 && !has_err(prog) {
+        set_err(prog, 1, ref_path, 1, 1, "<freeze>", "contract freeze limit", "contract freeze violation: reference file exceeded 512 functions")
+        return 1
+    }
     return 0
 }
 
-fn load_and_verify(entry_path str, freeze_ref str, json_mode bool, dual_solver bool) Compiler {
+fn load_and_verify(entry_path str, freeze_ref str, json_mode bool, dual_solver bool, allow_ov bool) Compiler {
     let c = new_compiler()
-    setup_compiler_tools(c, json_mode, dual_solver)
+    setup_compiler_tools(c, json_mode, dual_solver, allow_ov)
     parse_program_file(c, entry_path)
     if has_err(c) { return c }
     typecheck_program(c)
@@ -370,6 +444,57 @@ fn run_cc_step(c Compiler, cmd str, err_file str) bool {
     return true
 }
 
+fn count_program_fns(c Compiler) int
+    ensures result >= -1 && result <= 512
+{
+    let mut fn_cnt = 0
+    let mut fc = -1
+    if c.meta.len > 9 { fc = c.meta[9] }
+    let mut fsteps = 0
+    while fc >= 0 && fsteps < 512
+        invariant fsteps >= 0 && fsteps <= 512 && fn_cnt == fsteps
+        decreases 512 - fsteps
+    {
+        fn_cnt = fn_cnt + 1
+        fc = ls_next(c, fc)
+        fsteps = fsteps + 1
+    }
+    if fc >= 0 { return -1 }
+    return fn_cnt
+}
+
+fn read_trimmed_file(path str) str {
+    if str_len(path) == 0 { return "" }
+    let rr = fs_read(path)
+    match rr { ok(s) => { return trim_end(s) } err(e) => { return "" } }
+}
+
+fn compute_bin_sha256(bin_p str) str {
+    let sha_cmd = safe_cat4("sha256sum ", bin_p, " | cut -d' ' -f1", "")
+    if str_len(sha_cmd) == 0 { return "" }
+    let sr = exec_cmd(sha_cmd)
+    match sr { ok(s) => { return trim_end(s) } err(e) => { return "" } }
+}
+
+fn verify_stage6_handshake(c Compiler, entry_path str, bin_p str, v_out str, v_err str, vrc int) bool {
+    let out_s = read_trimmed_file(v_out)
+    let mut sha_s = ""
+    if vrc == 0 { sha_s = compute_bin_sha256(bin_p) }
+    let fn_cnt = count_program_fns(c)
+    let expected_hs = safe_cat4("KERB_STAGE6_VERIFIED:", sha_s, ":", int_to_str(fn_cnt))
+    if vrc == 0 && fn_cnt >= 0 && str_len(sha_s) == 64 && out_s == expected_hs {
+        return true
+    }
+    remove_file_if_any(bin_p)
+    let mut msg = "binary verification failed (Stage 6)"
+    let err_s = read_trimmed_file(v_err)
+    if str_len(err_s) > 0 { msg = err_s }
+    if vrc != 0 && str_len(out_s) > 0 { msg = out_s }
+    if vrc == 0 && str_len(err_s) == 0 { msg = "Stage 6 handshake missing or SHA-256/function-count mismatch" }
+    set_err(c, 6, entry_path, 1, 1, "", msg, msg)
+    return false
+}
+
 fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
     let c_path = safe_cat(td, "/gen.c")
     let a_obj = safe_cat(td, "/plane_a.o")
@@ -404,25 +529,14 @@ fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
     let v_cmd = safe_cat4(safe_cat4("PYTHONPATH=", kh, " ", py), " -m src.verify_binary ", safe_cat(bin_p, " "), safe_cat4(entry_path, " > ", v_out, safe_cat(" 2> ", v_err)))
     let mut vrc = -1
     if str_len(v_cmd) > 0 { vrc = exec_cmd_status(v_cmd) }
-    if vrc != 0 {
-        remove_file_if_any(bin_p)
-        let mut msg = "binary verification failed (Stage 6)"
-        if str_len(v_err) > 0 {
-            let r1 = fs_read(v_err)
-            match r1 { ok(s) => { if str_len(trim_end(s)) > 0 { msg = trim_end(s) } } err(e) => {} }
-        }
-        if str_len(v_out) > 0 {
-            let r2 = fs_read(v_out)
-            match r2 { ok(s) => { if str_len(trim_end(s)) > 0 { msg = trim_end(s) } } err(e) => {} }
-        }
-        set_err(c, 6, entry_path, 1, 1, "", msg, msg)
+    if !verify_stage6_handshake(c, entry_path, bin_p, v_out, v_err, vrc) {
         return ""
     }
     return bin_p
 }
 
-fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver)
+fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov)
     if has_err(c) {
         return report_failure(c, entry_path, json_mode)
     }
@@ -437,8 +551,8 @@ fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool
     return 0
 }
 
-fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver)
+fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov)
     if has_err(c) {
         remove_file_if_any(out_path)
         return report_failure(c, entry_path, json_mode)
@@ -477,8 +591,8 @@ fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, 
     return 0
 }
 
-fn run_cmd_run(entry_path str, emit_c_path str, dual_solver bool) int {
-    let c = load_and_verify(entry_path, "", false, dual_solver)
+fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool, allow_ov bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, false, dual_solver, allow_ov)
     if has_err(c) {
         return report_failure(c, entry_path, false)
     }
@@ -501,7 +615,7 @@ fn run_cmd_run(entry_path str, emit_c_path str, dual_solver bool) int {
 fn main() int {
     let ac = arg_count()
     if ac <= 1 {
-        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF] [--emit-c PATH]\n")
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")
         return 2
     }
     let mut subcmd = ""
@@ -516,6 +630,7 @@ fn main() int {
     }
     let mut json_mode = false
     let mut dual_solver = false
+    let mut allow_ov = false
     let mut i = 1
     while i < ac
         invariant i >= 1 && i <= ac && ac == arg_count()
@@ -523,13 +638,15 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.1.0\n")
+            print("kerbc 2.2.0\n")
             return 0
         }
         if a == "--json" {
             json_mode = true
         } else if a == "--dual-solver" {
             dual_solver = true
+        } else if a == "--allow-tool-overrides" {
+            allow_ov = true
         } else if (a == "-o" || a == "--output") && i + 1 < ac {
             out_arg = arg_at(i + 1)
             i = i + 1
@@ -547,18 +664,18 @@ fn main() int {
         i = i + 1
     }
     if (subcmd != "check" && subcmd != "build" && subcmd != "run") || str_len(file_arg) == 0 {
-        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF]\n")
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")
         return 2
     }
     if subcmd == "check" {
-        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode, dual_solver)
+        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov)
     }
     if subcmd == "build" {
         if str_len(out_arg) == 0 {
             print("kerbc build: error: the following arguments are required: -o/--output\n")
             return 2
         }
-        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver)
+        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov)
     }
-    return run_cmd_run(file_arg, emit_c_arg, dual_solver)
+    return run_cmd_run(file_arg, freeze_arg, emit_c_arg, dual_solver, allow_ov)
 }

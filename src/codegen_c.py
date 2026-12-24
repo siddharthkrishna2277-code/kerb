@@ -69,6 +69,14 @@ BUILTIN_CALLS = {
     "str_byte_at": "kerb_str_byte_at",
     "str_slice": "kerb_str_slice",
     "exec_cmd_status": "kerb_exec_cmd_status",
+    "getpid": "kerb_getpid",
+}
+
+SLICE_CLONE_CALLS = {
+    "int": "kerb_slice_clone_i64",
+    "f32": "kerb_slice_clone_f32",
+    "bool": "kerb_slice_clone_bool",
+    "str": "kerb_slice_clone_str",
 }
 
 HEADER_TOOL_RESULTS = {"KerbToolResultStr", "KerbToolResultBool", "KerbToolResultWeights"}
@@ -296,12 +304,88 @@ class CodeGen:
             f"{self.c_function_name(function.name)}({params})"
         )
 
+    def _slice_clone_expr(self, value_type: Type, value_expr: Expr, value_c: str) -> str:
+        if (
+            isinstance(value_type, SliceType)
+            and isinstance(value_type.elem, ScalarType)
+            and isinstance(value_expr, (Ident, FieldAccess))
+        ):
+            return f"{SLICE_CLONE_CALLS[value_type.elem.name]}({value_c})"
+        return value_c
+
+    def _param_needs_slice_clone(self, name: str, stmts) -> bool:
+        def expr_passes_to_user_fn(expr: Expr) -> bool:
+            if isinstance(expr, CallExpr):
+                if expr.name not in BUILTINS:
+                    for arg in expr.args:
+                        if isinstance(arg, Ident) and arg.name == name:
+                            return True
+                return any(expr_passes_to_user_fn(a) for a in expr.args)
+            if isinstance(expr, BinaryOp):
+                return expr_passes_to_user_fn(expr.left) or expr_passes_to_user_fn(expr.right)
+            if isinstance(expr, UnaryOp):
+                return expr_passes_to_user_fn(expr.operand)
+            if isinstance(expr, IndexExpr):
+                return expr_passes_to_user_fn(expr.obj) or expr_passes_to_user_fn(expr.index)
+            if isinstance(expr, FieldAccess):
+                return expr_passes_to_user_fn(expr.obj)
+            if isinstance(expr, StructLit):
+                return any(expr_passes_to_user_fn(fe) for _, fe in expr.fields)
+            return False
+
+        for stmt in stmts:
+            if isinstance(stmt, IndexAssignStmt):
+                if isinstance(stmt.target, Ident) and stmt.target.name == name:
+                    return True
+                if expr_passes_to_user_fn(stmt.index) or expr_passes_to_user_fn(stmt.value):
+                    return True
+            elif isinstance(stmt, AssignStmt):
+                if stmt.name == name or expr_passes_to_user_fn(stmt.value):
+                    return True
+            elif isinstance(stmt, FieldAssignStmt):
+                if expr_passes_to_user_fn(stmt.value):
+                    return True
+            elif isinstance(stmt, LetStmt):
+                if expr_passes_to_user_fn(stmt.value):
+                    return True
+            elif isinstance(stmt, ReturnStmt):
+                if expr_passes_to_user_fn(stmt.expr):
+                    return True
+            elif isinstance(stmt, ExprStmt):
+                if expr_passes_to_user_fn(stmt.expr):
+                    return True
+            elif isinstance(stmt, IfStmt):
+                if expr_passes_to_user_fn(stmt.cond):
+                    return True
+                if self._param_needs_slice_clone(name, stmt.then_body):
+                    return True
+                if isinstance(stmt.else_body, IfStmt) and self._param_needs_slice_clone(name, (stmt.else_body,)):
+                    return True
+                if isinstance(stmt.else_body, tuple) and self._param_needs_slice_clone(name, stmt.else_body):
+                    return True
+            elif isinstance(stmt, WhileStmt):
+                if expr_passes_to_user_fn(stmt.cond) or self._param_needs_slice_clone(name, stmt.body):
+                    return True
+            elif isinstance(stmt, MatchStmt):
+                if expr_passes_to_user_fn(stmt.expr):
+                    return True
+                if self._param_needs_slice_clone(name, stmt.ok_body) or self._param_needs_slice_clone(name, stmt.err_body):
+                    return True
+        return False
+
     def gen_function(self, function: FunctionDecl) -> str:
         lines = [f"{self.signature(function)} {{"]
         self.loop_counter = 0
         self.env = [{param.name: param.type for param in function.params}, {}]
         for param in function.params:
             lines.append(f"    (void){param.name};")
+            if (
+                isinstance(param.type, SliceType)
+                and isinstance(param.type.elem, ScalarType)
+                and self._param_needs_slice_clone(param.name, function.body)
+            ):
+                clone_fn = SLICE_CLONE_CALLS[param.type.elem.name]
+                lines.append(f"    {param.name} = {clone_fn}({param.name});")
         for stmt in function.body:
             lines.extend(self.gen_stmt(stmt, 1))
         self.env = []
@@ -324,19 +408,23 @@ class CodeGen:
         pad = "    " * indent
         if isinstance(stmt, LetStmt):
             value_type = stmt.type if stmt.type is not None else self.infer(stmt.value)
-            value = self.gen_expr(stmt.value)
+            value = self._slice_clone_expr(value_type, stmt.value, self.gen_expr(stmt.value))
             lines = [f"{pad}{self.c_type(value_type)} {stmt.name} = {value};", f"{pad}(void){stmt.name};"]
             self.env[-1][stmt.name] = value_type
             return lines
         if isinstance(stmt, AssignStmt):
-            return [f"{pad}{stmt.name} = {self.gen_expr(stmt.value)};"]
+            target_type = self.lookup(stmt.name)
+            val_c = self.gen_expr(stmt.value)
+            if not (isinstance(stmt.value, Ident) and stmt.value.name == stmt.name):
+                val_c = self._slice_clone_expr(target_type, stmt.value, val_c)
+            return [f"{pad}{stmt.name} = {val_c};"]
         if isinstance(stmt, FieldAssignStmt):
             return [f"{pad}{stmt.obj_name}.{stmt.field} = {self.gen_expr(stmt.value)};"]
         if isinstance(stmt, IndexAssignStmt):
             target_type = self.infer(stmt.target)
             assert isinstance(target_type, SliceType) and isinstance(target_type.elem, ScalarType)
             return [
-                f"{pad}kerb_slice_set_{target_type.elem.name}("
+                f"{pad}kerb_slice_set_{target_type.elem.name}_unchecked("
                 f"{self.gen_expr(stmt.target)}, {self.gen_expr(stmt.index)}, {self.gen_expr(stmt.value)});"
             ]
         if isinstance(stmt, ReturnStmt):
@@ -468,7 +556,7 @@ class CodeGen:
         if isinstance(expr, IndexExpr):
             obj_type = self.infer(expr.obj)
             assert isinstance(obj_type, SliceType) and isinstance(obj_type.elem, ScalarType)
-            return f"kerb_slice_get_{obj_type.elem.name}({self.gen_expr(expr.obj)}, {self.gen_expr(expr.index)})"
+            return f"kerb_slice_get_{obj_type.elem.name}_unchecked({self.gen_expr(expr.obj)}, {self.gen_expr(expr.index)})"
         if isinstance(expr, CallExpr):
             return self.gen_call(expr)
         raise AssertionError(f"unknown expression {expr!r}")

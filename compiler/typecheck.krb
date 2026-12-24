@@ -1,6 +1,6 @@
 // Self-hosted Kerb v2.0.0 Static Type, Mutability & Purity Checker (Stage 2)
 
-import "parser.kerb"
+import "parser.krb"
 
 // Additional arena regions used in c.ints / c.strs:
 // c.ints: 851968..864255  types[ty*3 + {0:kind, 1:a, 2:b}] (max 4096)
@@ -553,6 +553,7 @@ fn register_builtins_ai1(c Compiler) int {
     let ws_p = b_param(c, "w", b_weights(c), b_param(c, "offset", b_scalar(c, "int"), b_param(c, "rows", b_scalar(c, "int"), b_param(c, "cols", b_scalar(c, "int"), -1))))
     let ws = make_builtin(c, "weights_slice_f32", ws_p, b_tensor2(c, "rows", "cols"))
     add_bc(c, ws, "requires", "offset >= 0")
+    add_bc(c, ws, "requires", "offset % 4 == 0")
     add_bc(c, ws, "requires", "rows > 0 && cols > 0")
     add_bc(c, ws, "requires", "offset + (rows * cols * 4) <= w.size")
     add_bc(c, ws, "ensures", "result.rows == rows && result.cols == cols")
@@ -560,6 +561,7 @@ fn register_builtins_ai1(c Compiler) int {
     let ws3_p = b_param(c, "w", b_weights(c), b_param(c, "offset", b_scalar(c, "int"), b_param(c, "d0", b_scalar(c, "int"), b_param(c, "d1", b_scalar(c, "int"), b_param(c, "d2", b_scalar(c, "int"), -1)))))
     let ws3 = make_builtin(c, "weights_slice_f32_3d", ws3_p, b_tensor3(c, "d0", "d1", "d2"))
     add_bc(c, ws3, "requires", "offset >= 0")
+    add_bc(c, ws3, "requires", "offset % 4 == 0")
     add_bc(c, ws3, "requires", "d0 > 0 && d1 > 0 && d2 > 0")
     add_bc(c, ws3, "requires", "offset + (d0 * d1 * d2 * 4) <= w.size")
     add_bc(c, ws3, "ensures", "result.dim0 == d0 && result.dim1 == d1 && result.dim2 == d2")
@@ -567,6 +569,7 @@ fn register_builtins_ai1(c Compiler) int {
     let ws4_p = b_param(c, "w", b_weights(c), b_param(c, "offset", b_scalar(c, "int"), b_param(c, "b", b_scalar(c, "int"), b_param(c, "h", b_scalar(c, "int"), b_param(c, "t", b_scalar(c, "int"), b_param(c, "d", b_scalar(c, "int"), -1))))))
     let ws4 = make_builtin(c, "weights_slice_f32_4d", ws4_p, b_tensor4(c, "b", "h", "t", "d"))
     add_bc(c, ws4, "requires", "offset >= 0")
+    add_bc(c, ws4, "requires", "offset % 4 == 0")
     add_bc(c, ws4, "requires", "b > 0 && h > 0 && t > 0 && d > 0")
     add_bc(c, ws4, "requires", "offset + (b * h * t * d * 4) <= w.size")
     add_bc(c, ws4, "ensures", "result.dim0 == b && result.dim1 == h && result.dim2 == t && result.dim3 == d")
@@ -639,6 +642,9 @@ fn register_builtins_agent(c Compiler) int {
 
     let ecs = make_builtin(c, "exec_cmd_status", b_param(c, "cmd", b_scalar(c, "str"), -1), b_scalar(c, "int"))
     add_bc(c, ecs, "requires", "str_len(cmd) > 0")
+
+    let gp = make_builtin(c, "getpid", -1, b_scalar(c, "int"))
+    add_bc(c, gp, "ensures", "result > 0")
 
     let pr = make_builtin(c, "print", b_param(c, "msg", b_scalar(c, "str"), -1), b_scalar(c, "int"))
     add_bc(c, pr, "ensures", "result == 0")

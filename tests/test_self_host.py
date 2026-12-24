@@ -32,7 +32,7 @@ def _ensure_stage_binaries(tmp_path: Path) -> tuple[Path, Path]:
     s1 = tmp_path / "kerbc-stage1"
     s2 = tmp_path / "kerbc-stage2"
     r1 = subprocess.run(
-        [sys.executable, str(ROOT / "kerbc.py"), "build", "compiler/kerbc_main.kerb", "-o", str(s1)],
+        [sys.executable, str(ROOT / "kerbc.py"), "build", "compiler/kerbc_main.krb", "-o", str(s1)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -40,7 +40,7 @@ def _ensure_stage_binaries(tmp_path: Path) -> tuple[Path, Path]:
     )
     assert r1.returncode == 0, r1.stderr
     r2 = subprocess.run(
-        [str(s1), "build", "compiler/kerbc_main.kerb", "-o", str(s2)],
+        [str(s1), "build", "compiler/kerbc_main.krb", "-o", str(s2)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -60,7 +60,7 @@ def test_fixed_point_bootstrap_c99_sha256_match(tmp_path):
     c2 = tmp_path / "stage2_self.c"
 
     r1 = subprocess.run(
-        [str(stage1), "check", "compiler/kerbc_main.kerb", "--emit-c", str(c1)],
+        [str(stage1), "check", "compiler/kerbc_main.krb", "--emit-c", str(c1)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -70,7 +70,7 @@ def test_fixed_point_bootstrap_c99_sha256_match(tmp_path):
     assert "[VERIFIED]" in r1.stdout
 
     r2 = subprocess.run(
-        [str(stage2), "check", "compiler/kerbc_main.kerb", "--emit-c", str(c2)],
+        [str(stage2), "check", "compiler/kerbc_main.krb", "--emit-c", str(c2)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -94,7 +94,7 @@ def test_stage2_runtime_dependencies_and_version(tmp_path):
         timeout=30,
     )
     assert ver.returncode == 0, ver.stderr
-    assert ver.stdout.strip() == "kerbc 2.1.0"
+    assert ver.stdout.strip() == "kerbc 2.2.0"
 
     ldd = subprocess.run(["ldd", str(stage2)], capture_output=True, text=True, timeout=30)
     assert ldd.returncode == 0, ldd.stderr
@@ -108,18 +108,18 @@ def test_stage2_runtime_dependencies_and_version(tmp_path):
 @pytest.mark.parametrize(
     "example",
     [
-        "linear_layer.kerb",
-        "safe_file_tool.kerb",
-        "tiny_mlp.kerb",
-        "agent_patch_tool.kerb",
-        "sandboxed_agent.kerb",
-        "multi_layer_mlp.kerb",
-        "retry_agent.kerb",
-        "verified_ledger.kerb",
-        "kv_cache_step.kerb",
-        "cli_tool.kerb",
-        "multi_head_attention.kerb",
-        "mini_lexer.kerb",
+        "linear_layer.krb",
+        "safe_file_tool.krb",
+        "tiny_mlp.krb",
+        "agent_patch_tool.krb",
+        "sandboxed_agent.krb",
+        "multi_layer_mlp.krb",
+        "retry_agent.krb",
+        "verified_ledger.krb",
+        "kv_cache_step.krb",
+        "cli_tool.krb",
+        "multi_head_attention.krb",
+        "mini_lexer.krb",
     ],
 )
 def test_stage2_check_valid_examples(tmp_path, example):
@@ -155,7 +155,7 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
     # 1. safe_file_tool
     safe_dir = tmp_path / "run_safe"
     safe_dir.mkdir()
-    b_safe = build("safe_file_tool.kerb", "safe_file_tool")
+    b_safe = build("safe_file_tool.krb", "safe_file_tool")
     r_safe = subprocess.run([str(b_safe)], cwd=safe_dir, capture_output=True, text=True, timeout=30)
     assert r_safe.returncode == 0, r_safe.stderr
     assert (safe_dir / "hello.txt").read_text(encoding="utf-8") == "verified by kerb"
@@ -165,7 +165,7 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
     mlp_dir.mkdir()
     dummy_gen = _load_script("gen_dummy_weights.py")
     dummy_gen.write_weights(mlp_dir / "dummy_weights.bin")
-    b_mlp = build("tiny_mlp.kerb", "tiny_mlp")
+    b_mlp = build("tiny_mlp.krb", "tiny_mlp")
     r_mlp = subprocess.run([str(b_mlp)], cwd=mlp_dir, capture_output=True, text=True, timeout=30)
     assert r_mlp.returncode == 0, r_mlp.stderr
     vals = _parse_floats(r_mlp.stdout)
@@ -178,7 +178,7 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
     patch_dir = tmp_path / "run_patch"
     patch_dir.mkdir()
     (patch_dir / "input.txt").write_text("patch content\n", encoding="utf-8")
-    b_patch = build("agent_patch_tool.kerb", "agent_patch_tool")
+    b_patch = build("agent_patch_tool.krb", "agent_patch_tool")
     r_patch = subprocess.run([str(b_patch)], cwd=patch_dir, capture_output=True, text=True, timeout=30)
     assert r_patch.returncode == 0, r_patch.stderr
     assert "agent tool ok" in r_patch.stdout
@@ -187,7 +187,7 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
     # 4. sandboxed_agent
     sb_dir = tmp_path / "run_sandbox"
     (sb_dir / "workspace").mkdir(parents=True)
-    b_sb = build("sandboxed_agent.kerb", "sandboxed_agent")
+    b_sb = build("sandboxed_agent.krb", "sandboxed_agent")
     r_sb = subprocess.run([str(b_sb)], cwd=sb_dir, capture_output=True, text=True, timeout=30)
     assert r_sb.returncode == 0, r_sb.stderr
     assert "sandbox ok" in r_sb.stdout
@@ -233,7 +233,7 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
         exps = [math.exp(v - peak) for v in row]
         s = sum(exps)
         ref_ml.extend(e / s for e in exps)
-    b_ml = build("multi_layer_mlp.kerb", "multi_layer_mlp")
+    b_ml = build("multi_layer_mlp.krb", "multi_layer_mlp")
     r_ml = subprocess.run([str(b_ml)], cwd=ml_dir, capture_output=True, text=True, timeout=30)
     assert r_ml.returncode == 0, r_ml.stderr
     vals_ml = _parse_floats(r_ml.stdout)
@@ -244,26 +244,26 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
     # 6. retry_agent
     ret_dir = tmp_path / "run_retry"
     (ret_dir / "workspace").mkdir(parents=True)
-    b_ret = build("retry_agent.kerb", "retry_agent")
+    b_ret = build("retry_agent.krb", "retry_agent")
     r_ret = subprocess.run([str(b_ret)], cwd=ret_dir, capture_output=True, text=True, timeout=30)
     assert r_ret.returncode == 0, r_ret.stderr
     assert "retry write ok" in r_ret.stdout
     assert (ret_dir / "workspace" / "retry_out.txt").read_text(encoding="utf-8") == "retried ok"
 
     # 7. verified_ledger
-    b_led = build("verified_ledger.kerb", "verified_ledger")
+    b_led = build("verified_ledger.krb", "verified_ledger")
     r_led = subprocess.run([str(b_led)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert r_led.returncode == 0, r_led.stderr
     assert "ledger verified" in r_led.stdout
 
     # 8. kv_cache_step
-    b_kv = build("kv_cache_step.kerb", "kv_cache_step")
+    b_kv = build("kv_cache_step.krb", "kv_cache_step")
     r_kv = subprocess.run([str(b_kv)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert r_kv.returncode == 0, r_kv.stderr
     assert "kv cache verified" in r_kv.stdout
 
     # 9. cli_tool
-    b_cli = build("cli_tool.kerb", "cli_tool")
+    b_cli = build("cli_tool.krb", "cli_tool")
     env = dict(os.environ)
     env["KERB_MODE"] = "prod"
     r_cli1 = subprocess.run([str(b_cli), "hello"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
@@ -279,7 +279,7 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
     mha_dir.mkdir()
     mha_gen = _load_script("gen_mha_weights.py")
     mha_gen.write_weights(mha_dir / "mha_weights.bin")
-    b_mha = build("multi_head_attention.kerb", "multi_head_attention")
+    b_mha = build("multi_head_attention.krb", "multi_head_attention")
     r_mha = subprocess.run([str(b_mha)], cwd=mha_dir, capture_output=True, text=True, timeout=30)
     assert r_mha.returncode == 0, r_mha.stderr
     vals_mha = _parse_floats(r_mha.stdout)
@@ -289,7 +289,7 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
         assert abs(got - exp) < 1e-5
 
     # 11. mini_lexer
-    b_lex = build("mini_lexer.kerb", "mini_lexer")
+    b_lex = build("mini_lexer.krb", "mini_lexer")
     r_lex = subprocess.run([str(b_lex), "let mut x = 10"], cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert r_lex.returncode == 0, r_lex.stderr
     assert r_lex.stdout == "count=5\n0:let\n1:mut\n2:x\n3:=\n4:10\n"
@@ -298,10 +298,10 @@ def test_stage2_build_and_run_parity_examples(tmp_path):
 def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     _, stage2 = _ensure_stage_binaries(tmp_path)
 
-    # 1. broken_shape.kerb -> Stage 3 JSON failure, no binary
+    # 1. broken_shape.krb -> Stage 3 JSON failure, no binary
     broken_bin = tmp_path / "broken_bin"
     r_brk = subprocess.run(
-        [str(stage2), "build", "--json", "examples/broken_shape.kerb", "-o", str(broken_bin)],
+        [str(stage2), "build", "--json", "examples/broken_shape.krb", "-o", str(broken_bin)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -314,7 +314,7 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     assert not broken_bin.exists()
 
     # 2. Out-of-bounds Slice<int> -> Stage 3 failure, no C or binary
-    oob_src = tmp_path / "oob.kerb"
+    oob_src = tmp_path / "oob.krb"
     oob_src.write_text(
         "fn bad_idx(s Slice<int>, i int) int requires i >= 0 { return s[i] }\n"
         "fn main() int { return 0 }\n",
@@ -334,7 +334,7 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     assert not oob_bin.exists()
 
     # 3. Non-terminating while loop -> Stage 3 failure, no C or binary
-    loop_src = tmp_path / "bad_loop.kerb"
+    loop_src = tmp_path / "bad_loop.krb"
     loop_src.write_text(
         "fn bad_loop(n int) int requires n > 0 {\n"
         "    let mut i = 0\n"
@@ -360,7 +360,7 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     assert not loop_bin.exists()
 
     # 4. Unguarded arg_at(i) -> Stage 3 failure
-    arg_src = tmp_path / "bad_arg.kerb"
+    arg_src = tmp_path / "bad_arg.krb"
     arg_src.write_text(
         "fn pick(i int) str requires i >= 0 { return arg_at(i) }\n"
         "fn main() int { return 0 }\n",
@@ -380,7 +380,7 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     assert not arg_bin.exists()
 
     # 5. Same-length string predicate aliasing (safe.txt vs ../a.txt) -> Stage 3 failure
-    alias_src = tmp_path / "alias.kerb"
+    alias_src = tmp_path / "alias.krb"
     alias_src.write_text(
         "fn need_safe(root str, target str) bool requires path_safe(root, target) { return true }\n"
         'fn main() int {\n'
@@ -405,10 +405,10 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     assert not alias_bin.exists()
 
     # 6. Circular import -> Stage 1 failure
-    c1 = tmp_path / "ca.kerb"
-    c2 = tmp_path / "cb.kerb"
-    c1.write_text('import "cb.kerb"\nfn main() int { return 0 }\n', encoding="utf-8")
-    c2.write_text('import "ca.kerb"\nfn helper() int { return 1 }\n', encoding="utf-8")
+    c1 = tmp_path / "ca.krb"
+    c2 = tmp_path / "cb.krb"
+    c1.write_text('import "cb.krb"\nfn main() int { return 0 }\n', encoding="utf-8")
+    c2.write_text('import "ca.krb"\nfn helper() int { return 1 }\n', encoding="utf-8")
     r_circ = subprocess.run(
         [str(stage2), "check", "--json", str(c1)],
         cwd=ROOT,
@@ -421,8 +421,8 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     assert p_circ["stage"] == 1
 
     # 7. --freeze-contracts rejects weakened contract -> Stage 1 failure
-    ref = tmp_path / "ref.kerb"
-    chg = tmp_path / "chg.kerb"
+    ref = tmp_path / "ref.krb"
+    chg = tmp_path / "chg.krb"
     ref.write_text("fn g(x int) int requires x > 0 ensures result > 0 { return x }\n", encoding="utf-8")
     chg.write_text("fn g(x int) int requires x > 0 ensures result >= 0 { return x }\n", encoding="utf-8")
     r_frz = subprocess.run(
@@ -439,7 +439,7 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     # 8. External Stage 6 verify_binary deletes a deliberately contract-violating ELF
     cc = shutil.which("cc")
     assert cc is not None
-    spec_src = tmp_path / "bad_s6.kerb"
+    spec_src = tmp_path / "bad_s6.krb"
     spec_src.write_text(
         "fn f(x int) int requires x >= 0 && x <= 100 ensures result == x + 1 { return x + 1 }\n"
         "fn main() int { return 0 }\n",
@@ -477,7 +477,7 @@ def test_stage2_dual_solver_parity_and_fail_closed(tmp_path):
 
     # 1. Valid complex 4D attention program passes under --dual-solver --json
     ok = subprocess.run(
-        [str(stage2), "check", "--dual-solver", "--json", "examples/multi_head_attention.kerb"],
+        [str(stage2), "check", "--dual-solver", "--json", "examples/multi_head_attention.krb"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -492,7 +492,7 @@ def test_stage2_dual_solver_parity_and_fail_closed(tmp_path):
     # 2. Broken shape fails Stage 3 under --dual-solver --json with solvers listed
     bad_bin = tmp_path / "broken_dual_bin"
     bad = subprocess.run(
-        [str(stage2), "build", "--dual-solver", "--json", "examples/broken_shape.kerb", "-o", str(bad_bin)],
+        [str(stage2), "build", "--dual-solver", "--json", "examples/broken_shape.krb", "-o", str(bad_bin)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -510,7 +510,7 @@ def test_stage2_dual_solver_parity_and_fail_closed(tmp_path):
     env_missing["KERB_CVC5"] = str(tmp_path / "missing_cvc5")
     missing_bin = tmp_path / "missing_cvc5_bin"
     miss = subprocess.run(
-        [str(stage2), "build", "--dual-solver", "--json", "examples/linear_layer.kerb", "-o", str(missing_bin)],
+        [str(stage2), "build", "--dual-solver", "--allow-tool-overrides", "--json", "examples/linear_layer.krb", "-o", str(missing_bin)],
         cwd=ROOT,
         env=env_missing,
         capture_output=True,
@@ -530,6 +530,9 @@ def test_stage2_dual_solver_parity_and_fail_closed(tmp_path):
     fake_cvc5.write_text(
         '#!/usr/bin/env bash\n'
         'if [ "$1" = "--version" ]; then echo "cvc5 fake"; exit 0; fi\n'
+        'last="${@: -1}"\n'
+        'if grep -q "(assert true)" "$last" 2>/dev/null; then echo "sat"; exit 0; fi\n'
+        'if grep -q "(assert false)" "$last" 2>/dev/null; then echo "unsat"; exit 0; fi\n'
         'echo "\\"OBL_0\\""\n'
         'echo "sat"\n',
         encoding="utf-8",
@@ -539,7 +542,7 @@ def test_stage2_dual_solver_parity_and_fail_closed(tmp_path):
     env_disagree["KERB_CVC5"] = str(fake_cvc5)
     dis_bin = tmp_path / "disagree_bin"
     dis = subprocess.run(
-        [str(stage2), "build", "--dual-solver", "--json", "examples/linear_layer.kerb", "-o", str(dis_bin)],
+        [str(stage2), "build", "--dual-solver", "--allow-tool-overrides", "--json", "examples/linear_layer.krb", "-o", str(dis_bin)],
         cwd=ROOT,
         env=env_disagree,
         capture_output=True,

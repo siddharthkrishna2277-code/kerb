@@ -206,10 +206,17 @@ def trunc_div(dividend, divisor):
 
 
 class Verifier:
-    def __init__(self, program: Program, timeout_ms: int = 5000, dual_solver: bool = False):
+    def __init__(
+        self,
+        program: Program,
+        timeout_ms: int = 5000,
+        dual_solver: bool = False,
+        allow_tool_overrides: bool = False,
+    ):
         self.program = program
         self.timeout_ms = timeout_ms
         self.dual_solver = dual_solver
+        self.allow_tool_overrides = allow_tool_overrides
         self.cvc5_bin: str | None = None
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         for function in program.functions:
@@ -221,6 +228,7 @@ class Verifier:
         self._display_seen: set[int] = set()
         self.fresh_counter = 0
         self.check_obligations = True
+        self.in_contract = False
         self.result_sym: Sym | None = None
         self.current_function = ""
         self.literal_ids: dict[str, z3.ArithRef] = {}
@@ -273,14 +281,14 @@ class Verifier:
                 counterexample[name] = value.as_long()
             elif z3.is_bool(value):
                 counterexample[name] = bool(z3.is_true(value))
-            elif z3.is_real_value(value):
+            elif z3.is_rational_value(value) or z3.is_algebraic_value(value):
                 counterexample[name] = str(value)
             else:
                 counterexample[name] = str(value)
         return counterexample
 
     def _resolve_cvc5_bin(self) -> str:
-        env_bin = os.environ.get("KERB_CVC5", "").strip()
+        env_bin = os.environ.get("KERB_CVC5", "").strip() if self.allow_tool_overrides else ""
         if env_bin:
             found = shutil.which(env_bin) or (env_bin if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK) else None)
             if not found:
@@ -577,11 +585,22 @@ class Verifier:
                 return scope[name]
         raise AssertionError(f"unbound identifier {name} in verifier (typecheck should have rejected)")
 
-    # Contract translation (obligations suppressed: contracts are specs)
+    # Contract translation (obligations checked when verifying declaring fn)
 
-    def translate_contracts(self, decl: FunctionDecl, clauses, param_syms: dict[str, Sym], result_sym):
+    def translate_contracts(
+        self,
+        decl: FunctionDecl,
+        clauses,
+        param_syms: dict[str, Sym],
+        result_sym,
+        *,
+        check_safety: bool = True,
+    ):
         outer_obligations = self.check_obligations
-        self.check_obligations = False
+        outer_in_contract = self.in_contract
+        if not check_safety:
+            self.check_obligations = False
+        self.in_contract = True
         outer_result = self.result_sym
         self.env.append(dict(param_syms))
         self.result_sym = result_sym
@@ -591,26 +610,39 @@ class Verifier:
             self.env.pop()
             self.result_sym = outer_result
             self.check_obligations = outer_obligations
+            self.in_contract = outer_in_contract
         return [sym.value for sym in translated]
+
+    def _probe_cvc5_sanity(self, cvc5_bin: str) -> None:
+        span = self.program.functions[0].span if self.program.functions else Span("<program>", 1, 1)
+        for query, expected in (("(set-logic ALL)\n(assert true)\n(check-sat)\n", "sat"), ("(set-logic ALL)\n(assert false)\n(check-sat)\n", "unsat")):
+            try:
+                proc = subprocess.run(
+                    [cvc5_bin, "--lang=smt2", "--tlimit=5000"],
+                    input=query,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise VerificationError(
+                    span, "<dual-solver>", f"dual-solver failed to execute cvc5 ({exc})",
+                    timed_out=True, solver_label="z3 + cvc5",
+                ) from exc
+            out_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if proc.returncode != 0 or out_lines != [expected]:
+                raise VerificationError(
+                    span, "<dual-solver>",
+                    f"cvc5 sanity probe failed (expected '{expected}', got {out_lines!r}, rc={proc.returncode})",
+                    timed_out=True, solver_label="z3 + cvc5",
+                )
 
     # Function verification
 
     def verify_program(self):
         if self.dual_solver:
             self.cvc5_bin = self._resolve_cvc5_bin()
-            try:
-                probe = subprocess.run([self.cvc5_bin, "--version"], capture_output=True, text=True, timeout=10)
-                if probe.returncode != 0:
-                    raise OSError(probe.stderr.strip() or f"exit {probe.returncode}")
-            except OSError as exc:
-                span = self.program.functions[0].span if self.program.functions else Span("<program>", 1, 1)
-                raise VerificationError(
-                    span,
-                    "<dual-solver>",
-                    f"dual-solver failed to execute cvc5 ({exc})",
-                    timed_out=True,
-                    solver_label="z3 + cvc5",
-                ) from exc
+            self._probe_cvc5_sanity(self.cvc5_bin)
         for function in self.program.functions:
             self.verify_function(function)
 
@@ -633,8 +665,16 @@ class Verifier:
         self.env[0].update(param_syms)
 
         requires = [c for c in function.contracts if c.kind == "requires"]
-        for condition in self.translate_contracts(function, requires, param_syms, None):
-            self.solver.add(condition)
+        outer_in_contract = self.in_contract
+        self.in_contract = True
+        self.env.append(dict(param_syms))
+        try:
+            for clause in requires:
+                sym = self.eval_expr(clause.expr)
+                self.solver.add(sym.value)
+        finally:
+            self.env.pop()
+            self.in_contract = outer_in_contract
 
         self.check_block(function.body, top_level=True)
 
@@ -772,13 +812,17 @@ class Verifier:
                 if left_scope[name] is not right_scope[name]:
                     scope[name] = self.ite_sym(cond, left_scope[name], right_scope[name])
 
-    def eval_spec_expr(self, expr: Expr) -> Sym:
+    def eval_spec_expr(self, expr: Expr, *, check_safety: bool = True) -> Sym:
         outer_obligations = self.check_obligations
-        self.check_obligations = False
+        outer_in_contract = self.in_contract
+        if not check_safety:
+            self.check_obligations = False
+        self.in_contract = True
         try:
             return self.eval_expr(expr)
         finally:
             self.check_obligations = outer_obligations
+            self.in_contract = outer_in_contract
 
     def _assigned_vars(self, stmts, outer_names: set[str], local_names: set[str]) -> set[str]:
         assigned: set[str] = set()
@@ -1095,7 +1139,7 @@ class Verifier:
         if isinstance(expr, BoolLit):
             return SymBool(z3.BoolVal(expr.value))
         if isinstance(expr, StrLit):
-            return SymStr(z3.IntVal(len(expr.value)), self.literal_str_id(expr.value))
+            return SymStr(z3.IntVal(len(expr.value.encode("utf-8"))), self.literal_str_id(expr.value))
         if isinstance(expr, Ident):
             if expr.name == "result":
                 assert self.result_sym is not None
@@ -1183,9 +1227,21 @@ class Verifier:
         right = self.eval_expr(expr.right)
 
         if op in ("==", "!="):
+            if self.in_contract and (isinstance(left, SymFloat) or isinstance(right, SymFloat)):
+                raise VerificationError(
+                    expr.span,
+                    expr_to_string(expr),
+                    "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)",
+                )
             return SymBool(self.eval_equality(left, right, op))
 
         if op in ("<", "<=", ">", ">="):
+            if self.in_contract and (isinstance(left, SymFloat) or isinstance(right, SymFloat)):
+                raise VerificationError(
+                    expr.span,
+                    expr_to_string(expr),
+                    "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)",
+                )
             lv, rv = self.scalar_value(left), self.scalar_value(right)
             if op == "<":
                 return SymBool(lv < rv)
@@ -1204,6 +1260,12 @@ class Verifier:
             if op == "*":
                 return SymFloat(left.value * right.value)
             if op == "/":
+                if self.check_obligations:
+                    self.prove_unsat(
+                        right.value == z3.RealVal("0.0"),
+                        expr.span,
+                        f"division by zero in {expr_to_string(expr)}",
+                    )
                 return SymFloat(left.value / right.value)
             raise AssertionError(op)
 
@@ -1273,7 +1335,7 @@ class Verifier:
 
         requires = [c for c in decl.contracts if c.kind == "requires"]
         if requires and self.check_obligations:
-            translated = self.translate_contracts(decl, requires, param_syms, None)
+            translated = self.translate_contracts(decl, requires, param_syms, None, check_safety=False)
             description = f"{expr.name} requires " + " && ".join(
                 expr_to_string(clause.expr) for clause in requires
             )
@@ -1337,16 +1399,31 @@ class Verifier:
         result_sym = self.next_fresh_sym(decl.return_type, expr.name)
         ensures = [c for c in decl.contracts if c.kind == "ensures"]
         if ensures:
-            for condition in self.translate_contracts(decl, ensures, param_syms, result_sym):
+            for condition in self.translate_contracts(decl, ensures, param_syms, result_sym, check_safety=False):
                 self.add_fact(condition)
         return result_sym
 
 
-def verify(program: Program, timeout_ms: int = 5000, dual_solver: bool = False) -> None:
-    Verifier(program, timeout_ms=timeout_ms, dual_solver=dual_solver).verify_program()
+def verify(
+    program: Program,
+    timeout_ms: int = 5000,
+    dual_solver: bool = False,
+    allow_tool_overrides: bool = False,
+) -> None:
+    Verifier(
+        program,
+        timeout_ms=timeout_ms,
+        dual_solver=dual_solver,
+        allow_tool_overrides=allow_tool_overrides,
+    ).verify_program()
 
 
-def verify_file(path: str | Path, timeout_ms: int = 5000, dual_solver: bool = False) -> None:
+def verify_file(
+    path: str | Path,
+    timeout_ms: int = 5000,
+    dual_solver: bool = False,
+    allow_tool_overrides: bool = False,
+) -> None:
     program = parse_file(path)
     typecheck(program)
-    verify(program, timeout_ms=timeout_ms, dual_solver=dual_solver)
+    verify(program, timeout_ms=timeout_ms, dual_solver=dual_solver, allow_tool_overrides=allow_tool_overrides)

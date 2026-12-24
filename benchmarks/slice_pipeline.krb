@@ -1,0 +1,75 @@
+struct BenchResult {
+    checksum int
+    final_sum int
+}
+
+fn transform_pass(n int, rounds int) BenchResult
+    requires n > 0 && n <= 100000
+    requires rounds >= 0 && rounds <= 10000
+    ensures result.checksum >= 0 && result.checksum < 1000003
+    ensures result.final_sum >= 0 && result.final_sum < 1000003
+{
+    let mut m = slice_zeros_int(n)
+    let mut ii = 0
+    while ii < n
+        invariant ii >= 0 && ii <= n && m.len == n
+        decreases n - ii
+    {
+        m[ii] = (ii * 17 + 3) % 1000003
+        ii = ii + 1
+    }
+    let mut acc = 0
+    let mut r = 0
+    while r < rounds
+        invariant r >= 0 && r <= rounds && m.len == n
+        invariant acc >= 0 && acc < 1000003
+        decreases rounds - r
+    {
+        let mut i = 0
+        while i < n
+            invariant i >= 0 && i <= n && m.len == n
+            invariant acc >= 0 && acc < 1000003
+            decreases n - i
+        {
+            let raw = m[i]
+            let mut v = 0
+            if raw >= 0 && raw < 1000003 {
+                v = raw
+            }
+            let mut next = v + acc + 1
+            if next >= 1000003 {
+                next = next - 1000003
+            }
+            m[i] = next
+            acc = next
+            i = i + 1
+        }
+        r = r + 1
+    }
+    let mut total = 0
+    let mut j = 0
+    while j < n
+        invariant j >= 0 && j <= n && m.len == n
+        invariant total >= 0 && total < 1000003
+        decreases n - j
+    {
+        let raw = m[j]
+        let mut v = 0
+        if raw >= 0 && raw < 1000003 {
+            v = raw
+        }
+        total = total + v
+        if total >= 1000003 {
+            total = total - 1000003
+        }
+        j = j + 1
+    }
+    return BenchResult { checksum: acc, final_sum: total }
+}
+
+fn main() int {
+    let res = transform_pass(50000, 800)
+    print(str_concat("checksum=", str_concat(int_to_str(res.checksum), "\n")))
+    print(str_concat("final_sum=", str_concat(int_to_str(res.final_sum), "\n")))
+    return 0
+}

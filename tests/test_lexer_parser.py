@@ -154,14 +154,14 @@ def test_lexer_float_requires_digit_after_dot():
 )
 def test_lexer_rejects_invalid_input(source):
     with pytest.raises(LexError) as excinfo:
-        tokenize(source, filename="bad.kerb")
-    assert "bad.kerb:" in str(excinfo.value)
+        tokenize(source, filename="bad.krb")
+    assert "bad.krb:" in str(excinfo.value)
 
 
 def test_lexer_error_reports_exact_position():
     with pytest.raises(LexError) as excinfo:
-        tokenize("fn f() int {\n  @\n}", filename="pos.kerb")
-    assert str(excinfo.value).startswith("pos.kerb:2:3: error:")
+        tokenize("fn f() int {\n  @\n}", filename="pos.krb")
+    assert str(excinfo.value).startswith("pos.krb:2:3: error:")
     assert excinfo.value.span.line == 2
     assert excinfo.value.span.col == 3
 
@@ -281,9 +281,9 @@ def test_parser_int64_literal_bounds():
         "fn f() int { return 99999999999999999999999 }",
     ):
         with pytest.raises(ParseError) as excinfo:
-            parse(source, filename="bounds.kerb")
+            parse(source, filename="bounds.krb")
         assert "out of range" in str(excinfo.value)
-        assert str(excinfo.value).startswith("bounds.kerb:")
+        assert str(excinfo.value).startswith("bounds.krb:")
 
 
 # Parser: declarations, types, contracts
@@ -292,14 +292,14 @@ def test_parser_int64_literal_bounds():
 def test_parser_function_params_return_type_and_spans():
     function = first_function(
         "fn add(a int, b int) int\n    requires a >= 0\n    ensures result >= a\n{\n    return a + b\n}\n",
-        filename="add.kerb",
+        filename="add.krb",
     )
     assert function.name == "add"
     assert [p.name for p in function.params] == ["a", "b"]
     assert all(isinstance(p.type, ScalarType) and p.type.name == "int" for p in function.params)
     assert isinstance(function.return_type, ScalarType)
     assert function.return_type.name == "int"
-    assert function.span.file == "add.kerb"
+    assert function.span.file == "add.krb"
     assert (function.span.line, function.span.col) == (1, 1)
     assert function.params[1].span.col == 15
     assert [c.kind for c in function.contracts] == ["requires", "ensures"]
@@ -465,9 +465,9 @@ def test_parser_match_ok_err_arms():
 @pytest.mark.parametrize(
     "path,expected_functions",
     [
-        ("linear_layer.kerb", ["linear_relu"]),
-        ("broken_shape.kerb", ["broken_linear"]),
-        ("safe_file_tool.kerb", ["write_generated_code", "main"]),
+        ("linear_layer.krb", ["linear_relu"]),
+        ("broken_shape.krb", ["broken_linear"]),
+        ("safe_file_tool.krb", ["write_generated_code", "main"]),
     ],
 )
 def test_reference_examples_parse(path, expected_functions):
@@ -479,7 +479,7 @@ def test_reference_examples_parse(path, expected_functions):
 
 
 def test_linear_layer_example_structure():
-    program = parse_file(EXAMPLES / "linear_layer.kerb")
+    program = parse_file(EXAMPLES / "linear_layer.krb")
     function = program.functions[0]
     assert [p.name for p in function.params] == ["x", "w", "offset", "out_dim"]
     assert isinstance(function.params[0].type, TensorType)
@@ -501,7 +501,7 @@ def test_linear_layer_example_structure():
 
 
 def test_safe_file_tool_example_structure():
-    program = parse_file(EXAMPLES / "safe_file_tool.kerb")
+    program = parse_file(EXAMPLES / "safe_file_tool.krb")
     writer, main = program.functions
     assert isinstance(writer.return_type, ToolResultType)
     assert [c.kind for c in writer.contracts] == ["requires", "requires", "requires"]
@@ -574,31 +574,31 @@ def test_ast_node_types_are_tuples_for_collections():
 )
 def test_parser_rejects_malformed_programs(source):
     with pytest.raises((ParseError, LexError)) as excinfo:
-        parse(source, filename="bad.kerb")
+        parse(source, filename="bad.krb")
     message = str(excinfo.value)
-    assert message.startswith("bad.kerb:")
+    assert message.startswith("bad.krb:")
     assert ": error:" in message
 
 
 def test_parser_error_message_names_expected_token():
     with pytest.raises(ParseError) as excinfo:
-        parse("fn f(a int b int) int { return 0 }", filename="err.kerb")
+        parse("fn f(a int b int) int { return 0 }", filename="err.krb")
     assert "expected ')'" in str(excinfo.value)
 
     with pytest.raises(ParseError) as excinfo:
-        parse("fn f() int { let x 1 }", filename="err.kerb")
+        parse("fn f() int { let x 1 }", filename="err.krb")
     assert "expected '='" in str(excinfo.value)
 
     with pytest.raises(ParseError) as excinfo:
-        parse("fn f() int { return 0", filename="err.kerb")
+        parse("fn f() int { return 0", filename="err.krb")
     assert "expected statement or '}'" in str(excinfo.value)
 
 
 def test_parser_error_position_is_exact_for_bad_field():
     source = "fn f(x int) int {\n    return x.123\n}"
     with pytest.raises(ParseError) as excinfo:
-        parse(source, filename="field.kerb")
-    assert str(excinfo.value).startswith("field.kerb:2:14: error:")
+        parse(source, filename="field.krb")
+    assert str(excinfo.value).startswith("field.krb:2:14: error:")
     assert "expected field name" in str(excinfo.value)
 
 
@@ -658,7 +658,7 @@ def test_parser_rejects_while_missing_invariant_or_decreases():
 
 
 def test_parses_v12_examples():
-    for name in ("multi_layer_mlp.kerb", "retry_agent.kerb"):
+    for name in ("multi_layer_mlp.krb", "retry_agent.krb"):
         program = parse_file(EXAMPLES / name)
         assert len(program.functions) >= 2
 
@@ -698,7 +698,7 @@ def test_parse_struct_slice_and_mutations():
 
 
 def test_parses_v13_examples():
-    for name in ("verified_ledger.kerb", "kv_cache_step.kerb"):
+    for name in ("verified_ledger.krb", "kv_cache_step.krb"):
         program = parse_file(EXAMPLES / name)
         assert len(program.structs) >= 1
         assert len(program.functions) >= 2
@@ -708,14 +708,14 @@ def test_parses_v13_examples():
 
 
 def test_parse_imports_and_diamond_dedup(tmp_path):
-    shared = tmp_path / "shared.kerb"
+    shared = tmp_path / "shared.krb"
     shared.write_text("struct Box { v int }\nfn id_box(b Box) Box { return b }\n", encoding="utf-8")
-    mod_a = tmp_path / "a.kerb"
-    mod_a.write_text('import "shared.kerb"\nfn from_a(b Box) int { return b.v }\nfn main() int { return 99 }\n', encoding="utf-8")
-    mod_b = tmp_path / "b.kerb"
-    mod_b.write_text('import "shared.kerb"\nfn from_b(b Box) int { return b.v }\n', encoding="utf-8")
-    entry = tmp_path / "entry.kerb"
-    entry.write_text('import "a.kerb"\nimport "b.kerb"\nfn main() int { return from_a(id_box(Box { v: 1 })) }\n', encoding="utf-8")
+    mod_a = tmp_path / "a.krb"
+    mod_a.write_text('import "shared.krb"\nfn from_a(b Box) int { return b.v }\nfn main() int { return 99 }\n', encoding="utf-8")
+    mod_b = tmp_path / "b.krb"
+    mod_b.write_text('import "shared.krb"\nfn from_b(b Box) int { return b.v }\n', encoding="utf-8")
+    entry = tmp_path / "entry.krb"
+    entry.write_text('import "a.krb"\nimport "b.krb"\nfn main() int { return from_a(id_box(Box { v: 1 })) }\n', encoding="utf-8")
 
     program = parse_file(entry)
     assert len(program.imports) == 2
@@ -723,33 +723,33 @@ def test_parse_imports_and_diamond_dedup(tmp_path):
     assert [s.name for s in program.structs] == ["Box"]
     assert [f.name for f in program.functions] == ["id_box", "from_a", "from_b", "main"]
 
-    cli_prog = parse_file(EXAMPLES / "cli_tool.kerb")
+    cli_prog = parse_file(EXAMPLES / "cli_tool.krb")
     assert len(cli_prog.imports) == 1
     assert any(f.name == "clamp_int" for f in cli_prog.functions)
 
 
 def test_parse_file_rejects_missing_circular_and_duplicate_imports(tmp_path):
-    missing = tmp_path / "missing_entry.kerb"
-    missing.write_text('import "nope.kerb"\nfn main() int { return 0 }\n', encoding="utf-8")
+    missing = tmp_path / "missing_entry.krb"
+    missing.write_text('import "nope.krb"\nfn main() int { return 0 }\n', encoding="utf-8")
     with pytest.raises(ParseError) as exc1:
         parse_file(missing)
     assert "imported file not found" in str(exc1.value)
 
-    cyc_a = tmp_path / "cyc_a.kerb"
-    cyc_b = tmp_path / "cyc_b.kerb"
-    cyc_a.write_text('import "cyc_b.kerb"\nfn fa() int { return 0 }\n', encoding="utf-8")
-    cyc_b.write_text('import "cyc_a.kerb"\nfn fb() int { return 0 }\n', encoding="utf-8")
+    cyc_a = tmp_path / "cyc_a.krb"
+    cyc_b = tmp_path / "cyc_b.krb"
+    cyc_a.write_text('import "cyc_b.krb"\nfn fa() int { return 0 }\n', encoding="utf-8")
+    cyc_b.write_text('import "cyc_a.krb"\nfn fb() int { return 0 }\n', encoding="utf-8")
     with pytest.raises(ParseError) as exc2:
         parse_file(cyc_a)
     assert "circular import detected" in str(exc2.value)
-    assert "cyc_a.kerb" in str(exc2.value) and "cyc_b.kerb" in str(exc2.value)
+    assert "cyc_a.krb" in str(exc2.value) and "cyc_b.krb" in str(exc2.value)
 
-    dup1 = tmp_path / "dup1.kerb"
-    dup2 = tmp_path / "dup2.kerb"
-    dup_entry = tmp_path / "dup_entry.kerb"
+    dup1 = tmp_path / "dup1.krb"
+    dup2 = tmp_path / "dup2.krb"
+    dup_entry = tmp_path / "dup_entry.krb"
     dup1.write_text("fn clash() int { return 1 }\n", encoding="utf-8")
     dup2.write_text("fn clash() int { return 2 }\n", encoding="utf-8")
-    dup_entry.write_text('import "dup1.kerb"\nimport "dup2.kerb"\nfn main() int { return 0 }\n', encoding="utf-8")
+    dup_entry.write_text('import "dup1.krb"\nimport "dup2.krb"\nfn main() int { return 0 }\n', encoding="utf-8")
     with pytest.raises(ParseError) as exc3:
         parse_file(dup_entry)
     assert "duplicate function 'clash'" in str(exc3.value)

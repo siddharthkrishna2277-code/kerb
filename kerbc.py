@@ -13,7 +13,7 @@ from src.parser import ParseError, parse_file
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 _PIPELINE_ERRORS = (LexError, ParseError, TypeCheckError, VerificationError, OSError)
 
@@ -41,6 +41,23 @@ def _normalize(value):
 
 
 def _check_freeze(ref_program, program) -> None:
+    target_structs = {s.name: s for s in program.structs}
+    for ref_struct in ref_program.structs:
+        t_struct = target_structs.get(ref_struct.name)
+        if t_struct is None:
+            raise FreezeContractsError(
+                ref_struct.name,
+                f"struct {ref_struct.name} missing",
+                f"contract freeze violation: struct '{ref_struct.name}' from the reference file is missing",
+            )
+        ref_fields = [(f.name, _normalize(f.type)) for f in ref_struct.fields]
+        t_fields = [(f.name, _normalize(f.type)) for f in t_struct.fields]
+        if ref_fields != t_fields:
+            raise FreezeContractsError(
+                ref_struct.name,
+                f"struct {ref_struct.name} modified",
+                f"contract freeze violation: struct '{ref_struct.name}' fields were modified",
+            )
     by_name = {function.name: function for function in program.functions}
     for ref_function in ref_program.functions:
         target = by_name.get(ref_function.name)
@@ -72,12 +89,12 @@ def _check_freeze(ref_program, program) -> None:
                 )
 
 
-def _load_verified(path, freeze_ref=None, dual_solver: bool = False):
+def _load_verified(path, freeze_ref=None, dual_solver: bool = False, allow_tool_overrides: bool = False):
     program = parse_file(path)
     if freeze_ref is not None:
         _check_freeze(parse_file(freeze_ref), program)
     typecheck(program)
-    verify(program, dual_solver=dual_solver)
+    verify(program, dual_solver=dual_solver, allow_tool_overrides=allow_tool_overrides)
     return program
 
 
@@ -173,8 +190,9 @@ def _report_failure(args, file, error) -> int:
 
 def cmd_check(args) -> int:
     dual = getattr(args, "dual_solver", False)
+    allow_ov = getattr(args, "allow_tool_overrides", False)
     try:
-        _load_verified(args.file, args.freeze_contracts, dual_solver=dual)
+        _load_verified(args.file, args.freeze_contracts, dual_solver=dual, allow_tool_overrides=allow_ov)
     except _PIPELINE_ERRORS + (FreezeContractsError,) as error:
         return _report_failure(args, args.file, error)
     if args.json:
@@ -186,8 +204,9 @@ def cmd_check(args) -> int:
 
 def cmd_build(args) -> int:
     dual = getattr(args, "dual_solver", False)
+    allow_ov = getattr(args, "allow_tool_overrides", False)
     try:
-        program = _load_verified(args.file, args.freeze_contracts, dual_solver=dual)
+        program = _load_verified(args.file, args.freeze_contracts, dual_solver=dual, allow_tool_overrides=allow_ov)
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(program, tentative)
@@ -206,14 +225,15 @@ def cmd_build(args) -> int:
 
 def cmd_run(args) -> int:
     dual = getattr(args, "dual_solver", False)
+    allow_ov = getattr(args, "allow_tool_overrides", False)
     try:
-        program = _load_verified(args.file, dual_solver=dual)
+        program = _load_verified(args.file, args.freeze_contracts, dual_solver=dual, allow_tool_overrides=allow_ov)
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(program, tentative)
             result = subprocess.run([str(tentative)])
             return result.returncode
-    except _pipeline_errors() as error:
+    except _pipeline_errors() + (FreezeContractsError,) as error:
         print(error, file=sys.stderr)
         return 1
 
@@ -223,10 +243,11 @@ def main(argv=None) -> int:
     parser.add_argument("--version", action="version", version=f"kerbc {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    check_parser = subparsers.add_parser("check", help="parse, typecheck, and Z3-verify a .kerb file")
+    check_parser = subparsers.add_parser("check", help="parse, typecheck, and Z3-verify a .krb file")
     check_parser.add_argument("file")
     check_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
     check_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
+    check_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     check_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     check_parser.set_defaults(func=cmd_check)
 
@@ -237,12 +258,15 @@ def main(argv=None) -> int:
     build_parser.add_argument("-o", "--output", required=True)
     build_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
     build_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
+    build_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     build_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     build_parser.set_defaults(func=cmd_build)
 
     run_parser = subparsers.add_parser("run", help="build (Stages 1-6) and execute the verified binary")
     run_parser.add_argument("file")
     run_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
+    run_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
+    run_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     run_parser.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)

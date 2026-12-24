@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.0 Language Specification
+# Kerb (`.krb`) — v1.0 Language Specification
 
 ## 1. Overview
 
@@ -12,7 +12,7 @@ Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`par
 
 ### 2.1 File Format & Comments
 
-* **Extension:** `.kerb` (UTF-8 encoded).
+* **Extension:** `.krb` (UTF-8 encoded).
 * **Line Comments:** `// ...` until newline. (No block comments in v1.0 to keep lexing unambiguous.)
 * **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required.
 
@@ -228,7 +228,7 @@ fn print(msg str) int
 
 ## 7. Reference Examples
 
-### 7.1 Verified AI Linear Layer (`examples/linear_layer.kerb`)
+### 7.1 Verified AI Linear Layer (`examples/linear_layer.krb`)
 
 ```go
 fn linear_relu(
@@ -248,7 +248,7 @@ fn linear_relu(
 }
 ```
 
-### 7.2 Failing Shape Proof (`examples/broken_shape.kerb`)
+### 7.2 Failing Shape Proof (`examples/broken_shape.krb`)
 
 ```go
 fn broken_linear(
@@ -270,7 +270,7 @@ fn broken_linear(
 **Expected `kerbc` Output:**
 
 ```text
-[VERIFY FAILED] examples/broken_shape.kerb:12 in broken_linear
+[VERIFY FAILED] examples/broken_shape.krb:12 in broken_linear
   Violated contract: matmul requires a.cols == b.rows
   Counter-example:
     x.cols  = 4
@@ -278,7 +278,7 @@ fn broken_linear(
 Build aborted at Stage 3 (Z3). No C generated. No binary emitted.
 ```
 
-### 7.3 Verified AI Agent File Tool (`examples/safe_file_tool.kerb`)
+### 7.3 Verified AI Agent File Tool (`examples/safe_file_tool.krb`)
 
 ```go
 fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>

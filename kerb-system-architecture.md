@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — System Architecture
+# Kerb (`.krb`) — System Architecture
 
 ## 1. Executive Summary & Core Philosophy
 
@@ -40,11 +40,11 @@ Kerb is engineered to build and verify smoothly on modest local hardware without
 Compilation is strictly sequential and fail-fast. No C file is generated if Stages 1–3 fail, and no binary survives if Stage 5 or Stage 6 fails.
 
 ```text
-  [ .kerb Source ]
+  [ .krb Source ]
          │
          ▼
   Stage 1: Frontend (lexer.py -> parser.py -> ast_nodes.py)
-         │  Parses Go-lite .kerb syntax, requires/ensures contracts,
+         │  Parses Go-lite .krb syntax, requires/ensures contracts,
          │  and Tensor/Weights/ToolResult types into a typed AST
          ▼
   Stage 2: Type & Shape Checker (typecheck.py)
@@ -73,7 +73,7 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
 ### Stage 1: Frontend (`lexer.py`, `parser.py`, `ast_nodes.py`)
 
 * **Lexer:** Produces a flat stream of tokens with exact `(file, line, col)` source spans for precise error and counter-example reporting.
-* **Parser:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.kerb` syntax, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `ToolResult<T>`, immutable `let` bindings, `if`/`else` expressions, and `ToolResult<T>` matching.
+* **Parser:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.krb` syntax, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `ToolResult<T>`, immutable `let` bindings, `if`/`else` expressions, and `ToolResult<T>` matching.
 * **AST:** Immutable Python `@dataclass` nodes representing the complete program.
 
 ### Stage 2: Type & Shape Checker (`typecheck.py`)
@@ -173,7 +173,7 @@ kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
 ├── SPEC.md                   # Formal v1.0 language specification
 ├── ROADMAP.md                # Implementation roadmap
-├── kerbc.py                 # CLI driver: `kerbc build|check|run <file.kerb>`
+├── kerbc.py                 # CLI driver: `kerbc build|check|run <file.krb>`
 ├── src/
 │   ├── __init__.py
 │   ├── ast_nodes.py          # Immutable AST dataclasses
@@ -188,15 +188,15 @@ kerb/
 │   ├── kerb_kernels.h       # Handle structs & kernel declarations
 │   └── kerb_kernels.c       # Fixed ~500 LOC AVX2 tensor math, mmap, & OS I/O
 ├── examples/
-│   ├── linear_layer.kerb      # Verified AI linear layer + weight slicing
-│   ├── broken_shape.kerb      # Intentional shape bug caught by Z3
-│   └── safe_file_tool.kerb    # Verified AI coding-agent file writer
+│   ├── linear_layer.krb       # Verified AI linear layer + weight slicing
+│   ├── broken_shape.krb       # Intentional shape bug caught by Z3
+│   └── safe_file_tool.krb     # Verified AI coding-agent file writer
 └── tests/
     ├── test_lexer_parser.py
     ├── test_typecheck.py
     ├── test_verifier.py
     ├── test_kernels.c
-    └── test_e2e.py           # Full .kerb -> twice-verified ELF execution tests
+    └── test_e2e.py           # Full .krb -> twice-verified ELF execution tests
 ```
 
 ---

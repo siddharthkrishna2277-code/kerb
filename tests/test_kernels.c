@@ -210,7 +210,8 @@ static void test_sandbox_predicates(void) {
     nul_path.len = 3;
 
     CHECK(kerb_path_safe(cstr("workspace"), cstr("workspace/out.txt")));
-    CHECK(kerb_path_safe(cstr("workspace"), cstr("file.txt")));
+    CHECK(!kerb_path_safe(cstr("workspace"), cstr("file.txt")));
+    CHECK(!kerb_path_safe(cstr("/app/sandbox"), cstr("escape.txt")));
     CHECK(kerb_path_safe(cstr("/srv/ws"), cstr("/srv/ws/out.txt")));
     CHECK(kerb_path_safe(cstr("/srv/ws/"), cstr("/srv/ws/out.txt")));
     CHECK(kerb_path_safe(cstr("/"), cstr("/etc/hosts")));
@@ -226,15 +227,24 @@ static void test_sandbox_predicates(void) {
 
     CHECK(kerb_cmd_allowed(cstr("printf "), cstr("printf 'hi'")));
     CHECK(kerb_cmd_allowed(cstr("ls"), cstr("ls -la")));
+    CHECK(kerb_cmd_allowed(cstr("ls"), cstr("ls")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("lsblk")));
     CHECK(!kerb_cmd_allowed(cstr(""), cstr("ls")));
     CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("echo hi")));
     CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls; rm -rf /")));
     CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls && id")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls & id")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls > /tmp/x")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls < /tmp/x")));
     CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls || id")));
     CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls | cat")));
     CHECK(!kerb_cmd_allowed(cstr("echo "), cstr("echo `id`")));
     CHECK(!kerb_cmd_allowed(cstr("echo "), cstr("echo $(id)")));
+    CHECK(!kerb_cmd_allowed(cstr("echo "), cstr("echo $HOME")));
     CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf x\nid")));
+    CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf x\rid")));
+    CHECK(!kerb_cmd_allowed(cstr("echo "), cstr("echo (hi)")));
+    CHECK(kerb_getpid() > 0);
 }
 
 static void test_slices(void) {
@@ -261,8 +271,22 @@ static void test_slices(void) {
 
     KerbSlice empty = kerb_slice_zeros_int(0);
     CHECK(empty.id >= 0 && empty.len == 0);
-    KerbSlice bad = kerb_slice_zeros_int(-1);
-    CHECK(bad.id == -1 && bad.len == 0);
+    KerbSlice ci = kerb_slice_clone_i64(si);
+    CHECK(ci.id != si.id && ci.len == si.len && kerb_slice_get_int(ci, 2) == 42);
+    kerb_slice_set_int(ci, 2, 99);
+    CHECK(kerb_slice_get_int(si, 2) == 42 && kerb_slice_get_int(ci, 2) == 99);
+    KerbSlice cf = kerb_slice_clone_f32(sf);
+    kerb_slice_set_f32(cf, 1, 9.0f);
+    CHECK(close_to(kerb_slice_get_f32(sf, 1), 2.5f) && close_to(kerb_slice_get_f32(cf, 1), 9.0f));
+    KerbSlice cb = kerb_slice_clone_bool(sb);
+    kerb_slice_set_bool(cb, 0, false);
+    CHECK(kerb_slice_get_bool(sb, 0) && !kerb_slice_get_bool(cb, 0));
+    KerbSlice ss = kerb_slice_zeros_str(2);
+    kerb_slice_set_str(ss, 0, cstr("orig"));
+    KerbSlice cs = kerb_slice_clone_str(ss);
+    kerb_slice_set_str(cs, 0, cstr("copy"));
+    CHECK(memcmp(kerb_slice_get_str(ss, 0).data, "orig", 4) == 0);
+    CHECK(memcmp(kerb_slice_get_str(cs, 0).data, "copy", 4) == 0);
 }
 
 static void test_stdlib_v14(void) {

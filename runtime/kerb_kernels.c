@@ -4,7 +4,9 @@
 #include "kerb_kernels.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static void kerb_fatal(const char *msg) {
+    fprintf(stderr, "kerb runtime fatal: %s\n", msg);
+    abort();
+}
 
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
@@ -181,11 +188,15 @@ static KerbTensor kerb_view_tensor_dims(KerbWeights w, int64_t offset, int64_t r
         return kerb_invalid_tensor_dims(rank, dims);
     }
     entry = kerb_weights_entry(w);
+    const char *raw_ptr = (const char *)entry->map + offset;
+    if (((uintptr_t)raw_ptr % offsetof(struct { char c; float f; }, f)) != 0) {
+        kerb_fatal("unaligned f32 weight slice offset");
+    }
     for (i = 0; i < KERB_MAX_TENSORS; i++) {
         if (!kerb_tensor_table[i].in_use) {
             int64_t k;
             kerb_tensor_table[i].in_use = true;
-            kerb_tensor_table[i].data = (float *)((const char *)entry->map + offset);
+            kerb_tensor_table[i].data = (float *)raw_ptr;
             kerb_tensor_table[i].rank = rank;
             for (k = 0; k < 4; k++) {
                 kerb_tensor_table[i].dims[k] = k < rank ? dims[k] : 0;
@@ -759,47 +770,74 @@ static int kerb_has_dotdot_segment(KerbStr text) {
     return 0;
 }
 
+static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
+    char buf[PATH_MAX], base[PATH_MAX], tail[PATH_MAX];
+    size_t tail_len = 0, blen;
+    if (raw.data == NULL || raw.len <= 0 || memchr(raw.data, '\0', (size_t)raw.len) != NULL) return false;
+    if (raw.data[0] == '/') {
+        if ((size_t)raw.len >= sizeof(buf)) return false;
+        memcpy(buf, raw.data, (size_t)raw.len);
+        buf[raw.len] = '\0';
+    } else {
+        if (getcwd(buf, sizeof(buf)) == NULL) return false;
+        blen = strlen(buf);
+        if (blen + 1u + (size_t)raw.len >= sizeof(buf)) return false;
+        if (blen == 0 || buf[blen - 1] != '/') buf[blen++] = '/';
+        memcpy(buf + blen, raw.data, (size_t)raw.len);
+        buf[blen + (size_t)raw.len] = '\0';
+    }
+    tail[0] = '\0';
+    for (;;) {
+        if (realpath(buf, base) != NULL) break;
+        struct stat lst;
+        if (lstat(buf, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
+        char *slash = strrchr(buf, '/');
+        if (slash == NULL) return false;
+        size_t slen = strlen(slash + 1);
+        if (slen > 0 && strcmp(slash + 1, ".") != 0) {
+            if (strcmp(slash + 1, "..") == 0) return false;
+            if (slen + 1u + tail_len >= sizeof(tail)) return false;
+            memmove(tail + slen + (tail_len > 0 ? 1u : 0u), tail, tail_len + 1u);
+            memcpy(tail, slash + 1, slen);
+            if (tail_len > 0) tail[slen] = '/';
+            tail_len += slen + (tail_len > 0 ? 1u : 0u);
+        }
+        if (slash == buf) { buf[1] = '\0'; if (realpath(buf, base) == NULL) return false; break; }
+        *slash = '\0';
+    }
+    blen = strlen(base);
+    if (tail_len == 0) { if (blen >= PATH_MAX) return false; memcpy(out, base, blen + 1u); return true; }
+    bool need_sep = (blen == 0 || base[blen - 1] != '/');
+    if (blen + (need_sep ? 1u : 0u) + tail_len >= PATH_MAX) return false;
+    memcpy(out, base, blen);
+    if (need_sep) out[blen++] = '/';
+    memcpy(out + blen, tail, tail_len + 1u);
+    return true;
+}
+
 bool kerb_path_safe(KerbStr root, KerbStr target) {
-    if (root.data == NULL || target.data == NULL || root.len <= 0 || target.len <= 0) {
-        return false;
-    }
+    char rbuf[PATH_MAX], tbuf[PATH_MAX];
+    if (root.data == NULL || target.data == NULL || root.len <= 0 || target.len <= 0) return false;
     if (memchr(root.data, '\0', (size_t)root.len) != NULL ||
-        memchr(target.data, '\0', (size_t)target.len) != NULL) {
-        return false;
-    }
-    if (kerb_has_dotdot_segment(target)) {
-        return false;
-    }
-    if (target.data[0] != '/') {
-        return true;
-    }
-    if (target.len < root.len || memcmp(target.data, root.data, (size_t)root.len) != 0) {
-        return false;
-    }
-    if (root.data[root.len - 1] == '/') {
-        return true;
-    }
-    return target.len > root.len && target.data[root.len] == '/';
+        memchr(target.data, '\0', (size_t)target.len) != NULL) return false;
+    if (kerb_has_dotdot_segment(target)) return false;
+    if (!kerb_resolve_nearest(root, rbuf) || !kerb_resolve_nearest(target, tbuf)) return false;
+    size_t rlen = strlen(rbuf), tlen = strlen(tbuf);
+    if (rlen == 1 && rbuf[0] == '/') return tlen >= 1 && tbuf[0] == '/';
+    if (tlen < rlen || memcmp(tbuf, rbuf, rlen) != 0) return false;
+    return tlen == rlen || tbuf[rlen] == '/';
 }
 
 bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd) {
-    int64_t i;
-    if (prefix.data == NULL || cmd.data == NULL || prefix.len <= 0 ||
-        cmd.len < prefix.len) {
-        return false;
-    }
-    if (memcmp(cmd.data, prefix.data, (size_t)prefix.len) != 0) {
-        return false;
-    }
-    for (i = 0; i < cmd.len; i++) {
+    if (prefix.data == NULL || cmd.data == NULL || prefix.len <= 0 || cmd.len < prefix.len) return false;
+    if (memchr(prefix.data, '\0', (size_t)prefix.len) != NULL ||
+        memchr(cmd.data, '\0', (size_t)cmd.len) != NULL) return false;
+    if (memcmp(cmd.data, prefix.data, (size_t)prefix.len) != 0) return false;
+    if (prefix.data[prefix.len - 1] != ' ' && cmd.len > prefix.len && cmd.data[prefix.len] != ' ') return false;
+    for (int64_t i = 0; i < cmd.len; i++) {
         char ch = cmd.data[i];
-        if (ch == ';' || ch == '|' || ch == '`' || ch == '\n') {
-            return false;
-        }
-        if (ch == '&' && i + 1 < cmd.len && cmd.data[i + 1] == '&') {
-            return false;
-        }
-        if (ch == '$' && i + 1 < cmd.len && cmd.data[i + 1] == '(') {
+        if (ch == '&' || ch == '>' || ch == '<' || ch == '$' || ch == '`' ||
+            ch == ';' || ch == '|' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')') {
             return false;
         }
     }
@@ -807,48 +845,32 @@ bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd) {
 }
 
 int64_t kerb_print(KerbStr msg) {
-    if (msg.data != NULL && msg.len > 0) {
-        (void)fwrite(msg.data, 1, (size_t)msg.len, stdout);
-    }
+    if (msg.data != NULL && msg.len > 0) (void)fwrite(msg.data, 1, (size_t)msg.len, stdout);
     (void)fflush(stdout);
     return 0;
 }
 
 void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t count) {
-    (void)phase;
-    (void)loop_id;
-    (void)ptrs;
-    (void)count;
+    (void)phase; (void)loop_id; (void)ptrs; (void)count;
 }
 
-#define KERB_MAX_SLICES 65536
-
-typedef struct {
-    void *data;
-    int64_t len;
-    int64_t elem_size;
-} KerbSliceEntry;
-
+typedef struct { void *data; int64_t len; int64_t elem_size; } KerbSliceEntry;
 static KerbSliceEntry g_slices[KERB_MAX_SLICES];
+void *g_kerb_slice_ptrs[KERB_MAX_SLICES];
 static int64_t g_slice_count = 0;
 
 static KerbSlice kerb_slice_alloc_zeros(int64_t n, int64_t elem_size) {
-    KerbSlice bad = {-1, 0};
-    if (n < 0 || elem_size <= 0 || g_slice_count >= KERB_MAX_SLICES) {
-        return bad;
-    }
-    if ((uint64_t)n > SIZE_MAX / (size_t)elem_size) {
-        return bad;
-    }
+    if (n < 0 || elem_size <= 0) kerb_fatal("invalid slice allocation size");
+    if (g_slice_count >= KERB_MAX_SLICES) kerb_fatal("KERB_MAX_SLICES arena exhausted");
+    if ((uint64_t)n > SIZE_MAX / (size_t)elem_size) kerb_fatal("slice allocation size overflow");
     size_t count = n > 0 ? (size_t)n : 1;
     void *buf = calloc(count, (size_t)elem_size);
-    if (buf == NULL) {
-        return bad;
-    }
+    if (buf == NULL) kerb_fatal("slice allocation out of memory");
     int64_t id = g_slice_count++;
     g_slices[id].data = buf;
     g_slices[id].len = n;
     g_slices[id].elem_size = elem_size;
+    g_kerb_slice_ptrs[id] = buf;
     KerbSlice ok = {id, n};
     return ok;
 }
@@ -859,83 +881,69 @@ static bool kerb_slice_valid(KerbSlice s, int64_t idx, int64_t elem_size) {
            g_slices[s.id].data != NULL;
 }
 
-KerbSlice kerb_slice_zeros_int(int64_t n) {
-    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(int64_t));
+static KerbSlice kerb_slice_clone_raw(KerbSlice s, int64_t elem_size) {
+    if (s.id < 0 || s.id >= g_slice_count || g_slices[s.id].elem_size != elem_size ||
+        s.len < 0 || s.len > g_slices[s.id].len || g_slices[s.id].data == NULL) {
+        kerb_fatal("invalid slice handle in clone");
+    }
+    KerbSlice copy = kerb_slice_alloc_zeros(s.len, elem_size);
+    if (s.len > 0) memcpy(g_slices[copy.id].data, g_slices[s.id].data, (size_t)s.len * (size_t)elem_size);
+    return copy;
 }
 
-KerbSlice kerb_slice_zeros_f32(int64_t n) {
-    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(float));
-}
-
-KerbSlice kerb_slice_zeros_bool(int64_t n) {
-    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(bool));
-}
+KerbSlice kerb_slice_zeros_int(int64_t n) { return kerb_slice_alloc_zeros(n, (int64_t)sizeof(int64_t)); }
+KerbSlice kerb_slice_zeros_f32(int64_t n) { return kerb_slice_alloc_zeros(n, (int64_t)sizeof(float)); }
+KerbSlice kerb_slice_zeros_bool(int64_t n) { return kerb_slice_alloc_zeros(n, (int64_t)sizeof(bool)); }
+KerbSlice kerb_slice_clone_i64(KerbSlice s) { return kerb_slice_clone_raw(s, (int64_t)sizeof(int64_t)); }
+KerbSlice kerb_slice_clone_f32(KerbSlice s) { return kerb_slice_clone_raw(s, (int64_t)sizeof(float)); }
+KerbSlice kerb_slice_clone_bool(KerbSlice s) { return kerb_slice_clone_raw(s, (int64_t)sizeof(bool)); }
+KerbSlice kerb_slice_clone_str(KerbSlice s) { return kerb_slice_clone_raw(s, (int64_t)sizeof(KerbStr)); }
 
 int64_t kerb_slice_get_int(KerbSlice s, int64_t idx) {
-    return kerb_slice_valid(s, idx, (int64_t)sizeof(int64_t))
-        ? ((const int64_t *)g_slices[s.id].data)[idx] : 0;
+    return kerb_slice_valid(s, idx, (int64_t)sizeof(int64_t)) ? ((const int64_t *)g_slices[s.id].data)[idx] : 0;
 }
-
 void kerb_slice_set_int(KerbSlice s, int64_t idx, int64_t val) {
-    if (kerb_slice_valid(s, idx, (int64_t)sizeof(int64_t))) {
-        ((int64_t *)g_slices[s.id].data)[idx] = val;
-    }
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(int64_t))) ((int64_t *)g_slices[s.id].data)[idx] = val;
 }
-
 float kerb_slice_get_f32(KerbSlice s, int64_t idx) {
-    return kerb_slice_valid(s, idx, (int64_t)sizeof(float))
-        ? ((const float *)g_slices[s.id].data)[idx] : 0.0f;
+    return kerb_slice_valid(s, idx, (int64_t)sizeof(float)) ? ((const float *)g_slices[s.id].data)[idx] : 0.0f;
 }
-
 void kerb_slice_set_f32(KerbSlice s, int64_t idx, float val) {
-    if (kerb_slice_valid(s, idx, (int64_t)sizeof(float))) {
-        ((float *)g_slices[s.id].data)[idx] = val;
-    }
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(float))) ((float *)g_slices[s.id].data)[idx] = val;
 }
-
 bool kerb_slice_get_bool(KerbSlice s, int64_t idx) {
-    return kerb_slice_valid(s, idx, (int64_t)sizeof(bool))
-        ? ((const bool *)g_slices[s.id].data)[idx] : false;
+    return kerb_slice_valid(s, idx, (int64_t)sizeof(bool)) ? ((const bool *)g_slices[s.id].data)[idx] : false;
 }
-
 void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val) {
-    if (kerb_slice_valid(s, idx, (int64_t)sizeof(bool))) {
-        ((bool *)g_slices[s.id].data)[idx] = val;
-    }
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(bool))) ((bool *)g_slices[s.id].data)[idx] = val;
 }
 
 KerbSlice kerb_slice_zeros_str(int64_t n) {
-    return kerb_slice_alloc_zeros(n, (int64_t)sizeof(KerbStr));
+    KerbSlice s = kerb_slice_alloc_zeros(n, (int64_t)sizeof(KerbStr));
+    if (n > 0) {
+        KerbStr *dst = (KerbStr *)g_slices[s.id].data;
+        KerbStr empty = kerb_str_literal("");
+        for (int64_t i = 0; i < n; i++) dst[i] = empty;
+    }
+    return s;
 }
 
 KerbStr kerb_slice_get_str(KerbSlice s, int64_t idx) {
     if (kerb_slice_valid(s, idx, (int64_t)sizeof(KerbStr))) {
         KerbStr val = ((const KerbStr *)g_slices[s.id].data)[idx];
-        if (val.data != NULL && val.len >= 0) {
-            return val;
-        }
+        if (val.data != NULL && val.len >= 0) return val;
     }
     return kerb_str_literal("");
 }
-
 void kerb_slice_set_str(KerbSlice s, int64_t idx, KerbStr val) {
-    if (kerb_slice_valid(s, idx, (int64_t)sizeof(KerbStr))) {
-        ((KerbStr *)g_slices[s.id].data)[idx] = val;
-    }
+    if (kerb_slice_valid(s, idx, (int64_t)sizeof(KerbStr))) ((KerbStr *)g_slices[s.id].data)[idx] = val;
 }
 
 static int g_argc = 0;
 static char **g_argv = NULL;
 
-void kerb_init_args(int argc, char **argv) {
-    g_argc = argc > 0 ? argc : 0;
-    g_argv = argv;
-}
-
-int64_t kerb_arg_count(void) {
-    return (int64_t)g_argc;
-}
-
+void kerb_init_args(int argc, char **argv) { g_argc = argc > 0 ? argc : 0; g_argv = argv; }
+int64_t kerb_arg_count(void) { return (int64_t)g_argc; }
 KerbStr kerb_arg_at(int64_t i) {
     if (i >= 0 && i < (int64_t)g_argc && g_argv != NULL && g_argv[i] != NULL) {
         KerbStr s = {g_argv[i], (int64_t)strlen(g_argv[i])};
@@ -949,48 +957,29 @@ static char *g_strings[KERB_MAX_STRINGS];
 static int64_t g_string_count = 0;
 
 static KerbStr kerb_intern_owned(char *buf, int64_t len) {
-    if (buf == NULL || g_string_count >= KERB_MAX_STRINGS) {
-        free(buf);
-        return kerb_str_literal("");
-    }
+    if (buf == NULL) kerb_fatal("string allocation out of memory");
+    if (g_string_count >= KERB_MAX_STRINGS) { free(buf); kerb_fatal("KERB_MAX_STRINGS arena exhausted"); }
     g_strings[g_string_count++] = buf;
     KerbStr s = {buf, len};
     return s;
 }
 
 KerbStr kerb_str_concat(KerbStr a, KerbStr b) {
-    char *buf;
-    if (a.len < 0 || b.len < 0 || (uint64_t)a.len > SIZE_MAX - (size_t)b.len - 1) {
-        return kerb_str_literal("");
-    }
-    if ((a.len > 0 && a.data == NULL) || (b.len > 0 && b.data == NULL)) {
-        return kerb_str_literal("");
-    }
-    buf = (char *)malloc((size_t)(a.len + b.len) + 1);
-    if (buf == NULL) {
-        return kerb_str_literal("");
-    }
-    if (a.len > 0) {
-        memcpy(buf, a.data, (size_t)a.len);
-    }
-    if (b.len > 0) {
-        memcpy(buf + a.len, b.data, (size_t)b.len);
-    }
+    if (a.len < 0 || b.len < 0 || (uint64_t)a.len > SIZE_MAX - (size_t)b.len - 1) kerb_fatal("str_concat length overflow");
+    if ((a.len > 0 && a.data == NULL) || (b.len > 0 && b.data == NULL)) kerb_fatal("str_concat null data");
+    char *buf = (char *)malloc((size_t)(a.len + b.len) + 1);
+    if (buf == NULL) kerb_fatal("str_concat out of memory");
+    if (a.len > 0) memcpy(buf, a.data, (size_t)a.len);
+    if (b.len > 0) memcpy(buf + a.len, b.data, (size_t)b.len);
     buf[a.len + b.len] = '\0';
     return kerb_intern_owned(buf, a.len + b.len);
 }
 
 KerbStr kerb_int_to_str(int64_t n) {
     char *buf = (char *)malloc(32);
-    int written;
-    if (buf == NULL) {
-        return kerb_str_literal("0");
-    }
-    written = snprintf(buf, 32, "%lld", (long long)n);
-    if (written <= 0 || written >= 32) {
-        free(buf);
-        return kerb_str_literal("0");
-    }
+    if (buf == NULL) kerb_fatal("int_to_str out of memory");
+    int written = snprintf(buf, 32, "%lld", (long long)n);
+    if (written <= 0 || written >= 32) { free(buf); kerb_fatal("int_to_str format failed"); }
     return kerb_intern_owned(buf, (int64_t)written);
 }
 
@@ -1050,3 +1039,5 @@ int64_t kerb_exec_cmd_status(KerbStr cmd) {
     }
     return -1;
 }
+
+int64_t kerb_getpid(void) { return (int64_t)getpid(); }

@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — System Architecture
+# Kerb (`.krb`) — System Architecture
 
 ## 1. Executive Summary & Core Philosophy
 
@@ -7,7 +7,7 @@
 1. **Verified General-Purpose Software:** User-defined `struct`s, Z3-verified bounds-checked `Slice<T>`, `while` loops with mandatory `invariant` and `decreases`, and strict `int64_t` overflow safety for reliable systems and application logic.
 2. **AI Model Execution & Developer Agents:** Native `Tensor` and `Weights` primitives for inference, plus contract-verified filesystem, process, and sandbox primitives (`path_safe`, `cmd_allowed`) for coding agents.
 
-Kerb enforces a strict **verify-before-build** invariant: **no executable survives unless (a) all functional contracts, tensor dimensions, and memory/weight bounds are mathematically proven by Z3 at source level *before* any C code is generated, (b) the generated C99 compiles cleanly with `gcc`/`clang`, and (c) the actual x86-64 ELF binary is loaded into `angr` and symbolically confirmed to still obey those contracts with no reachable crash or invalid path. Any failure deletes the binary and aborts the build.**
+Kerb enforces a strict **verify-before-build** invariant: **no executable survives unless (a) all functional contracts, tensor dimensions, and memory/weight bounds are mathematically proven by Z3 at source level *before* any C code is generated, (b) the generated C99 compiles cleanly with system `cc` (tested with GCC 13.3.0; `clang` untested), and (c) the actual x86-64 ELF binary is loaded into `angr` and symbolically confirmed (with a SHA-256 + function-count handshake and strict rejection of unexpected `unconstrained`/`deadended` paths) to still obey those contracts. Any failure deletes the binary and aborts the build.**
 
 ### Core Design Pillars
 
@@ -26,7 +26,7 @@ Kerb is engineered to build and verify smoothly on modest local hardware without
 | Component | Specification / Tool | License | Role | Peak RAM Budget |
 | :--- | :--- | :--- | :--- | :--- |
 | **Host Hardware** | Intel Core i5-8250U (x86-64, AVX2), 12 GB RAM | — | Local development & compilation target | < 2.0 GB total |
-| **Native Compiler (`kerbc`)** | Self-hosted `compiler/*.kerb` (`build/kerbc-stage2`, MIT) + Python bootstrap `kerbc.py` | MIT (Kerb's own code) | Multi-file parser, type/shape checker, SMT-LIB2 emitter, C99 codegen, build driver | ~50–120 MB |
+| **Native Compiler (`kerbc`)** | Self-hosted `compiler/*.krb` (`build/kerbc-stage2`, MIT) + Python bootstrap `kerbc.py` | MIT (Kerb's own code) | Multi-file parser, type/shape checker, SMT-LIB2 emitter, C99 codegen, build driver | ~50–120 MB |
 | **SMT Verifier** | Native `z3` CLI + optional `cvc5` CLI (`--dual-solver`, plus `z3-solver` for Python bootstrap) | MIT / GPL-3.0 (`cvc5`) | Proves contracts, tensor shapes, weight bounds, and `int64_t` overflow safety at source level (`z3` + `cvc5` consensus in `--dual-solver`) | ~100–500 MB |
 | **Native Compiler** | `gcc` / `clang` (system `cc`) | System compiler (not redistributed) | Compiles `kerb_kernels.c` (`-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c`) + generated C99 (`-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`) and links with `-fopenmp -lm` into a standalone x86-64 ELF | ~50–150 MB |
 | **Binary Verifier** | External `angr` (`src/verify_binary.py`, `pip install angr`) | BSD-2-Clause | Symbolically executes the compiled ELF; confirms machine code obeys contracts | ~200 MB–1.0 GB |
@@ -40,11 +40,11 @@ Kerb is engineered to build and verify smoothly on modest local hardware without
 Compilation is strictly sequential and fail-fast. No C file is generated if Stages 1–3 fail, and no binary survives if Stage 5 or Stage 6 fails.
 
 ```text
-  [ .kerb Source ]
+  [ .krb Source ]
          │
          ▼
   Stage 1: Frontend (lexer.py -> parser.py -> ast_nodes.py)
-         │  Parses Go-lite .kerb syntax, requires/ensures contracts,
+         │  Parses Go-lite .krb syntax, requires/ensures contracts,
          │  and Tensor/Weights/ToolResult types into a typed AST
          ▼
   Stage 2: Type & Shape Checker (typecheck.py)
@@ -75,7 +75,7 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
 ### Stage 1: Frontend (`lexer.py`, `parser.py`, `ast_nodes.py`)
 
 * **Lexer:** Produces a flat stream of tokens with exact `(file, line, col)` source spans for precise error and counter-example reporting.
-* **Parser & Module Loader:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.kerb` syntax, `import "..."` declarations, `struct` definitions, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `Slice<T>`, `ToolResult<T>`, `let`/`let mut` bindings, assignments, `if`/`else`, `while ... invariant ... decreases ...` loops, and `ToolResult<T>` matching. The loader resolves relative imports against each importing file's directory, deduplicates canonical paths, rejects missing or circular imports at Stage 1, and flattens imported `struct`/`fn` declarations (keeping only the entry file's `main`).
+* **Parser & Module Loader:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.krb` syntax (accepting `.kerb` as a legacy CLI alias), `import "..."` declarations, `struct` definitions, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `Slice<T>`, `ToolResult<T>`, `let`/`let mut` bindings, assignments, `if`/`else`, `while ... invariant ... decreases ...` loops, and `ToolResult<T>` matching. The loader resolves relative imports against each importing file's directory, deduplicates canonical paths, rejects missing or circular imports at Stage 1, and flattens imported `struct`/`fn` declarations (keeping only the entry file's `main`).
 * **AST:** Immutable Python `@dataclass` nodes representing the complete program.
 
 ### Stage 2: Type & Shape Checker (`typecheck.py`)
@@ -83,7 +83,7 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
 * **Symbol Resolution:** Resolves all local bindings, function signatures, and built-in primitives. Tracks `mutable: bool` per binding so only `let mut` locals may be reassigned (`parameters`, plain `let`, and `match` arm bindings are immutable).
 * **Static Type Checking:** Enforces exact type equality (`int`, `f32`, `bool`, `str`, `Weights`, `Tensor<DType, [D...]>`, `ToolResult<T>`); no implicit coercion. Enforces `bool` `while` conditions, pure `bool` `invariant`s, and pure `int` `decreases` clauses, and does not assume `while` bodies always execute when checking exhaustive returns.
 * **Symbolic Dimension Extraction:** Extracts symbolic dimension variables (e.g., `M`, `K`, `N`) and literal dimension expressions from function signatures and registers them as positive integer constraints (`M > 0`, `K > 0`, `N > 0`) for Stage 3.
-* **Tensor Shape Split:** Stage 2 validates only the tensor `DType` (`f32`/`i8`/`q4`) and that tensors are exactly 2D. All dimension equalities and shape compatibility (e.g., `a.cols == b.rows` for `matmul`) are proven in Stage 3 by Z3 — which is why `examples/broken_shape.kerb` passes Stage 2 and aborts at Stage 3.
+* **Tensor Shape Split:** Stage 2 validates only the tensor `DType` (`f32`, `q4`, or type-level-only `i8` — runtime compute kernels currently execute `f32` only) and that tensors are 2D/3D/4D. All dimension equalities and shape compatibility (e.g., `a.cols == b.rows` for `matmul`) are proven in Stage 3 by Z3 — which is why `examples/broken_shape.krb` passes Stage 2 and aborts at Stage 3.
 * **Contract Purity Check:** Guarantees that expressions inside `requires` and `ensures` contain zero side effects (no I/O, no `fs_write`, no `exec_cmd`).
 
 ### Stage 3: Source-Level Proof (`verifier.py` + `z3-solver`)
@@ -130,15 +130,15 @@ Once Stage 3 succeeds for every function:
   * Kerb `while c invariant ... decreases d { body }` $\to$ C99 `while` loop instrumented with lightweight `kerb_loop_cutpoint` markers (header/body/exit) referencing the loop's stack-homed variables so Stage 6 can identify loop headers deterministically without `-O3` unrolling.
   * Kerb `ToolResult<T>` $\to$ a tagged C struct, e.g. `typedef struct { bool is_ok; T value; KerbStr err; } KerbToolResult_T;`, matched by C99 `if (res.is_ok) { ... } else { ... }`.
   * Kerb `struct Name { ... }` $\to$ C99 `typedef struct { ... } KerbStruct_Name;` emitted in dependency order; `Name { f: v }` $\to$ compound literal `(KerbStruct_Name){ .f = v }`; `s.f = v` $\to$ field assignment.
-  * Kerb `Slice<T>` $\to$ `KerbSlice { int64_t id; int64_t len; }` backed by the slice arena (`kerb_slice_zeros_*`, `kerb_slice_get_*`, `kerb_slice_set_*`).
+  * Kerb `Slice<T>` $\to$ `KerbSlice { int64_t id; int64_t len; }` backed by the slice arena (`kerb_slice_zeros_*`) and lowered directly to branch-free `static inline` `kerb_slice_{get,set}_*_unchecked` accessors reading/writing `g_kerb_slice_ptrs[s.id]` (bounds already proven by Stage 3 and re-confirmed on real loads/stores by Stage 6; bounds-checked `kerb_slice_{get,set}_*` remain in Plane B for direct C runtime callers/tests).
   * Kerb `Tensor<...>` $\to$ `KerbTensor` and `Weights` $\to$ `KerbWeights` handle structs (see Section 4).
   * Kerb built-in AI/tool primitives $\to$ direct C99 calls into `runtime/kerb_kernels.c` (`kerb_matmul_f32(...)`, `kerb_weights_open(...)`, `kerb_fs_read(...)`, etc.). Kerb code and kernels are both C, so there is **zero FFI glue** — no translation layer, no byte-array encoding, no boundary to cross.
 
-### Stage 5: Native Build (`backend.py` + `gcc`/`clang`)
+### Stage 5: Native Build (`backend.py` + system `cc`)
 
-1. Split compilation keeps compute kernels maximally optimized while preserving clean control-flow structure for Stage 6:
+1. Split compilation keeps compute kernels maximally optimized while preserving clean control-flow structure for Stage 6 (tested with GCC 13.3.0; `clang` untested):
    * **Plane B (`runtime/kerb_kernels.c`):** compiled with `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c` (parallelizing 4D batch/head loops and large outer matmul rows under OpenMP with a work-threshold guard so tiny matrices skip thread-pool overhead).
-   * **Plane A (generated Kerb C99):** compiled with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c` (portable across GCC and Clang) so `angr` can verify `while` loops cleanly without `-O3` loop-unrolling mangling.
+   * **Plane A (generated Kerb C99):** compiled with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c` so `angr` can verify `while` loops cleanly without `-O3` loop-unrolling mangling.
    * Both object files are linked together with `-fopenmp -lm` into a standalone x86-64 Linux ELF binary.
 2. Any compiler warning is an error (`-Werror`); a failed build produces no surviving binary.
 3. The binary is written to a temporary build path first — it only becomes the requested output after Stage 6 passes.
@@ -154,7 +154,7 @@ Immediately after compilation, before the binary is handed to the user:
    * **Base case (loop entry):** reads live stack-homed variables and confirms all `invariant` clauses hold.
    * **Havoc & exit split:** havocs all loop-modified variables in stack memory, assumes `And(invariants)`, and lets the real machine code evaluate the loop condition `cond` — the false branch exits via the exit marker with `And(invariants) && !cond` active for post-loop code, while the true branch enters the body.
    * **Inductive step & termination:** at body entry checks `old_dec >= 0`, executes the body's real instructions (checking `ensures` on any early `return`), and at the back-edge verifies `And(invariants)` and `0 <= new_dec < old_dec` before retiring the step path.
-5. **System V AMD64 ABI handling:** entry states are built per the SysV classification of each Kerb type. Structs over 16 bytes (`KerbTensor` at `48` bytes, `KerbToolResult_T`, and large user `struct`s) are `MEMORY`-class: passed by stack contents in the stack argument area and returned via a hidden `sret` pointer in `rdi`. Register-class structs up to 16 bytes (`KerbStr`, `KerbWeights`, `KerbSlice`, and small user `struct`s) are packed into GP (`INTEGER`-class) and XMM (`SSE`-class) eightbytes. Symbolic `KerbStr` data pointers are always backed by concrete zeroed scratch memory (mapped by `verify_binary.py`), so string arguments never fault on unconstrained pointers; `str_len` is evaluated from the string's length field. `kerb_slice_*` and 3D/4D `Tensor` kernel calls are hooked as contracts preserving symbolic dimensions/lengths without scanning arena buffers or OpenMP threads.
+5. **System V AMD64 ABI & Unchecked Slice Verification:** entry states are built per the SysV classification of each Kerb type. Structs over 16 bytes (`KerbTensor` at `48` bytes, `KerbToolResult_T`, and large user `struct`s) are `MEMORY`-class: passed by stack contents in the stack argument area and returned via a hidden `sret` pointer in `rdi`. Register-class structs up to 16 bytes (`KerbStr`, `KerbWeights`, `KerbSlice`, and small user `struct`s) are packed into GP (`INTEGER`-class) and XMM (`SSE`-class) eightbytes. Symbolic `KerbStr` data pointers are always backed by concrete zeroed scratch memory (mapped by `verify_binary.py`), so string arguments never fault on unconstrained pointers; `kerb_gen_str_equal` is hooked by contract instead of stepping bytewise `memcmp`. For inlined `kerb_slice_{get,set}_*_unchecked` reads/writes over `g_kerb_slice_ptrs`, Stage 6 maps each allocated `BinSlice` to a dedicated virtual slice region in `g_kerb_slice_ptrs`, intercepts every load/store into that region (including constant-folded `base + offset` addresses), proves `0 <= byte_offset < len * elem_size` in Claripy/Z3 before any out-of-bounds access can succeed, and redirects symbolic offsets cleanly to avoid `angr` `ITE` explosion while keeping `kerb_slice_{get,set}_*` and 3D/4D `Tensor` hooks active.
 6. Confirm, over the explored paths, that:
    * the function's `ensures` postconditions hold on return,
    * no path reaches a crash or invalid-path sink (undefined behavior traps, out-of-contract kernel calls, unresolvable jumps, or `angr` errors), and
@@ -178,10 +178,10 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
   * **Weights:** `kerb_weights_open` (`mmap` read-only), `kerb_weights_slice_f32` (2D), `kerb_weights_slice_f32_3d`, `kerb_weights_slice_f32_4d`, `kerb_weights_dequant_q4`.
   * **Tensor Compute (AVX2/FMA + OpenMP):** 2D (`kerb_matmul_f32`, `kerb_tensor_add_f32`, `kerb_relu_f32`, `kerb_softmax_f32`, `kerb_tensor_print_f32`) and 4D batched (`kerb_matmul_batched_4d_f32`, `kerb_transpose_4d_last2_f32`, `kerb_scale_4d_f32`, `kerb_softmax_4d_f32`, `kerb_tensor_print_4d_f32`).
   * **AI Tool I/O:** `kerb_fs_read`, `kerb_fs_write`, `kerb_fs_append`, `kerb_exec_cmd`, `kerb_exec_cmd_status`, `kerb_print`.
-  * **Verified Slices:** `kerb_slice_zeros_{int,f32,bool,str}`, `kerb_slice_get_{int,f32,bool,str}`, `kerb_slice_set_{int,f32,bool,str}` over `KerbSlice { int64_t id; int64_t len; }`.
-  * **Everyday Stdlib, CLI & String Scanning:** `kerb_init_args` (invoked in C `main(argc, argv)`), `kerb_arg_count`, `kerb_arg_at`, `kerb_str_concat`, `kerb_int_to_str`, `kerb_env_get`, `kerb_str_byte_at`, `kerb_str_slice`.
+  * **Verified Slices:** `kerb_slice_zeros_{int,f32,bool,str}` and `kerb_slice_clone_{i64,f32,bool,str}` in `kerb_kernels.c`, branch-free `static inline` `kerb_slice_{get,set}_{int,f32,bool,str}_unchecked` over `g_kerb_slice_ptrs` in `kerb_kernels.h` (plus bounds-checked `kerb_slice_{get,set}_{int,f32,bool,str}` retained in `kerb_kernels.c`) for `KerbSlice { int64_t id; int64_t len; }`.
+  * **Everyday Stdlib, CLI & String Scanning:** `kerb_init_args` (invoked in C `main(argc, argv)`), `kerb_arg_count`, `kerb_arg_at`, `kerb_str_concat`, `kerb_int_to_str`, `kerb_env_get`, `kerb_str_byte_at`, `kerb_str_slice`, `kerb_getpid`.
   * **Sandbox Predicates:** `kerb_path_safe`, `kerb_cmd_allowed` — pure, contract-usable predicates (Section 6.2 of `SPEC.md`); Stage 3 models them as uninterpreted functions, Stage 6 hooks them as their definitions.
-* **Memory Model:** Tensors, mapped weights, and slices are referenced by small handle structs (`KerbTensor { int64_t id; int64_t rank; int64_t dims[4]; }`, `KerbWeights { int64_t id; int64_t size; }`, `KerbSlice { int64_t id; int64_t len; }`) whose ids index fixed-capacity arena tables inside `kerb_kernels.c` (`64` weights, `1024` tensors, and `65536` slices). Generated string results from `kerb_str_concat` and `kerb_int_to_str` are backed by a fixed-capacity string arena (`1048576` slots, raised from `4096` in `v2.0.0` so the self-hosted compiler never exhausts string storage during self-compilation), `kerb_str_slice` returns a zero-copy `(s.data + start, end - start)` view sharing the backing buffer's lifetime, `kerb_slice_zeros_str` initializes `n` empty `{ "", 0 }` `KerbStr` entries inside the `65536`-slot slice arena, and `kerb_env_get` reads process `environ` directly via `getenv`. Generated Kerb C code manipulates handles and dimensions, never raw kernel pointers, and Z3 guarantees every dimension, byte offset, string index/slice range, string concatenation length, and slice index is valid before any kernel is called. In Stage 6 the same kernel entry points serve as `angr` hooks. **Arena exhaustion is an explicit assumption:** entries are never freed during a process's lifetime, so a program that exceeds arena capacity receives an invalid handle (`id == -1`), an empty string fallback, or an `err` result without crashing — programs must stay within capacity.
+* **Memory Model:** Tensors, mapped weights, and slices are referenced by small handle structs (`KerbTensor { int64_t id; int64_t rank; int64_t dims[4]; }`, `KerbWeights { int64_t id; int64_t size; }`, `KerbSlice { int64_t id; int64_t len; }`) whose ids index fixed-capacity arena tables inside `kerb_kernels.c` (`64` weights, `1024` tensors, and `65536` slices). Generated string results from `kerb_str_concat` and `kerb_int_to_str` are backed by a fixed-capacity string arena (`1048576` slots, raised from `4096` in `v2.0.0`), `kerb_str_slice` returns a zero-copy `(s.data + start, end - start)` view sharing the backing buffer's lifetime, `kerb_slice_zeros_str` initializes `n` empty `{ "", 0 }` `KerbStr` entries inside the `65536`-slot slice arena, and `kerb_env_get` reads process `environ` directly via `getenv`. **Fail-closed OOM/arena exhaustion:** slice and string allocation or arena exhaustion (`KERB_MAX_SLICES`, `KERB_MAX_STRINGS`, `calloc`/`malloc` failure, or unaligned `f32` weight slice offsets) prints `kerb runtime fatal: ...` to `stderr` and calls `abort()` immediately rather than returning invalid handles or empty strings. Stage 4 emits `kerb_slice_clone_*` when copying a `Slice<T>` binding/field or entering a function that mutates or forwards a `Slice<T>` parameter, preserving Z3 value-copy semantics while keeping in-place hot loops zero-copy. Stage 6 prints `KERB_STAGE6_VERIFIED:<sha256>:<fn_count>` verified by `kerbc`, and tool env overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are disabled unless `--allow-tool-overrides` is passed.
 
 ---
 
@@ -190,77 +190,79 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v2.0 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.0.0 & planned v2.1–v2.5)
+├── SPEC.md                   # Formal v2.2 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.2.0 & planned v2.3–v2.5)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
 ├── SKILL.md                  # Coding-agent guide (contracts, --json, --freeze-contracts)
-├── kerbc.py                  # Python bootstrap CLI driver (v2.0.0)
-├── compiler/                 # Self-hosted Kerb v2.1.0 compiler written in Kerb
-│   ├── lexer.kerb            # Verified tokenizer & 4-slice Compiler arena state
-│   ├── parser.kerb           # Recursive-descent parser & multi-file DFS import loader
-│   ├── typecheck.kerb        # Static type, mutability, struct/slice/tensor, & purity checker
-│   ├── verifier.kerb         # Modular Stage 3 SMT-LIB2 emitter + native z3 CLI bridge
-│   ├── codegen_c.kerb        # Deterministic C99 streaming emitter (Stage 4)
-│   └── kerbc_main.kerb       # Native CLI (Stages 1-5 + external Stage 6 angr invocation)
+├── kerbc.py                  # Python bootstrap CLI driver (v2.2.0)
+├── compiler/                 # Self-hosted Kerb v2.2.0 compiler written in Kerb
+│   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state
+│   ├── parser.krb            # Recursive-descent parser & multi-file DFS import loader
+│   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker
+│   ├── verifier.krb          # Modular Stage 3 SMT-LIB2 emitter + z3/cvc5 dual-solver bridge
+│   ├── codegen_c.krb         # Deterministic C99 emitter (zero-cost unchecked slices, Stage 4)
+│   └── kerbc_main.krb        # Native CLI (Stages 1-5 + external Stage 6 angr invocation)
 ├── src/                      # Python bootstrap implementation & Stage 6 ELF verifier
 │   ├── __init__.py
 │   ├── ast_nodes.py          # Immutable AST dataclasses
 │   ├── lexer.py              # Tokenizer with source spans
-│   ├── parser.py             # Recursive-descent parser
+│   ├── parser.py             # Recursive-descent parser (`.krb` + `.kerb` legacy alias)
 │   ├── typecheck.py          # Static type, scope, & purity checker
-│   ├── verifier.py           # Z3 symbolic execution & contract prover (Stage 3)
+│   ├── verifier.py           # SMT source-level prover (Stage 3, Z3 + optional CVC5)
 │   ├── codegen_c.py          # Verified AST -> clean C99 emitter (Stage 4)
 │   ├── backend.py            # gcc/clang native build orchestration (Stage 5)
 │   └── verify_binary.py      # angr ELF machine-code confirmation CLI & library (Stage 6)
 ├── runtime/
-│   ├── kerb_kernels.h        # Handle structs & kernel declarations
+│   ├── kerb_kernels.h        # Handle structs, g_kerb_slice_ptrs, & unchecked inline slice accessors
 │   └── kerb_kernels.c        # Fixed AVX2/OpenMP tensor math, mmap, slices, CLI/env & OS I/O
+├── benchmarks/
+│   ├── slice_pipeline.krb    # Flagship 40M-op verified slice benchmark (v2.2)
+│   └── run_benchmarks.py     # Head-to-head comparison: Kerb v2.2 vs C (-O3) vs Python 3
 ├── examples/
-│   ├── linear_layer.kerb     # Verified AI linear layer + weight slicing
-│   ├── broken_shape.kerb     # Intentional shape bug caught by Z3
-│   ├── safe_file_tool.kerb   # Verified AI coding-agent file writer
-│   ├── tiny_mlp.kerb         # End-to-end 2-layer MLP over dummy_weights.bin
-│   ├── agent_patch_tool.kerb # End-to-end verified coding-agent patch tool
-│   ├── sandboxed_agent.kerb  # Verified sandbox writer + allowlisted command runner (v1.1)
-│   ├── multi_layer_mlp.kerb  # Verified N-layer MLP using while/invariant/decreases (v1.2)
-│   ├── retry_agent.kerb      # Verified bounded retry loop for sandboxed agent op (v1.2)
-│   ├── verified_ledger.kerb  # Verified struct Account + Slice<int> ledger loop (v1.3)
-│   ├── kv_cache_step.kerb    # Verified struct KVCache + Slice<f32> write step (v1.3)
-│   ├── lib/math_utils.kerb   # Reusable helper module imported by cli_tool.kerb (v1.4)
-│   ├── cli_tool.kerb         # Multi-file CLI program using args, env_get, str_concat, int_to_str (v1.4)
-│   ├── multi_head_attention.kerb # Verified 4D batched scaled dot-product multi-head attention (v1.5)
-│   └── mini_lexer.kerb       # Verified self-hosting mini tokenizer using str_byte_at/str_slice/Slice<str> (v1.6)
+│   ├── linear_layer.krb      # Verified AI linear layer + weight slicing
+│   ├── broken_shape.krb      # Intentional shape bug caught by Z3
+│   ├── safe_file_tool.krb    # Verified AI coding-agent file writer
+│   ├── tiny_mlp.krb          # End-to-end 2-layer MLP over dummy_weights.bin
+│   ├── agent_patch_tool.krb  # End-to-end verified coding-agent patch tool
+│   ├── sandboxed_agent.krb   # Verified sandbox writer + allowlisted command runner (v1.1)
+│   ├── multi_layer_mlp.krb   # Verified N-layer MLP using while/invariant/decreases (v1.2)
+│   ├── retry_agent.krb       # Verified bounded retry loop for sandboxed agent op (v1.2)
+│   ├── verified_ledger.krb   # Verified struct Account + Slice<int> ledger loop (v1.3)
+│   ├── kv_cache_step.krb     # Verified struct KVCache + Slice<f32> write step (v1.3)
+│   ├── lib/math_utils.krb    # Reusable helper module imported by cli_tool.krb (v1.4)
+│   ├── cli_tool.krb          # Multi-file CLI program using args, env_get, str_concat, int_to_str (v1.4)
+│   ├── multi_head_attention.krb # Verified 4D batched scaled dot-product multi-head attention (v1.5)
+│   └── mini_lexer.krb        # Verified self-hosting mini tokenizer using str_byte_at/str_slice/Slice<str> (v1.6)
 └── tests/
     ├── test_lexer_parser.py
     ├── test_typecheck.py
     ├── test_verifier.py
     ├── test_kernels.c
-    ├── test_e2e.py           # Full .kerb -> twice-verified ELF execution tests
-    ├── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0/v2.1)
-    └── test_soundness_fuzz.py # 42-mutation soundness fuzzing suite across Stages 1/3/6 (v2.1)
+    ├── test_e2e.py           # Full .krb -> twice-verified ELF execution tests
+    ├── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0–v2.2)
+    └── test_soundness_fuzz.py # 43-mutation soundness fuzzing suite across Stages 1/3/6 (v2.1–v2.2)
 ```
 
 ---
 
 ## 6. Trusted Computing Base (TCB) & Self-Hosting Architecture
 
-Kerb is transparent about what is machine-checked versus what is trusted in v2.1:
+Kerb is transparent about what is machine-checked versus what is trusted in v2.2:
 
 * **Machine-Checked:**
-  * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), string byte/slice bounds (`0 <= i < str_len(s)` and `0 <= start <= end <= str_len(s)`), CLI argument bounds (`0 <= i < arg_count()`), struct field invariants, 2D/3D/4D tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, or dual-solver `z3` + `cvc5` consensus under `--dual-solver` in Stage 3) — including the self-hosted `compiler/*.kerb` compiler itself.
-  * All compiled Kerb functions' real x86-64 machine code against the same contracts and loop cut-points, with no reachable crash/invalid path (`angr`, Stage 6) — including `build/kerbc-stage1` and `build/kerbc-stage2`.
-* **Trusted / Manually Audited in v2.1:**
-  1. `compiler/*.kerb` (verified through Stages 1–6 via fixed-point bootstrap) and the thin Python bootstrap/Stage 6 driver (`src/verify_binary.py`, `kerbc.py`).
-  2. `kerb_kernels.c` (compact C99/AVX2/OpenMP math, slices including `Slice<str>`, CLI/env/string stdlib & scanning, and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts. Its fixed-capacity arenas (`64` weights / `1024` tensors / `65536` slices / `1048576` allocated strings, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err`/empty fallbacks rather than proof violations, and generated programs are assumed to stay within capacity.
+  * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), string byte/slice bounds (`0 <= i < str_len(s)` and `0 <= start <= end <= str_len(s)`), CLI argument bounds (`0 <= i < arg_count()`), struct field invariants, 2D/3D/4D tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, or dual-solver `z3` + `cvc5` consensus under `--dual-solver` in Stage 3) — including the self-hosted `compiler/*.krb` compiler itself.
+  * All compiled Kerb functions' real x86-64 machine code against the same contracts, loop cut-points, and proven-unchecked slice backing-buffer bounds, with no reachable crash/invalid path (`angr`, Stage 6) — including `build/kerbc-stage1` and `build/kerbc-stage2`.
+* **Trusted / Manually Audited in v2.2:**
+  1. `compiler/*.krb` (verified through Stages 1–6 via fixed-point bootstrap) and the thin Python bootstrap/Stage 6 driver (`src/verify_binary.py`, `kerbc.py`).
+  2. `kerb_kernels.{h,c}` (compact C99/AVX2/OpenMP math, unchecked inline slice accessors + slice arena, CLI/env/string stdlib & scanning, and POSIX syscalls) — trusted in Stage 6 by hooking kernel calls as contracts and verifying slice memory bounds on inlined `g_kerb_slice_ptrs` loads/stores. Its fixed-capacity arenas (`64` weights / `1024` tensors / `65536` slices / `1048576` allocated strings, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err`/empty fallbacks rather than proof violations, and generated programs are assumed to stay within capacity.
   3. Native `z3` solver (and optional `cvc5` solver under `--dual-solver`), the system C compiler/linker (`gcc`/`clang` + OpenMP `libgomp`), and `angr`'s symbolic execution engine.
-* **Fixed-Point Self-Hosting Bootstrap & Dual-Solver (`v2.0`–`v2.1`):** `compiler/*.kerb` implements Stages 1–5 natively in verified Kerb (emitting portable `(set-logic ALL)` SMT-LIB2 to the native `z3` CLI — and independently to `cvc5` under `--dual-solver` — for Stage 3, streaming deterministic C99 for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
+* **Fixed-Point Self-Hosting Bootstrap, Dual-Solver & Proven-Unchecked Lowering (`v2.0`–`v2.2`):** `compiler/*.krb` implements Stages 1–5 natively in verified Kerb (emitting portable `(set-logic ALL)` SMT-LIB2 to the native `z3` CLI — and independently to `cvc5` under `--dual-solver` — for Stage 3, streaming deterministic C99 with zero-cost `kerb_slice_{get,set}_*_unchecked` accessors for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
 
 ---
 
-## 7. Planned Architecture Extensions (`v2.2`–`v2.5`, Post-`v2.1`)
+## 7. Planned Architecture Extensions (`v2.3`–`v2.5`, Post-`v2.2`)
 
-The following architectural seams are planned on top of `v2.1.0` (documentation lock-in; implementation begins in `v2.2.0+`):
-* **Proven-Unchecked Slice Lowering (`v2.2.0`):** Once Stage 3 proves `0 <= idx < s.len` across Plane A call sites (and Stage 6 confirms the emitted machine code), Stage 4 can lower hot-loop `Slice<T>` indexing directly to unchecked inline backing-buffer accesses in Plane A C99 while retaining bounds-checked Plane B fallbacks outside verified loops.
+The following architectural seams remain planned on top of `v2.2.0`:
 * **`spec fn` Equivalence Seam (`v2.3.0`):** Pure `spec fn` declarations lower exclusively to SMT-LIB2 axioms/definitions in Stage 3 (`ensures result == ref_spec(...)`) without emitting runtime C99 symbols when referenced only in contracts, keeping shipped binaries small while giving auditors a concise reference model.
 * **Verified Package Manager Seam (`v2.4.0`):** `kerbc pkg install` reads `kerb.toml` and a Git-tag/SHA-256 lockfile, resolving package module graphs into Stage 1 and verifying every dependency through Stages 1–6 (`z3` + `angr`) before permitting downstream compilation or linking.
 * **Cross-Platform & Hardware-Gated GPU Plane B Seams (`v2.5.0`):** Platform-specific Plane B system calls (`kerb_weights_open` via `mmap` vs. Win32 file mapping, `kerb_exec_cmd` / `kerb_exec_cmd_status`, `kerb_env_get`) isolate OS differences behind `#ifdef _WIN32` / `#ifdef __APPLE__` guards in `runtime/kerb_kernels.c`. Optional `dlopen`-loaded CUDA/ROCm tensor kernels plug into Plane B behind the `KerbTensor` handle ABI and remain strictly **hardware-gated** until real NVIDIA/AMD GPUs are available to verify `< 1e-5` numerical parity against CPU AVX2/OpenMP.

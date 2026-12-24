@@ -124,15 +124,15 @@ KerbToolResultStr kerb_exec_cmd(KerbStr cmd);
 /* print: writes msg to stdout. Ensures result == 0. */
 int64_t kerb_print(KerbStr msg);
 
-/* path_safe: pure sandbox predicate. True iff both lengths > 0,
- * neither contains a NUL byte, target has no ".." path segment, and
- * target is a safe relative path or starts with root on a '/'
- * boundary. No contract clauses beyond its definition. */
+/* path_safe: pure sandbox predicate. Rejects NUL bytes and ".." segments,
+ * canonicalizes root and target via realpath (nearest existing parent for
+ * non-existent paths, relative paths resolved against CWD), and requires
+ * resolved target to equal root or start with root + "/". */
 bool kerb_path_safe(KerbStr root, KerbStr target);
 
-/* cmd_allowed: pure sandbox predicate. True iff prefix.len > 0,
- * cmd starts with prefix, and cmd contains no shell metacharacters
- * (';', '|', '`', "$(", "&&", newline). */
+/* cmd_allowed: pure sandbox predicate. Rejects NUL bytes and shell
+ * metacharacters (&, >, <, $, `, ;, |, \n, \r, (, )), and requires cmd
+ * to match prefix on a word boundary (exact match or followed by ' '). */
 bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd);
 
 /* kerb_loop_cutpoint: no-op cut-point marker emitted around generated
@@ -140,11 +140,20 @@ bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd);
  * force stack-homed live variables without -O3 unrolling. */
 void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t count);
 
-/* Verified slices: zero-initialized constructors and bounds-safe accessors. */
+/* Verified slices: zero-initialized constructors, value-copy clone helpers,
+ * checked accessors (for C tests), and zero-cost proven-unchecked inline
+ * accessors (for Stage 4 C99). OOM/arena exhaustion fails closed via abort(). */
+#define KERB_MAX_SLICES 65536
+extern void *g_kerb_slice_ptrs[KERB_MAX_SLICES];
+
 KerbSlice kerb_slice_zeros_int(int64_t n);
 KerbSlice kerb_slice_zeros_f32(int64_t n);
 KerbSlice kerb_slice_zeros_bool(int64_t n);
 KerbSlice kerb_slice_zeros_str(int64_t n);
+KerbSlice kerb_slice_clone_i64(KerbSlice s);
+KerbSlice kerb_slice_clone_f32(KerbSlice s);
+KerbSlice kerb_slice_clone_bool(KerbSlice s);
+KerbSlice kerb_slice_clone_str(KerbSlice s);
 int64_t kerb_slice_get_int(KerbSlice s, int64_t idx);
 void kerb_slice_set_int(KerbSlice s, int64_t idx, int64_t val);
 float kerb_slice_get_f32(KerbSlice s, int64_t idx);
@@ -153,6 +162,31 @@ bool kerb_slice_get_bool(KerbSlice s, int64_t idx);
 void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val);
 KerbStr kerb_slice_get_str(KerbSlice s, int64_t idx);
 void kerb_slice_set_str(KerbSlice s, int64_t idx, KerbStr val);
+
+static inline int64_t kerb_slice_get_int_unchecked(KerbSlice s, int64_t idx) {
+    return ((const int64_t *)g_kerb_slice_ptrs[s.id])[idx];
+}
+static inline void kerb_slice_set_int_unchecked(KerbSlice s, int64_t idx, int64_t val) {
+    ((int64_t *)g_kerb_slice_ptrs[s.id])[idx] = val;
+}
+static inline float kerb_slice_get_f32_unchecked(KerbSlice s, int64_t idx) {
+    return ((const float *)g_kerb_slice_ptrs[s.id])[idx];
+}
+static inline void kerb_slice_set_f32_unchecked(KerbSlice s, int64_t idx, float val) {
+    ((float *)g_kerb_slice_ptrs[s.id])[idx] = val;
+}
+static inline bool kerb_slice_get_bool_unchecked(KerbSlice s, int64_t idx) {
+    return ((const bool *)g_kerb_slice_ptrs[s.id])[idx];
+}
+static inline void kerb_slice_set_bool_unchecked(KerbSlice s, int64_t idx, bool val) {
+    ((bool *)g_kerb_slice_ptrs[s.id])[idx] = val;
+}
+static inline KerbStr kerb_slice_get_str_unchecked(KerbSlice s, int64_t idx) {
+    return ((const KerbStr *)g_kerb_slice_ptrs[s.id])[idx];
+}
+static inline void kerb_slice_set_str_unchecked(KerbSlice s, int64_t idx, KerbStr val) {
+    ((KerbStr *)g_kerb_slice_ptrs[s.id])[idx] = val;
+}
 
 /* Everyday stdlib, CLI args & self-hosting primitives (v1.4-v1.6). */
 void kerb_init_args(int argc, char **argv);
@@ -164,5 +198,6 @@ KerbToolResultStr kerb_env_get(KerbStr name);
 int64_t kerb_str_byte_at(KerbStr s, int64_t i);
 KerbStr kerb_str_slice(KerbStr s, int64_t start, int64_t end);
 int64_t kerb_exec_cmd_status(KerbStr cmd);
+int64_t kerb_getpid(void);
 
 #endif

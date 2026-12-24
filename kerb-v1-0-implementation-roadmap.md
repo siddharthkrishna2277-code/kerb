@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.0 Implementation Roadmap
+# Kerb (`.krb`) — v1.0 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -36,7 +36,7 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 
 ## Phase 1: Frontend — Lexer, AST, & Recursive-Descent Parser
 
-**Goal:** Parse any valid Kerb v1.0 source file (`.kerb`) into an immutable, span-annotated Abstract Syntax Tree (AST), including `requires`/`ensures` clauses, `Tensor<DType, [R, C]>`, `Weights`, and `ToolResult<T>`.
+**Goal:** Parse any valid Kerb v1.0 source file (`.krb`) into an immutable, span-annotated Abstract Syntax Tree (AST), including `requires`/`ensures` clauses, `Tensor<DType, [R, C]>`, `Weights`, and `ToolResult<T>`.
 
 ### Deliverables
 
@@ -58,7 +58,7 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 ### Phase 1 Gate (Must Pass)
 
 * `pytest tests/test_lexer_parser.py` passes 100%.
-* Parser cleanly parses all three reference examples (`linear_layer.kerb`, `broken_shape.kerb`, `safe_file_tool.kerb`) into valid ASTs.
+* Parser cleanly parses all three reference examples (`linear_layer.krb`, `broken_shape.krb`, `safe_file_tool.krb`) into valid ASTs.
 
 ---
 
@@ -109,14 +109,14 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
      * When `solver.check() == z3.sat`, extract `solver.model()`, map internal Z3 symbols back to human-readable Kerb names (`x.cols = 4`, `out_dim = 8`), and print the exact failing line and violated contract.
    * **Timeout Guard:** Set `solver.set("timeout", 5000)` (5 seconds per obligation). Treat `z3.unknown` as a hard failure.
 2. **`tests/test_verifier.py`**
-   * Passing proofs: `safe_div`, `linear_layer.kerb`, `safe_file_tool.kerb`, `weights_dequant_q4` alignment.
-   * Failing proofs (must return `sat` with accurate counter-examples): `broken_shape.kerb`, out-of-bounds weight slice, division by zero, odd element count in `q4` dequantization, `int64_t` overflow (e.g., proving `a + b` in range from unbounded `a`, `b`).
+   * Passing proofs: `safe_div`, `linear_layer.krb`, `safe_file_tool.krb`, `weights_dequant_q4` alignment.
+   * Failing proofs (must return `sat` with accurate counter-examples): `broken_shape.krb`, out-of-bounds weight slice, division by zero, odd element count in `q4` dequantization, `int64_t` overflow (e.g., proving `a + b` in range from unbounded `a`, `b`).
 
 ### Phase 3 Gate (Must Pass)
 
 * `pytest tests/test_verifier.py` passes 100%.
-* `kerbc check examples/linear_layer.kerb` exits `0` (`[VERIFIED]`).
-* `kerbc check examples/broken_shape.kerb` exits `1` and prints the exact counter-example (`x.cols`, `out_dim`).
+* `kerbc check examples/linear_layer.krb` exits `0` (`[VERIFIED]`).
+* `kerbc check examples/broken_shape.krb` exits `1` and prints the exact counter-example (`x.cols`, `out_dim`).
 
 ---
 
@@ -171,15 +171,15 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
    * Confirm each function's `ensures` on return and the absence of crash/invalid paths (out-of-contract kernel calls, trap/undefined-behavior sinks, unresolvable control flow) within configured state/time budgets.
    * **Fail-closed:** on any mismatch or unconfirmed path, delete the binary and abort the build with the failing function/path diagnostic.
 4. **`kerbc.py` (CLI Driver)**
-   * `kerbc check <file.kerb>` — Runs Stages 1–3 only (Parse $\to$ Typecheck $\to$ Z3 Verify).
-   * `kerbc build <file.kerb> -o <out>` — Runs Stages 1–6; refuses to emit — and deletes any tentative binary — if Stage 3, Stage 5, or Stage 6 fails.
-   * `kerbc run <file.kerb>` — Builds (including Stage 6 confirmation) and executes the verified binary.
+   * `kerbc check <file.krb>` — Runs Stages 1–3 only (Parse $\to$ Typecheck $\to$ Z3 Verify).
+   * `kerbc build <file.krb> -o <out>` — Runs Stages 1–6; refuses to emit — and deletes any tentative binary — if Stage 3, Stage 5, or Stage 6 fails.
+   * `kerbc run <file.krb>` — Builds (including Stage 6 confirmation) and executes the verified binary.
 
 ### Phase 5 Gate (Must Pass)
 
-* `kerbc build examples/safe_file_tool.kerb -o build/safe_file_tool` succeeds, passes `angr` confirmation, and produces a standalone ELF binary (`ldd build/safe_file_tool` shows only standard libc/libm).
+* `kerbc build examples/safe_file_tool.krb -o build/safe_file_tool` succeeds, passes `angr` confirmation, and produces a standalone ELF binary (`ldd build/safe_file_tool` shows only standard libc/libm).
 * Running `./build/safe_file_tool` writes `hello.txt` with `"verified by kerb"` and exits `0`.
-* `kerbc build examples/broken_shape.kerb -o build/broken` fails at Stage 3 (before any C is generated) and leaves **no** binary in `build/`.
+* `kerbc build examples/broken_shape.krb -o build/broken` fails at Stage 3 (before any C is generated) and leaves **no** binary in `build/`.
 * Feeding `verify_binary.py` a deliberately contract-violating ELF (e.g. a hand-written C99 binary whose `ensures` is false) fails Stage 6, deletes the output binary, and exits non-zero.
 
 ---
@@ -190,16 +190,16 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 
 ### Deliverables
 
-1. **`examples/tiny_mlp.kerb` + `scripts/gen_dummy_weights.py`**
+1. **`examples/tiny_mlp.krb` + `scripts/gen_dummy_weights.py`**
    * Generate a binary `.bin` weight file containing a 2-layer MLP (`input -> linear_relu -> linear -> softmax`).
-   * Write `tiny_mlp.kerb` to `weights_open`, slice both weight matrices with Z3-verified offsets, run forward inference, and print the output.
-2. **`examples/agent_patch_tool.kerb`**
+   * Write `tiny_mlp.krb` to `weights_open`, slice both weight matrices with Z3-verified offsets, run forward inference, and print the output.
+2. **`examples/agent_patch_tool.krb`**
    * A contract-verified AI coding tool that reads a source file, validates path/size constraints, writes an updated file, and runs a shell test command via `exec_cmd`.
 3. **`tests/test_e2e.py`**
    * Automated end-to-end test suite that runs `kerbc build` (Stages 1–6, including `angr` confirmation) and executes the compiled binaries for:
-     * `tiny_mlp.kerb` (verifying inference output matches a Python/NumPy reference within $10^{-5}$).
-     * `agent_patch_tool.kerb` (verifying file read/write and command execution).
-     * `broken_shape.kerb` (verifying compilation is strictly blocked).
+     * `tiny_mlp.krb` (verifying inference output matches a Python/NumPy reference within $10^{-5}$).
+     * `agent_patch_tool.krb` (verifying file read/write and command execution).
+     * `broken_shape.krb` (verifying compilation is strictly blocked).
    * Memory check confirming peak RSS during `kerbc build` (compiler + Z3 + `angr`) stays under **2 GB**.
 
 ### Phase 6 Gate (v1.0 Release Criteria)

@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v2.1 Implementation Roadmap
+# Kerb (`.krb`) — v2.2 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -36,7 +36,7 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 
 ## Phase 1: Frontend — Lexer, AST, & Recursive-Descent Parser
 
-**Goal:** Parse any valid Kerb v1.0 source file (`.kerb`) into an immutable, span-annotated Abstract Syntax Tree (AST), including `requires`/`ensures` clauses, `Tensor<DType, [R, C]>`, `Weights`, and `ToolResult<T>`.
+**Goal:** Parse any valid Kerb v1.0 source file (`.krb`) into an immutable, span-annotated Abstract Syntax Tree (AST), including `requires`/`ensures` clauses, `Tensor<DType, [R, C]>`, `Weights`, and `ToolResult<T>`.
 
 ### Deliverables
 
@@ -58,7 +58,7 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 ### Phase 1 Gate (Must Pass)
 
 * `pytest tests/test_lexer_parser.py` passes 100%.
-* Parser cleanly parses all three reference examples (`linear_layer.kerb`, `broken_shape.kerb`, `safe_file_tool.kerb`) into valid ASTs.
+* Parser cleanly parses all three reference examples (`linear_layer.krb`, `broken_shape.krb`, `safe_file_tool.krb`) into valid ASTs.
 
 ---
 
@@ -109,14 +109,14 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
      * When `solver.check() == z3.sat`, extract `solver.model()`, map internal Z3 symbols back to human-readable Kerb names (`x.cols = 4`, `out_dim = 8`), and print the exact failing line and violated contract.
    * **Timeout Guard:** Set `solver.set("timeout", 5000)` (5 seconds per obligation). Treat `z3.unknown` as a hard failure.
 2. **`tests/test_verifier.py`**
-   * Passing proofs: `safe_div`, `linear_layer.kerb`, `safe_file_tool.kerb`, `weights_dequant_q4` alignment.
-   * Failing proofs (must return `sat` with accurate counter-examples): `broken_shape.kerb`, out-of-bounds weight slice, division by zero, odd element count in `q4` dequantization, `int64_t` overflow (e.g., proving `a + b` in range from unbounded `a`, `b`).
+   * Passing proofs: `safe_div`, `linear_layer.krb`, `safe_file_tool.krb`, `weights_dequant_q4` alignment.
+   * Failing proofs (must return `sat` with accurate counter-examples): `broken_shape.krb`, out-of-bounds weight slice, division by zero, odd element count in `q4` dequantization, `int64_t` overflow (e.g., proving `a + b` in range from unbounded `a`, `b`).
 
 ### Phase 3 Gate (Must Pass)
 
 * `pytest tests/test_verifier.py` passes 100%.
-* `kerbc check examples/linear_layer.kerb` exits `0` (`[VERIFIED]`).
-* `kerbc check examples/broken_shape.kerb` exits `1` and prints the exact counter-example (`x.cols`, `out_dim`).
+* `kerbc check examples/linear_layer.krb` exits `0` (`[VERIFIED]`).
+* `kerbc check examples/broken_shape.krb` exits `1` and prints the exact counter-example (`x.cols`, `out_dim`).
 
 ---
 
@@ -171,15 +171,15 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
    * Confirm each function's `ensures` on return and the absence of crash/invalid paths (out-of-contract kernel calls, trap/undefined-behavior sinks, unresolvable control flow) within configured state/time budgets.
    * **Fail-closed:** on any mismatch or unconfirmed path, delete the binary and abort the build with the failing function/path diagnostic.
 4. **`kerbc.py` (CLI Driver)**
-   * `kerbc check <file.kerb>` — Runs Stages 1–3 only (Parse $\to$ Typecheck $\to$ Z3 Verify).
-   * `kerbc build <file.kerb> -o <out>` — Runs Stages 1–6; refuses to emit — and deletes any tentative binary — if Stage 3, Stage 5, or Stage 6 fails.
-   * `kerbc run <file.kerb>` — Builds (including Stage 6 confirmation) and executes the verified binary.
+   * `kerbc check <file.krb>` — Runs Stages 1–3 only (Parse $\to$ Typecheck $\to$ Z3 Verify).
+   * `kerbc build <file.krb> -o <out>` — Runs Stages 1–6; refuses to emit — and deletes any tentative binary — if Stage 3, Stage 5, or Stage 6 fails.
+   * `kerbc run <file.krb>` — Builds (including Stage 6 confirmation) and executes the verified binary.
 
 ### Phase 5 Gate (Must Pass)
 
-* `kerbc build examples/safe_file_tool.kerb -o build/safe_file_tool` succeeds, passes `angr` confirmation, and produces a standalone ELF binary (`ldd build/safe_file_tool` shows only standard libc/libm).
+* `kerbc build examples/safe_file_tool.krb -o build/safe_file_tool` succeeds, passes `angr` confirmation, and produces a standalone ELF binary (`ldd build/safe_file_tool` shows only standard libc/libm).
 * Running `./build/safe_file_tool` writes `hello.txt` with `"verified by kerb"` and exits `0`.
-* `kerbc build examples/broken_shape.kerb -o build/broken` fails at Stage 3 (before any C is generated) and leaves **no** binary in `build/`.
+* `kerbc build examples/broken_shape.krb -o build/broken` fails at Stage 3 (before any C is generated) and leaves **no** binary in `build/`.
 * Feeding `verify_binary.py` a deliberately contract-violating ELF (e.g. a hand-written C99 binary whose `ensures` is false) fails Stage 6, deletes the output binary, and exits non-zero.
 
 ---
@@ -190,16 +190,16 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 
 ### Deliverables
 
-1. **`examples/tiny_mlp.kerb` + `scripts/gen_dummy_weights.py`**
+1. **`examples/tiny_mlp.krb` + `scripts/gen_dummy_weights.py`**
    * Generate a binary `.bin` weight file containing a 2-layer MLP (`input -> linear_relu -> linear -> softmax`).
-   * Write `tiny_mlp.kerb` to `weights_open`, slice both weight matrices with Z3-verified offsets, run forward inference, and print the output.
-2. **`examples/agent_patch_tool.kerb`**
+   * Write `tiny_mlp.krb` to `weights_open`, slice both weight matrices with Z3-verified offsets, run forward inference, and print the output.
+2. **`examples/agent_patch_tool.krb`**
    * A contract-verified AI coding tool that reads a source file, validates path/size constraints, writes an updated file, and runs a shell test command via `exec_cmd`.
 3. **`tests/test_e2e.py`**
    * Automated end-to-end test suite that runs `kerbc build` (Stages 1–6, including `angr` confirmation) and executes the compiled binaries for:
-     * `tiny_mlp.kerb` (verifying inference output matches a Python/NumPy reference within $10^{-5}$).
-     * `agent_patch_tool.kerb` (verifying file read/write and command execution).
-     * `broken_shape.kerb` (verifying compilation is strictly blocked).
+     * `tiny_mlp.krb` (verifying inference output matches a Python/NumPy reference within $10^{-5}$).
+     * `agent_patch_tool.krb` (verifying file read/write and command execution).
+     * `broken_shape.krb` (verifying compilation is strictly blocked).
    * Memory check confirming peak RSS during `kerbc build` (compiler + Z3 + `angr`) stays under **2 GB**.
 
 ### Phase 6 Gate (v1.0 Release Criteria)
@@ -214,12 +214,12 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 
 ### v1.0.0 — Verified AI model & agent tool language ✅
 
-Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lexer/parser/AST, type/scope/purity checker, Z3 source verifier, C99/AVX2 kernel runtime (`runtime/kerb_kernels.c`, 540 LOC at release measurement), C99 codegen + native backend + `angr` machine-code confirmation, and end-to-end tests (`tiny_mlp.kerb`, `agent_patch_tool.kerb`). Released as GitHub tag `v1.0.0` with 227 tests passing and 214 MB peak build RSS.
+Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lexer/parser/AST, type/scope/purity checker, Z3 source verifier, C99/AVX2 kernel runtime (`runtime/kerb_kernels.c`, 540 LOC at release measurement), C99 codegen + native backend + `angr` machine-code confirmation, and end-to-end tests (`tiny_mlp.krb`, `agent_patch_tool.krb`). Released as GitHub tag `v1.0.0` with 227 tests passing and 214 MB peak build RSS.
 
 ### v1.1.0 — Verified AI Agent Sandboxes & Coding-Agent Workflow ✅
 
-* **Sandbox predicates:** `path_safe(root, target)` and `cmd_allowed(prefix, cmd)` wired through `typecheck.py` (purity), `verifier.py` (uninterpreted Z3 predicates discharged by `requires`/guards), `codegen_c.py`, `kerb_kernels.c` (`kerb_path_safe`/`kerb_cmd_allowed`, 602 LOC total), and `verify_binary.py` hooks; demonstrated by `examples/sandboxed_agent.kerb` with unguarded-call Stage 3 rejection tests.
-* **CLI:** `kerbc check/build --json` single-object diagnostics (`status`, `stage`, `file`, `line`, `function`, `violated_contract`, `counter_example`, `binary_path`, `error`) and `--freeze-contracts <ref.kerb>` normalized-AST contract freezing on `check`/`build`; `VERSION = "1.1.0"`.
+* **Sandbox predicates:** `path_safe(root, target)` and `cmd_allowed(prefix, cmd)` wired through `typecheck.py` (purity), `verifier.py` (uninterpreted Z3 predicates discharged by `requires`/guards), `codegen_c.py`, `kerb_kernels.c` (`kerb_path_safe`/`kerb_cmd_allowed`, 602 LOC total), and `verify_binary.py` hooks; demonstrated by `examples/sandboxed_agent.krb` with unguarded-call Stage 3 rejection tests.
+* **CLI:** `kerbc check/build --json` single-object diagnostics (`status`, `stage`, `file`, `line`, `function`, `violated_contract`, `counter_example`, `binary_path`, `error`) and `--freeze-contracts <ref.krb>` normalized-AST contract freezing on `check`/`build`; `VERSION = "1.1.0"`.
 * **Docs:** `SKILL.md` coding-agent guide and a refreshed `README.md` (positioning, pipeline, quickstart, verified metrics, Plane A/B TCB boundary); `SPEC.md`/`ARCHITECTURE.md` synced (flags `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm`, `noinline` codegen rule, Stage 6 SysV ABI handling, Stage 2/3 shape split, `tensor_print`, tightened `weights_dequant_q4` contract).
 * **Gate:** 246 tests passing; sandboxed-agent build peak RSS 219,748 KiB (< 2.0 GB) in 2.66 s; binaries link only `libc`/`libm`.
 
@@ -230,7 +230,7 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 * **Frontend & Mutability:** `let mut`, `AssignStmt` (`x = expr`), and `WhileStmt` (`while cond invariant ... decreases ... { ... }`) in `lexer.py`, `parser.py`, `ast_nodes.py`, and `typecheck.py` (tracking `mutable: bool`, rejecting reassignment of immutable `let`/parameters, requiring pure `bool` invariants and pure `int` `decreases`, excluding `while` from exhaustive-return guarantees).
 * **Stage 3 Z3 Hoare-logic loop proof:** Base-case invariant check, havoc of loop-modified variables with fresh type-constrained symbols, inductive invariant + `0 <= new_dec < old_dec` termination proof, and post-loop `invariant && !cond` state (`z3.If` merging across `if`/`match` branches).
 * **Stage 4–6 split compilation & cut-point confirmation:** `kerb_loop_cutpoint` markers in generated C99, Plane A compiled with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c` and Plane B (`runtime/kerb_kernels.c`, 609 LOC) with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -c`, plus inductive cut-point verification and modular user-function hooking in `verify_binary.py` (`angr`); `VERSION = "1.2.0"`.
-* **Examples & Gate:** `examples/multi_layer_mlp.kerb`, `examples/retry_agent.kerb`, negative Stage 1/2/3/6 loop tests; **266 tests passing**; `multi_layer_mlp.kerb` build peak RSS **286,412 KiB** (< 2.0 GB) in **3.30 s**; binaries link only `libc`/`libm`.
+* **Examples & Gate:** `examples/multi_layer_mlp.krb`, `examples/retry_agent.krb`, negative Stage 1/2/3/6 loop tests; **266 tests passing**; `multi_layer_mlp.krb` build peak RSS **286,412 KiB** (< 2.0 GB) in **3.30 s**; binaries link only `libc`/`libm`.
 
 ---
 
@@ -239,15 +239,15 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 * **Frontend & Typecheck:** `struct Name { field Type ... }`, `Name { f: val }` literals, `Slice<T>` (`int`/`f32`/`bool`), `s[idx]` indexing, `x.field = expr` / `s[idx] = expr` (`let mut` enforced), pure struct field & `.len` access in contracts, and `slice_zeros_{int,f32,bool}(n)`.
 * **Stage 3 Z3 verification:** `SymStruct(type_name, fields)` with per-field invariants/overflow/havoc, `SymSlice(elem_type, len, z3.Array)` with `Select`/`Store`, `z3.K` zero-init, and automatic compile-time bounds obligation `0 <= idx && idx < s.len` on every read and write.
 * **Stage 4–6 codegen, runtime & `angr` ABI:** `KerbStruct_<Name>` C99 typedefs, `KerbSlice { int64_t id; int64_t len; }` and slice arena kernels in `runtime/kerb_kernels.{h,c}` (692 LOC), full SysV AMD64 ABI handling for both register-class (`<= 16B`) and `MEMORY`-class (`> 16B`) structs, and `kerb_slice_*` contract hooks in `verify_binary.py`; `VERSION = "1.3.0"`.
-* **Examples & Gate:** `examples/verified_ledger.kerb` (general-purpose non-AI ledger), `examples/kv_cache_step.kerb` (AI KV-cache step), Stage 2/3/6 negative tests; **280 tests passing**; `verified_ledger.kerb` build peak RSS **236,068 KiB** (< 2.0 GB) in **2.70 s**; binaries link only `libc`/`libm`.
+* **Examples & Gate:** `examples/verified_ledger.krb` (general-purpose non-AI ledger), `examples/kv_cache_step.krb` (AI KV-cache step), Stage 2/3/6 negative tests; **280 tests passing**; `verified_ledger.krb` build peak RSS **236,068 KiB** (< 2.0 GB) in **2.70 s**; binaries link only `libc`/`libm`.
 
 ---
 
 ### v1.4.0 — Multi-File `import`s & Everyday Stdlib Basics ✅
 
-* **Module Loader & `--freeze-contracts`:** Top-level `import "rel/path.kerb"` in `lexer.py`, `parser.py`, `ast_nodes.py`, and `kerbc.py` with canonical path deduplication, circular/missing import rejection at Stage 1, duplicate `fn`/`struct` rejection (single `main` in entry file), and full imported-contract checking under `--freeze-contracts`.
+* **Module Loader & `--freeze-contracts`:** Top-level `import "rel/path.krb"` in `lexer.py`, `parser.py`, `ast_nodes.py`, and `kerbc.py` with canonical path deduplication, circular/missing import rejection at Stage 1, duplicate `fn`/`struct` rejection (single `main` in entry file), and full imported-contract checking under `--freeze-contracts`.
 * **Everyday Stdlib (`typecheck.py`, `verifier.py`, `kerb_kernels.{h,c}`, `verify_binary.py`):** `arg_count()` (pure), `arg_at(i)` (index-keyed symbolic `sym_id` + `0 <= i < arg_count()`), `str_concat(a, b)` (exact sum length + `int64_t` overflow check), `int_to_str(n)` (`str_len(result) > 0`), and `env_get(name)` (`ToolResult<str>`), backed by `kerb_init_args(argc, argv)` in C `main` and Stage 6 `angr` contract hooks.
-* **Gate Metrics:** `292 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `782` LOC, `examples/cli_tool.kerb` building in `3.02s` at `249,888 KiB` (`≈244 MB`) peak RSS.
+* **Gate Metrics:** `292 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `782` LOC, `examples/cli_tool.krb` building in `3.02s` at `249,888 KiB` (`≈244 MB`) peak RSS.
 
 ---
 
@@ -255,7 +255,7 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 * **3D/4D Tensor Types & Contracts (`ast_nodes.py`, `parser.py`, `typecheck.py`, `verifier.py`):** Support `Tensor<DType, [D...]>` for ranks 2, 3, and 4 with `.dim0`–`.dim3` and inner `.rows`/`.cols`, generalized `SymTensor(dims)` in Z3 (`dims[i] > 0`), and all 7 3D/4D built-ins (`weights_slice_f32_3d`, `weights_slice_f32_4d`, `matmul_batched_4d`, `transpose_4d_last2`, `scale_4d`, `softmax_4d`, `tensor_print_4d`).
 * **Runtime & OpenMP (`kerb_kernels.{h,c}`, `backend.py`, `verify_binary.py`):** Generalized `KerbTensor { int64_t id; int64_t rank; int64_t dims[4]; }` (`48` bytes, `MEMORY`-class ABI), AVX2/FMA + OpenMP (`#pragma omp parallel for schedule(static)`) parallelized kernels compiled with `-fopenmp` in Plane B and linked with `-fopenmp -lm`, plus Stage 6 `angr` contract hooks for all 3D/4D kernels.
-* **Gate Metrics:** `301 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `986` LOC, `examples/multi_head_attention.kerb` building in `3.98s` at `223,944 KiB` (`≈219 MB`) peak RSS and matching Python reference across `OMP_NUM_THREADS=1/4/8`.
+* **Gate Metrics:** `301 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `986` LOC, `examples/multi_head_attention.krb` building in `3.98s` at `223,944 KiB` (`≈219 MB`) peak RSS and matching Python reference across `OMP_NUM_THREADS=1/4/8`.
 
 ---
 
@@ -265,34 +265,37 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 * **Types & Contracts (`typecheck.py`, `verifier.py`):** Extend `Slice<T>` to `str` (`slice_zeros_str(n)`, `SymSlice` tracking per-element lengths `>= 0` and non-aliasing `sym_id` arrays across `Store`/`Select`), register `str_byte_at(s, i)` (`0 <= i < str_len(s)`, pure `0..255`), `str_slice(s, start, end)` (`0 <= start <= end <= str_len(s)`, pure, exact `end - start` length and range-safe `sym_id`), and `exec_cmd_status(cmd)`.
 * **Runtime & Stage 6 (`kerb_kernels.{h,c}`, `codegen_c.py`, `verify_binary.py`):** `kerb_str_byte_at`, zero-copy `kerb_str_slice`, `kerb_slice_{zeros,get,set}_str` in the `1024`-slot slice arena, `kerb_exec_cmd_status` via `system()` + `WEXITSTATUS`, and matching `angr` kernel hooks + concrete scratch-backed `KerbStr` handling; `VERSION = "1.6.0"`.
-* **Gate Metrics:** `307 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `1044` LOC, `examples/mini_lexer.kerb` building in `9.50s` at `264,944 KiB` (`≈259 MB`) peak RSS.
+* **Gate Metrics:** `307 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `1044` LOC, `examples/mini_lexer.krb` building in `9.50s` at `264,944 KiB` (`≈259 MB`) peak RSS.
 
 ---
 
 ### v2.0.0 — Self-Hosted `kerbc` Rewritten in Kerb (Fixed-Point Bootstrap) ✅
 
-* **Runtime & Toolchain (`runtime/kerb_kernels.{h,c}`, `scripts/verify_toolchain.sh`, `src/`):** Added `fs_append(path, content) ToolResult<bool>`, raised arena capacities (`KERB_MAX_SLICES=65536`, `KERB_MAX_STRINGS=1048576`), added `python -m src.verify_binary` standalone Stage 6 entry point, updated `scripts/verify_toolchain.sh` to verify native `z3` CLI (Z3 5.5.0), and bumped `VERSION = "2.0.0"` in `kerbc.py` and `compiler/kerbc_main.kerb`.
-* **Self-Hosted Compiler (`compiler/*.kerb`, 7,152 LOC):** Implemented all Stages 1–5 natively in verified Kerb (`lexer.kerb` 544 LOC, `parser.kerb` 1263 LOC, `typecheck.kerb` 1824 LOC, `verifier.kerb` 2039 LOC emitting SMT-LIB2 to `z3`, `codegen_c.kerb` 948 LOC, and `kerbc_main.kerb` 534 LOC driving `cc` and external Stage 6 `src.verify_binary`), verified through all 6 stages by `kerbc.py` and self-compiled in Stage 2.
-* **Fixed-Point Bootstrap & Gate Metrics:** `build/kerbc-stage1` builds `build/kerbc-stage2` in `8:03.99` at `1,381,352 KiB` (< 2.0 GB) peak RSS; Stage 1 vs. Stage 2 generated C99 matches byte-for-byte (`sha256sum`: `58c4a2d42c8165e0629bb10f6650b4b9c062e32d33ab63cfa6c8915e8e35cf3e`); `build/kerbc-stage2` links only `libc`/`libm`/`libgomp.so.1`; `build/kerbc-stage2 build examples/multi_head_attention.kerb` runs in `2.80s` at `186,636 KiB` peak RSS; **323 tests passing** (`pytest tests/`, including `tests/test_self_host.py`); `runtime/kerb_kernels.c` at `1052` LOC.
+* **Runtime & Toolchain (`runtime/kerb_kernels.{h,c}`, `scripts/verify_toolchain.sh`, `src/`):** Added `fs_append(path, content) ToolResult<bool>`, raised arena capacities (`KERB_MAX_SLICES=65536`, `KERB_MAX_STRINGS=1048576`), added `python -m src.verify_binary` standalone Stage 6 entry point, updated `scripts/verify_toolchain.sh` to verify native `z3` CLI (Z3 5.5.0), and bumped `VERSION = "2.0.0"` in `kerbc.py` and `compiler/kerbc_main.krb`.
+* **Self-Hosted Compiler (`compiler/*.krb`, 7,152 LOC):** Implemented all Stages 1–5 natively in verified Kerb (`lexer.krb` 544 LOC, `parser.krb` 1263 LOC, `typecheck.krb` 1824 LOC, `verifier.krb` 2039 LOC emitting SMT-LIB2 to `z3`, `codegen_c.krb` 948 LOC, and `kerbc_main.krb` 534 LOC driving `cc` and external Stage 6 `src.verify_binary`), verified through all 6 stages by `kerbc.py` and self-compiled in Stage 2.
+* **Fixed-Point Bootstrap & Gate Metrics:** `build/kerbc-stage1` builds `build/kerbc-stage2` in `8:03.99` at `1,381,352 KiB` (< 2.0 GB) peak RSS; Stage 1 vs. Stage 2 generated C99 matches byte-for-byte (`sha256sum`: `58c4a2d42c8165e0629bb10f6650b4b9c062e32d33ab63cfa6c8915e8e35cf3e`); `build/kerbc-stage2` links only `libc`/`libm`/`libgomp.so.1`; `build/kerbc-stage2 build examples/multi_head_attention.krb` runs in `2.80s` at `186,636 KiB` peak RSS; **323 tests passing** (`pytest tests/`, including `tests/test_self_host.py`); `runtime/kerb_kernels.c` at `1052` LOC.
 
 ---
 
 ### v2.1.0 — Dual-Solver Cross-Checking (`Z3` + `CVC5`) & Soundness Mutation Fuzzer ✅
 
-* **Independent `cvc5` & Portable SMT-LIB2:** Installed native `cvc5` (`1.1.2`) alongside `z3` (`5.5.0`), updated `scripts/verify_toolchain.sh` to validate both solvers, and switched `compiler/verifier.kerb` headers to portable `(set-logic ALL)` with CLI timeout flags (`z3 -T:<s>`, `cvc5 --incremental --tlimit=<ms>`).
-* **Stage 3 `--dual-solver` Parity (`compiler/verifier.kerb`, `compiler/kerbc_main.kerb`, `src/verifier.py`, `kerbc.py`):** Added fail-closed `--dual-solver` to `check`/`build`/`run` requiring independent `unsat` consensus from both `z3` and `cvc5` before Stage 4 codegen (emitting `"solvers": ["z3", "cvc5"]` in `--json`, aborting on missing `cvc5`, `sat`/`unknown`, or solver disagreement); bumped `VERSION = "2.1.0"`.
-* **Automated Soundness-Mutation Suite (`tests/test_soundness_fuzz.py`) & Bootstrap Metrics:** Tested **42 total broken mutations** (`36` Stage 3 mutations covering slices, strings, 2D/4D tensors, weight bounds, overflow/div0, `while` invariants/`decreases`, `path_safe`/`cmd_allowed` aliasing, `arg_at`, and `struct`s under both `z3` and `--dual-solver` across Python & native + `3` `--freeze-contracts` + `3` Stage 6 ELF contract/byte mutations) enforcing **0 / 42 false accepts (0%)**; **328 tests passing** (`pytest tests/`); `build/kerbc-stage2` fixed-point build in `4:54.71` at `1,005,552 KiB` peak RSS (`sha256sum`: `882f3d221212900efd47f99cab30ccdbb9e9d3c878a613531bbf1ce392ae78ec`); `./build/kerbc-stage2 build --dual-solver examples/multi_head_attention.kerb` in `3.58s` at `186,796 KiB` peak RSS; `compiler/*.kerb` at `7,369` LOC, `runtime/kerb_kernels.c` at `1,052` LOC.
+* **Independent `cvc5` & Portable SMT-LIB2:** Installed native `cvc5` (`1.1.2`) alongside `z3` (`5.5.0`), updated `scripts/verify_toolchain.sh` to validate both solvers, and switched `compiler/verifier.krb` headers to portable `(set-logic ALL)` with CLI timeout flags (`z3 -T:<s>`, `cvc5 --incremental --tlimit=<ms>`).
+* **Stage 3 `--dual-solver` Parity (`compiler/verifier.krb`, `compiler/kerbc_main.krb`, `src/verifier.py`, `kerbc.py`):** Added fail-closed `--dual-solver` to `check`/`build`/`run` requiring independent `unsat` consensus from both `z3` and `cvc5` before Stage 4 codegen (emitting `"solvers": ["z3", "cvc5"]` in `--json`, aborting on missing `cvc5`, `sat`/`unknown`, or solver disagreement); bumped `VERSION = "2.1.0"`.
+* **Automated Soundness-Mutation Suite (`tests/test_soundness_fuzz.py`) & Bootstrap Metrics:** Tested **42 total broken mutations** (`36` Stage 3 mutations covering slices, strings, 2D/4D tensors, weight bounds, overflow/div0, `while` invariants/`decreases`, `path_safe`/`cmd_allowed` aliasing, `arg_at`, and `struct`s under both `z3` and `--dual-solver` across Python & native + `3` `--freeze-contracts` + `3` Stage 6 ELF contract/byte mutations) enforcing **0 / 42 false accepts (0%)**; **328 tests passing** (`pytest tests/`); `build/kerbc-stage2` fixed-point build in `4:54.71` at `1,005,552 KiB` peak RSS (`sha256sum`: `882f3d221212900efd47f99cab30ccdbb9e9d3c878a613531bbf1ce392ae78ec`); `./build/kerbc-stage2 build --dual-solver examples/multi_head_attention.krb` in `3.58s` at `186,796 KiB` peak RSS; `compiler/*.krb` at `7,369` LOC, `runtime/kerb_kernels.c` at `1,052` LOC.
 
 ---
 
-## Post-v2.1.0 Roadmap (`v2.2`–`v2.5`, Planned)
+### v2.2.0 — `.krb` Extension Switch, Zero-Cost Proven-Bounds Elimination & Flagship Speed Benchmarks ✅
+
+* **Canonical `.krb` Extension Migration:** Renamed all tracked compiler (`compiler/*.krb`) and example (`examples/**/*.krb`) sources to `.krb` (`git ls-files '*.kerb'` empty), updated all module `import`s, CLI/compiler defaults, tests, and GitHub repository metadata (`gh repo edit --description`), while retaining `.kerb` as a backward-compatible legacy CLI alias (`test_legacy_kerb_extension_backward_compatible`); bumped `VERSION = "2.2.0"` in `kerbc.py` and `compiler/kerbc_main.krb`.
+* **Zero-Cost Proven-Bounds Elimination (`runtime/kerb_kernels.{h,c}`, `codegen_c.{py,krb}`, `src/verify_binary.py`):** Exposed `g_kerb_slice_ptrs` and 8 branch-free `static inline` `kerb_slice_{get,set}_{int,f32,bool,str}_unchecked` accessors in `runtime/kerb_kernels.h` (retaining checked helpers in `kerb_kernels.c` for C runtime unit tests), lowered verified Stage 4 slice reads/writes to unchecked accessors once Stage 3 proves `0 <= idx && idx < s.len`, and upgraded Stage 6 (`src/verify_binary.py`) with virtual slice backing regions (`_on_slice_mem_before` / `_on_slice_mem_read_after`, catching folded `base + offset` addresses and blocking out-of-bounds inlined accesses) plus a contract hook for `kerb_gen_str_equal`.
+* **Flagship Benchmark Suite (`benchmarks/slice_pipeline.krb`, `benchmarks/run_benchmarks.py`):** 40,000,000 verified slice transforms (`N=50000, rounds=800`, checksum `167733`, final sum `812957`) comparing twice-verified Kerb (`135.41 ms` median) against unproven bounds-checked C `-O3` (`384.60 ms`, **2.84x speedup**), unproven raw-pointer C `-O3` (`179.28 ms`), and Python 3.12 (`5161.01 ms`, **38.11x speedup**).
+* **Security & Soundness Hardening (`tests/test_hardening_v22.py`):** Closed all Part B Critical/High/Medium audit findings in lockstep across `src/`, `compiler/*.krb`, and `runtime/kerb_kernels.{h,c}`: value-copy `kerb_slice_clone_*` emission on slice copies and forwarded/mutated slice params, fail-closed `abort()` on slice/string OOM & arena exhaustion, fail-closed verifier capacity checks, `--allow-tool-overrides` gating + SMT-LIB2 solver sanity probes + Stage 6 `KERB_STAGE6_VERIFIED:<sha256>:<fn_count>` handshake, strict Stage 6 rejection of unexpected `unconstrained`/`deadended` paths, `f32` non-zero division + banning `f32` comparisons in contracts, canonical `realpath` symlink/relative/prefix-spoof `kerb_path_safe` and word-boundary metacharacter-blocking `kerb_cmd_allowed`, `offset % 4 == 0` alignment checks, `--dual-solver`/`--freeze-contracts` parity on `run` including `struct`s, UTF-8 `str_len` parity, safety obligations inside contracts, and PID-scoped verifier temp files (`getpid()`).
+* **Gate Metrics & Fixed-Point Bootstrap:** **339 tests passing** (`pytest tests/`), including `tests/test_soundness_fuzz.py` (**0 / 48 false accepts** across 41 Stage 3 mutations + 3 `--freeze-contracts` + 4 Stage 6 ELF mutations) and `tests/test_hardening_v22.py` (9 tests); Stage 1 → Stage 2 → Stage 3 generated C99 matches byte-for-byte (`sha256sum`: `f00a9bdaa54690d9e795ca23d46cf99e25772e54f651765e18ad30a6f4428ccc`); Stage 1 build in `6:08.72` at `999,376 KiB` peak RSS and Stage 2 fixed-point build in `6:14.24` at `1,139,928 KiB` (< 2.0 GB) peak RSS; `./build/kerbc-stage2 build --dual-solver benchmarks/slice_pipeline.krb` in `3.57s` at `222,720 KiB` peak RSS; `compiler/*.krb` at `7,743` LOC, `runtime/kerb_kernels.c` at `1,043` LOC.
 
 ---
 
-### `v2.2.0` — Zero-Cost Proven-Bounds Elimination & Flagship Speed Benchmarks
-
-* **Proven-Unchecked Lowering:** Once Stage 3 proves `0 <= idx && idx < s.len` (and Stage 6 confirms the compiled instructions), emit proven-unchecked inline slice/buffer accesses in Plane A C99, eliminating redundant runtime bounds checks in hot loops while preserving full mathematical memory safety.
-* **Flagship Head-to-Head Benchmarks:** Add reproducible benchmark suites (e.g., a verified zero-bounds-check parser/compressor and quantized tensor kernel) demonstrating verified Kerb matching or beating unproven C, Go, and Python implementations.
+## Post-v2.2.0 Roadmap (`v2.3`–`v2.5`, Planned)
 
 ---
 
@@ -304,7 +307,7 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ### `v2.4.0` — Verified Package Manager (`kerb.toml` + `kerbc pkg`)
 
-* **Manifest & Lockfile:** Add a lightweight `kerb.toml` manifest and Git-tag + SHA-256 lockfile format for third-party `.kerb` dependencies.
+* **Manifest & Lockfile:** Add a lightweight `kerb.toml` manifest and Git-tag + SHA-256 lockfile format for third-party `.krb` dependencies.
 * **Default Supply-Chain Verification:** `kerbc pkg install` automatically executes Stage 1–6 Z3 + `angr` verification on every resolved dependency before allowing any downstream project to import or link it.
 
 ---

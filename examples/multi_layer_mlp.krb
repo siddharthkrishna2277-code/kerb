@@ -4,7 +4,8 @@ fn mlp_layers(
     start_offset int,
     num_layers int
 ) Tensor<f32, [M, D]>
-    requires start_offset >= 0
+    requires start_offset >= 0 && start_offset <= 1000000000
+    requires start_offset % 4 == 0
     requires num_layers >= 0 && num_layers <= 1024
     requires x.cols <= 1024
     requires start_offset + (num_layers * (x.cols * x.cols * 4)) <= w.size

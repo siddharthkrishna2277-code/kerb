@@ -1,4 +1,4 @@
-"""Generate deterministic batched 4D Q/K/V weights for examples/multi_head_attention.kerb.
+"""Generate deterministic batched 4D Q/K/V weights for examples/multi_head_attention.krb.
 
 Binary layout (little-endian float32, row-major, shape [B=2, H=4, T=32, D=16]):
   offset     0: Q [2, 4, 32, 16] (16384 bytes)

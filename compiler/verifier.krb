@@ -1,6 +1,6 @@
 // Self-hosted Kerb v2.0.0 Modular Stage 3 SMT-LIB2 Verifier (native z3 CLI)
 
-import "typecheck.kerb"
+import "typecheck.krb"
 
 // VState arena layout (reset cleanly per verified function):
 // v.ints (len 32768):
@@ -38,12 +38,31 @@ struct VState {
 }
 
 fn new_vstate() VState {
-    let vi = slice_zeros_int(32768)
+    let mut mvi = slice_zeros_int(32768)
     let vs = slice_zeros_str(24576)
-    let mut mvi = vi
     mvi[7] = 1
     mvi[9] = -1
     return VState { ints: mvi, strs: vs }
+}
+
+fn v_set_fatal(v VState, msg str) int {
+    if vget_int(v, 18) == 0 {
+        vset_int(v, 18, 1)
+        vset_str(v, 8206, msg)
+    }
+    return 0
+}
+
+fn v_cap_fail(v VState, msg str) int {
+    return v_set_fatal(v, safe_cat("verifier capacity exceeded: ", msg))
+}
+
+fn check_v_fatal(c Compiler, v VState, fnd int) bool {
+    if vget_int(v, 18) != 0 && !has_err(c) {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, node_s(c, fnd), "", vget_str(v, 8206))
+        return true
+    }
+    return has_err(c)
 }
 
 fn vget_int(v VState, idx int) int {
@@ -103,8 +122,12 @@ fn emit_fact(v VState, cond str) int {
             vset_str(v, 15156 + tot, cond)
             vset_int(v, 16, tot + 1)
             let fl = vget_int(v, 24186 + (d - 1) * 2 + 1)
-            if fl >= 0 && fl < 1024 { vset_int(v, 24186 + (d - 1) * 2 + 1, fl + 1) }
+            if fl >= 0 && fl < 1024 { vset_int(v, 24186 + (d - 1) * 2 + 1, fl + 1) } else { v_cap_fail(v, "guard fact frame overflow") }
+        } else {
+            v_cap_fail(v, "guard fact pool exceeded 1024 entries")
         }
+    } else if d > 64 {
+        v_cap_fail(v, "guard fact nesting exceeded 64 levels")
     }
     return 0
 }
@@ -200,6 +223,8 @@ fn reg_display(v VState, smt str, disp str) int {
         vset_str(v, 16456 + cnt, smt)
         vset_str(v, 16712 + cnt, disp)
         vset_int(v, 11, cnt + 1)
+    } else {
+        v_cap_fail(v, "display variable table exceeded 256 entries")
     }
     return 0
 }
@@ -207,7 +232,10 @@ fn reg_display(v VState, smt str, disp str) int {
 fn queue_obligation(v VState, cond_safe str, file str, line int, desc str) int {
     if vget_int(v, 7) == 0 { return 0 }
     let oi = vget_int(v, 4)
-    if oi < 0 || oi >= 1024 { return 0 }
+    if oi < 0 || oi >= 1024 {
+        v_cap_fail(v, "more than 1024 verification obligations in function")
+        return 0
+    }
     vset_int(v, 22650 + oi, line)
     vset_str(v, 11572 + oi, file)
     vset_str(v, 12596 + oi, desc)
@@ -283,7 +311,10 @@ fn sym_s2(v VState, id int) str {
 
 fn new_sym(v VState, kind int, a int, b int, aux int, s1 str, s2 str) int {
     let id = vget_int(v, 0)
-    if id < 0 || id >= 4096 { return 0 }
+    if id < 0 || id >= 4096 {
+        v_cap_fail(v, "symbolic value table exceeded 4096 entries")
+        return 0
+    }
     let base = 100 + id * 4
     vset_int(v, base, kind)
     vset_int(v, base + 1, a)
@@ -301,6 +332,7 @@ fn new_td_slot(v VState) int {
         vset_int(v, 15, ti + 1)
         return ti
     }
+    v_cap_fail(v, "tensor/slice metadata table exceeded 1024 entries")
     return 0
 }
 
@@ -320,7 +352,10 @@ fn td_set(v VState, ti int, k int, s str) int {
 
 fn fcell_push(v VState, fname str, fsym int, nxt int) int {
     let cell = vget_int(v, 1)
-    if cell < 0 || cell >= 2048 { return -1 }
+    if cell < 0 || cell >= 2048 {
+        v_cap_fail(v, "struct field cell table exceeded 2048 entries")
+        return -1
+    }
     vset_int(v, 16500 + cell * 2, fsym)
     vset_int(v, 16500 + cell * 2 + 1, nxt)
     vset_str(v, 8500 + cell, fname)
@@ -796,6 +831,8 @@ fn venv_put(v VState, name str, sym_id int) int {
         vset_int(v, 21624 + bc, d)
         vset_str(v, 10548 + bc, name)
         vset_int(v, 2, bc + 1)
+    } else {
+        v_cap_fail(v, "verifier binding table exceeded 1024 entries")
     }
     return 0
 }
@@ -960,6 +997,10 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
     let rs = eval_expr_sub(c, v, node_b(c, e), depth + 1)
     let lk = sym_kind(v, ls)
     if op == "==" || op == "!=" {
+        if vget_int(v, 17) != 0 && (lk == 3 || sym_kind(v, rs) == 3) {
+            v_set_fatal(v, "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)")
+            return new_sym(v, 2, 0, -1, -1, "false", "")
+        }
         let mut eq = ""
         if lk == 4 {
             let rhs_eq = safe_cat4(sym_s1(v, rs), ") (= ", sym_s2(v, ls), safe_cat3(" ", sym_s2(v, rs), "))"))
@@ -973,9 +1014,16 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
     let lv = sym_s1(v, ls)
     let rv = sym_s1(v, rs)
     if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        if vget_int(v, 17) != 0 && (lk == 3 || sym_kind(v, rs) == 3) {
+            v_set_fatal(v, "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)")
+            return new_sym(v, 2, 0, -1, -1, "false", "")
+        }
         return new_sym(v, 2, 0, -1, -1, safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")")), "")
     }
     if lk == 3 {
+        if op == "/" && vget_int(v, 7) != 0 {
+            queue_obligation(v, safe_cat3("(not (= ", rv, " 0.0))"), node_file(c, e), node_line(c, e), safe_cat("division by zero in ", expr_to_str(c, e, 0)))
+        }
         return new_sym(v, 3, 0, -1, -1, safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")")), "")
     }
     if op == "+" || op == "-" || op == "*" {
@@ -1031,12 +1079,14 @@ fn eval_field(c Compiler, v VState, e int, depth int) int
     return 0
 }
 
-fn translate_contract_conj(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int) str
+fn translate_contract_conj_ex(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int, check_safety bool) str
     requires arg_syms.len >= 64
 {
     let outer_obl = vget_int(v, 7)
     let outer_res = vget_int(v, 9)
-    vset_int(v, 7, 0)
+    let outer_inc = vget_int(v, 17)
+    if !check_safety { vset_int(v, 7, 0) }
+    vset_int(v, 17, 1)
     vset_int(v, 9, res_sym)
     venv_push(v)
     let mut pc = node_a(c, fnd)
@@ -1067,10 +1117,18 @@ fn translate_contract_conj(c Compiler, v VState, fnd int, want_kind str, arg_sym
         cc = ls_next(c, cc)
         steps = steps + 1
     }
+    if cc >= 0 { v_cap_fail(v, "function exceeded 64 contract clauses") }
     venv_pop(v)
     vset_int(v, 9, outer_res)
+    vset_int(v, 17, outer_inc)
     vset_int(v, 7, outer_obl)
     return conj
+}
+
+fn translate_contract_conj(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int) str
+    requires arg_syms.len >= 64
+{
+    return translate_contract_conj_ex(c, v, fnd, want_kind, arg_syms, argc, res_sym, false)
 }
 
 fn contract_desc(c Compiler, fnd int, want_kind str) str {
@@ -1149,8 +1207,7 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
 {
     let fname = node_s(c, e)
-    let args = slice_zeros_int(64)
-    let mut margs = args
+    let mut margs = slice_zeros_int(64)
     let mut argc = 0
     let mut ac = node_a(c, e)
     while ac >= 0 && argc < 64
@@ -1287,6 +1344,8 @@ fn add_mod_var(v VState, name str) int {
     if mc >= 0 && mc < 256 {
         vset_str(v, 16200 + mc, name)
         vset_int(v, 14, mc + 1)
+    } else {
+        v_cap_fail(v, "loop modified variable table exceeded 256 entries")
     }
     return 0
 }
@@ -1410,6 +1469,7 @@ fn check_verif_block(c Compiler, v VState, head int, is_top bool, depth int) int
         cell = ls_next(c, cell)
         steps = steps + 1
     }
+    if cell >= 0 { v_cap_fail(v, "block exceeded 4096 statements") }
     if !is_top { venv_pop(v) }
     return 0
 }
@@ -1455,8 +1515,7 @@ fn v_return_stmt(c Compiler, v VState, st int) int {
     let fnd = fn_ast(c, find_fn_idx(c, vget_str(v, 8205)))
     let res = eval_expr(c, v, node_a(c, st), 0)
     if fnd < 0 || vget_int(v, 7) == 0 { return 0 }
-    let args = slice_zeros_int(64)
-    let mut margs = args
+    let mut margs = slice_zeros_int(64)
     let mut argc = 0
     let mut pc = node_a(c, fnd)
     while pc >= 0 && argc < 64
@@ -1467,7 +1526,7 @@ fn v_return_stmt(c Compiler, v VState, st int) int {
         argc = argc + 1
         pc = ls_next(c, pc)
     }
-    let ens = translate_contract_conj(c, v, fnd, "ensures", margs, argc, res)
+    let ens = translate_contract_conj_ex(c, v, fnd, "ensures", margs, argc, res, true)
     if str_len(ens) > 0 {
         queue_obligation(v, ens, node_file(c, st), node_line(c, st), contract_desc(c, fnd, "ensures"))
     }
@@ -1528,10 +1587,10 @@ fn v_if_stmt(c Compiler, v VState, st int, depth int) int
 }
 
 fn eval_spec_expr(c Compiler, v VState, e int) int {
-    let saved = vget_int(v, 7)
-    vset_int(v, 7, 0)
+    let saved_inc = vget_int(v, 17)
+    vset_int(v, 17, 1)
     let res = eval_expr(c, v, e, 0)
-    vset_int(v, 7, saved)
+    vset_int(v, 17, saved_inc)
     return res
 }
 
@@ -1934,19 +1993,6 @@ fn parse_obl_index(raw str) int {
     return -1
 }
 
-fn process_solver_line(line str, oc int, mst Slice<str>, cur_obl int) int
-    requires oc >= 0 && oc <= 1024 && mst.len >= 1024
-{
-    if str_len(line) == 0 { return cur_obl }
-    let oid = parse_obl_index(line)
-    if oid >= 0 { return oid }
-    let mut out = mst
-    if cur_obl >= 0 && cur_obl < oc && cur_obl < 1024 && str_len(out[cur_obl]) == 0 {
-        out[cur_obl] = line
-    }
-    return cur_obl
-}
-
 fn find_line_end(out_s str, on int, p int) int
     requires on == str_len(out_s) && p >= 0 && p <= on
     ensures result >= p && result <= on
@@ -1959,18 +2005,11 @@ fn find_line_end(out_s str, on int, p int) int
     return nl
 }
 
-fn parse_solver_results(out_s str, oc int, out_st Slice<str>) int
-    requires oc >= 0 && oc <= 1024 && out_st.len >= 1024
+fn parse_solver_results(out_s str, oc int) Slice<str>
+    requires oc >= 0 && oc <= 1024
+    ensures result.len >= 1024
 {
-    let mut mst = out_st
-    let mut zi = 0
-    while zi < oc && zi < 1024
-        invariant zi >= 0 && zi <= oc && mst.len >= 1024
-        decreases oc - zi
-    {
-        mst[zi] = ""
-        zi = zi + 1
-    }
+    let mut mst = slice_zeros_str(1024)
     let on = str_len(out_s)
     let mut p = 0
     let mut cur_obl = -1
@@ -1979,10 +2018,20 @@ fn parse_solver_results(out_s str, oc int, out_st Slice<str>) int
         decreases on - p
     {
         let nl = find_line_end(out_s, on, p)
-        cur_obl = process_solver_line(trim_cr(str_slice(out_s, p, nl)), oc, mst, cur_obl)
+        let line = trim_cr(str_slice(out_s, p, nl))
+        if str_len(line) > 0 {
+            let oid = parse_obl_index(line)
+            if oid >= 0 {
+                cur_obl = oid
+            } else {
+                if cur_obl >= 0 && cur_obl < oc && cur_obl < 1024 && str_len(mst[cur_obl]) == 0 {
+                    mst[cur_obl] = line
+                }
+            }
+        }
         if nl < on { p = nl + 1 } else { p = on }
     }
-    return 0
+    return mst
 }
 
 fn report_obl_failure(c Compiler, v VState, fnd int, oi int, dual bool, zs str, cs str) int
@@ -2037,11 +2086,15 @@ fn eval_obl_loop(c Compiler, v VState, fnd int, oc int, z3_st Slice<str>, cvc5_s
     return 0
 }
 
-fn exec_z3_and_parse(c Compiler, fnd int, z3bin str, tsec int, rpath str, opath str, oc int, z3_st Slice<str>) int
-    requires oc >= 0 && oc <= 1024 && z3_st.len >= 1024
+fn exec_z3_and_parse(c Compiler, v VState, fnd int, z3bin str, tsec int, rpath str, opath str, oc int) Slice<str>
+    requires oc >= 0 && oc <= 1024
+    ensures result.len >= 1024
 {
     let fname = node_s(c, fnd)
-    if str_len(opath) == 0 { return 1 }
+    if str_len(opath) == 0 {
+        vset_int(v, 19, 1)
+        return slice_zeros_str(1024)
+    }
     let cmd = safe_cat4(safe_cat4(z3bin, " -T:", int_to_str(tsec), " -smt2 "), rpath, " > ", opath)
     let mut rc = -1
     if str_len(cmd) > 0 { rc = exec_cmd_status(cmd) }
@@ -2051,19 +2104,23 @@ fn exec_z3_and_parse(c Compiler, fnd int, z3bin str, tsec int, rpath str, opath 
         ok(s) => { otxt = s }
         err(e) => {
             set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to read z3 solver output")
-            return 1
+            vset_int(v, 19, 1)
+            return slice_zeros_str(1024)
         }
     }
-    parse_solver_results(otxt, oc, z3_st)
-    if rc != 0 && rc != 1 { return rc }
-    return 0
+    if rc != 0 && rc != 1 { vset_int(v, 19, rc) } else { vset_int(v, 19, 0) }
+    return parse_solver_results(otxt, oc)
 }
 
-fn exec_cvc5_and_parse(c Compiler, fnd int, c5bin str, tms int, rpath str, opath2 str, oc int, cvc5_st Slice<str>) int
-    requires oc >= 0 && oc <= 1024 && cvc5_st.len >= 1024
+fn exec_cvc5_and_parse(c Compiler, v VState, fnd int, c5bin str, tms int, rpath str, opath2 str, oc int) Slice<str>
+    requires oc >= 0 && oc <= 1024
+    ensures result.len >= 1024
 {
     let fname = node_s(c, fnd)
-    if str_len(opath2) == 0 { return 1 }
+    if str_len(opath2) == 0 {
+        vset_int(v, 19, 1)
+        return slice_zeros_str(1024)
+    }
     let cmd2 = safe_cat4(safe_cat4(c5bin, " --incremental --tlimit=", int_to_str(tms), " --lang=smt2 "), rpath, " > ", safe_cat4(opath2, " 2>> ", opath2, ""))
     let mut rc2 = -1
     if str_len(cmd2) > 0 { rc2 = exec_cmd_status(cmd2) }
@@ -2073,12 +2130,12 @@ fn exec_cvc5_and_parse(c Compiler, fnd int, c5bin str, tms int, rpath str, opath
         ok(s) => { otxt2 = s }
         err(e) => {
             set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to read cvc5 solver output")
-            return 1
+            vset_int(v, 19, 1)
+            return slice_zeros_str(1024)
         }
     }
-    parse_solver_results(otxt2, oc, cvc5_st)
-    if rc2 != 0 && rc2 != 1 { return rc2 }
-    return 0
+    if rc2 != 0 && rc2 != 1 { vset_int(v, 19, rc2) } else { vset_int(v, 19, 0) }
+    return parse_solver_results(otxt2, oc)
 }
 
 fn prepare_run_smt2(dp str, bp str, rpath str) bool {
@@ -2095,14 +2152,6 @@ fn prepare_run_smt2(dp str, bp str, rpath str) bool {
     return true
 }
 
-fn maybe_exec_cvc5(c Compiler, fnd int, tms int, rpath str, opath2 str, oc int, cvc5_st Slice<str>) int
-    requires oc >= 0 && oc <= 1024 && cvc5_st.len >= 1024
-{
-    if !(c.meta.len > 27 && c.meta[27] != 0) || has_err(c) { return 0 }
-    if c.diag.len <= 11 { return 0 }
-    return exec_cvc5_and_parse(c, fnd, c.diag[11], tms, rpath, opath2, oc, cvc5_st)
-}
-
 fn finish_solver_status(c Compiler, fnd int, dual bool, rc int, rc2 int, rm_v str) int {
     let fname = node_s(c, fnd)
     if !has_err(c) {
@@ -2116,9 +2165,13 @@ fn finish_solver_status(c Compiler, fnd int, dual bool, rc int, rc2 int, rm_v st
     return 0
 }
 
-fn run_solver_phase(c Compiler, v VState, fnd int, base str, z3_st Slice<str>, cvc5_st Slice<str>) int {
+fn run_solver_phase(c Compiler, v VState, fnd int, base str) int {
     let oc = vget_int(v, 4)
-    if oc <= 0 || oc > 1024 || z3_st.len < 1024 || cvc5_st.len < 1024 || c.diag.len <= 11 {
+    if oc > 1024 {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, node_s(c, fnd), "", "verifier capacity exceeded: more than 1024 verification obligations in function")
+        return 0
+    }
+    if oc <= 0 || c.diag.len <= 11 {
         return 0
     }
     let fname = node_s(c, fnd)
@@ -2138,9 +2191,15 @@ fn run_solver_phase(c Compiler, v VState, fnd int, base str, z3_st Slice<str>, c
     if c.meta.len > 18 && c.meta[18] > 0 && c.meta[18] <= 600000 { tms = c.meta[18] }
     let mut tsec = (tms + 999) / 1000
     if tsec < 1 { tsec = 1 }
-    let rc = exec_z3_and_parse(c, fnd, z3bin, tsec, rpath, opath, oc, z3_st)
-    let rc2 = maybe_exec_cvc5(c, fnd, tms, rpath, opath2, oc, cvc5_st)
+    let z3_st = exec_z3_and_parse(c, v, fnd, z3bin, tsec, rpath, opath, oc)
+    let rc = vget_int(v, 19)
     let dual = c.meta.len > 27 && c.meta[27] != 0
+    let mut cvc5_st = slice_zeros_str(1024)
+    let mut rc2 = 0
+    if dual && !has_err(c) && c.diag.len > 11 {
+        cvc5_st = exec_cvc5_and_parse(c, v, fnd, c.diag[11], tms, rpath, opath2, oc)
+        rc2 = vget_int(v, 19)
+    }
     if !has_err(c) {
         eval_obl_loop(c, v, fnd, oc, z3_st, cvc5_st, dual)
     }
@@ -2150,6 +2209,8 @@ fn run_solver_phase(c Compiler, v VState, fnd int, base str, z3_st Slice<str>, c
 }
 
 fn assume_fn_requires(c Compiler, v VState, fnd int) int {
+    let saved_inc = vget_int(v, 17)
+    vset_int(v, 17, 1)
     let mut cc = node_c(c, fnd)
     let mut csteps = 0
     while cc >= 0 && csteps < 64
@@ -2164,19 +2225,70 @@ fn assume_fn_requires(c Compiler, v VState, fnd int) int {
         cc = ls_next(c, cc)
         csteps = csteps + 1
     }
+    if cc >= 0 { v_cap_fail(v, "function exceeded 64 contract clauses") }
+    vset_int(v, 17, saved_inc)
     return 0
 }
 
-fn verify_function_z3(c Compiler, fnd int, z3_st Slice<str>, cvc5_st Slice<str>) int
-    requires z3_st.len >= 1024 && cvc5_st.len >= 1024
-{
+fn trim_ws_first_line(s str) str {
+    let n = str_len(s)
+    let mut i = 0
+    while i < n && (str_byte_at(s, i) == 32 || str_byte_at(s, i) == 9 || str_byte_at(s, i) == 10 || str_byte_at(s, i) == 13)
+        invariant i >= 0 && i <= n
+        decreases n - i
+    { i = i + 1 }
+    let mut j = i
+    while j < n && str_byte_at(s, j) != 10 && str_byte_at(s, j) != 13 && str_byte_at(s, j) != 32
+        invariant j >= i && j <= n
+        decreases n - j
+    { j = j + 1 }
+    return str_slice(s, i, j)
+}
+
+fn probe_solver_sanity(bin str, is_cvc5 bool, tag str) bool {
+    if str_len(bin) == 0 { return false }
+    let pid_s = int_to_str(getpid())
+    let mut qi = 0
+    while qi < 2
+        invariant qi >= 0 && qi <= 2
+        decreases 2 - qi
+    {
+        let mut qtxt = "(set-logic ALL)\n(assert true)\n(check-sat)\n"
+        let mut want = "sat"
+        if qi == 1 {
+            qtxt = "(set-logic ALL)\n(assert false)\n(check-sat)\n"
+            want = "unsat"
+        }
+        let qp = safe_cat4("/tmp/kerb_probe_", pid_s, tag, safe_cat(int_to_str(qi), ".smt2"))
+        let op = safe_cat4("/tmp/kerb_probe_", pid_s, tag, safe_cat(int_to_str(qi), ".out"))
+        write_file_str(qp, qtxt)
+        let mut cmd = safe_cat4(bin, " -T:5 -smt2 ", qp, safe_cat(" > ", op))
+        if is_cvc5 {
+            cmd = safe_cat4(bin, " --lang=smt2 --tlimit=5000 ", qp, safe_cat(" > ", op))
+        }
+        let mut rc = -1
+        if str_len(cmd) > 0 { rc = exec_cmd_status(cmd) }
+        let mut got = ""
+        if str_len(op) > 0 {
+            let rr = fs_read(op)
+            match rr { ok(s) => { got = trim_ws_first_line(s) } err(e) => { got = "" } }
+        }
+        let rm = safe_cat4("rm -f ", qp, " ", op)
+        if str_len(rm) > 0 { exec_cmd_status(rm) }
+        if rc != 0 || got != want { return false }
+        qi = qi + 1
+    }
+    return true
+}
+
+fn verify_function_z3(c Compiler, fnd int) int {
     let fname = node_s(c, fnd)
     let v = new_vstate()
     let mut tid = 1
     if c.meta.len > 13 && c.meta[13] >= 0 && c.meta[13] < 10000000 { tid = c.meta[13] + 1 }
     let mut st = c
     if st.meta.len > 13 { st.meta[13] = tid }
-    let base = safe_cat("/tmp/kerb_v_", int_to_str(tid))
+    let base = safe_cat4("/tmp/kerb_v_", int_to_str(getpid()), "_", int_to_str(tid))
     vset_str(v, 8200, safe_cat(base, "_decls.smt2"))
     vset_str(v, 8201, safe_cat(base, "_body.smt2"))
     vset_str(v, 8202, safe_cat(base, "_run.smt2"))
@@ -2190,37 +2302,43 @@ fn verify_function_z3(c Compiler, fnd int, z3_st Slice<str>, cvc5_st Slice<str>)
 
     init_param_syms(c, v, fnd)
     assume_fn_requires(c, v, fnd)
-    check_verif_block(c, v, node_d(c, fnd), true, 0)
-    run_solver_phase(c, v, fnd, base, z3_st, cvc5_st)
+    if !check_v_fatal(c, v, fnd) {
+        check_verif_block(c, v, node_d(c, fnd), true, 0)
+    }
+    if check_v_fatal(c, v, fnd) {
+        let rm_f = safe_cat4("rm -f ", vget_str(v, 8200), " ", vget_str(v, 8201))
+        if str_len(rm_f) > 0 { exec_cmd_status(rm_f) }
+        return 0
+    }
+    run_solver_phase(c, v, fnd, base)
+    check_v_fatal(c, v, fnd)
     return 0
 }
 
 fn verify_program(c Compiler) int {
-    if c.meta.len <= 9 { return 0 }
+    if c.meta.len <= 9 || c.diag.len <= 11 { return 0 }
+    if !probe_solver_sanity(c.diag[8], false, "_z3_") {
+        set_err(c, 3, "<program>", 1, 1, "<z3>", "z3 sanity probe failed", "z3 solver binary failed SMT-LIB2 sanity probe (sat/unsat)")
+        return 0
+    }
     if c.meta.len > 27 && c.meta[27] != 0 {
-        let mut c5 = ""
-        if c.diag.len > 11 { c5 = c.diag[11] }
-        let mut ok_c5 = false
-        if str_len(c5) > 0 {
-            let pcmd = safe_cat(c5, " --version > /dev/null 2>&1")
-            if str_len(pcmd) > 0 && exec_cmd_status(pcmd) == 0 { ok_c5 = true }
-        }
-        if !ok_c5 {
-            set_err(c, 3, "<program>", 1, 1, "<dual-solver>", "dual-solver requires cvc5", "dual-solver requires cvc5, but cvc5 binary was not found or failed to execute")
+        if !probe_solver_sanity(c.diag[11], true, "_c5_") {
+            set_err(c, 3, "<program>", 1, 1, "<dual-solver>", "dual-solver requires cvc5", "cvc5 solver binary was not found or failed SMT-LIB2 sanity probe (sat/unsat)")
             return 0
         }
     }
-    let z3_st = slice_zeros_str(1024)
-    let cvc5_st = slice_zeros_str(1024)
     let mut cell = c.meta[9]
     let mut steps = 0
     while cell >= 0 && steps < 512 && !has_err(c)
-        invariant steps >= 0 && steps <= 512 && c.meta.len > 9 && z3_st.len >= 1024 && cvc5_st.len >= 1024
+        invariant steps >= 0 && steps <= 512 && c.meta.len > 9
         decreases 512 - steps
     {
-        verify_function_z3(c, ls_val(c, cell), z3_st, cvc5_st)
+        verify_function_z3(c, ls_val(c, cell))
         cell = ls_next(c, cell)
         steps = steps + 1
+    }
+    if cell >= 0 && !has_err(c) {
+        set_err(c, 3, "<program>", 1, 1, "<verifier>", "verifier capacity exceeded", "verifier capacity exceeded: program has more than 512 functions")
     }
     return 0
 }

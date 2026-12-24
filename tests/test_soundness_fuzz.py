@@ -245,6 +245,26 @@ STAGE3_MUTATIONS: list[tuple[str, str]] = [
         "{ return Acc { bal: a.bal - d } }\n"
         "fn main() int { return 0 }\n",
     ),
+    (
+        "f32_nan_contract_cmp",
+        "fn f(a f32, b f32) bool ensures result == true { let r = a / b\n return r == r }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "f32_prec_contract_cmp",
+        "fn f(a f32, b f32) bool requires a > 0.0 && b > 0.0 ensures result == true { return (a + b) > a }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "f32_div_by_zero",
+        "fn f(a f32, b f32) f32 { return a / b }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "unaligned_weights_slice_f32",
+        "fn f(w Weights) Tensor<f32, [1, 4]> requires w.size >= 32 { return weights_slice_f32(w, 1, 1, 4) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "spec_oob_str_byte_at",
+        "fn f(s str) int requires str_len(s) == 1 ensures str_byte_at(s, 999) >= 0 { return 0 }\nfn main() int { return 0 }\n",
+    ),
 ]
 
 
@@ -263,7 +283,7 @@ def test_stage3_mutation_suite_zero_false_accepts(tmp_path):
     false_accepts_cli_dual: list[str] = []
 
     for name, source in STAGE3_MUTATIONS:
-        prog = parse(source, filename=f"{name}.kerb")
+        prog = parse(source, filename=f"{name}.krb")
         typecheck(prog)
 
         # Python Stage 3 (default Z3)
@@ -280,7 +300,7 @@ def test_stage3_mutation_suite_zero_false_accepts(tmp_path):
         except VerificationError:
             pass
 
-        src_file = tmp_path / f"{name}.kerb"
+        src_file = tmp_path / f"{name}.krb"
         src_file.write_text(source, encoding="utf-8")
 
         # Native kerbc build (default Z3) -> must abort at Stage 3 with no binary
@@ -323,7 +343,7 @@ def test_stage3_mutation_suite_zero_false_accepts(tmp_path):
 
 def test_freeze_contracts_mutation_suite_zero_false_accepts(tmp_path):
     compiler = _compiler_cmd()
-    ref = tmp_path / "ref.kerb"
+    ref = tmp_path / "ref.krb"
     ref.write_text(
         "fn guard_add(x int, y int) int\n"
         "    requires x >= 0 && x <= 100 && y >= 0 && y <= 100\n"
@@ -351,7 +371,7 @@ def test_freeze_contracts_mutation_suite_zero_false_accepts(tmp_path):
     }
 
     for mut_name, body in mutations.items():
-        mut_path = tmp_path / f"{mut_name}.kerb"
+        mut_path = tmp_path / f"{mut_name}.krb"
         mut_path.write_text(body, encoding="utf-8")
         out_bin = tmp_path / f"{mut_name}_bin"
         res = subprocess.run(
@@ -372,7 +392,7 @@ def test_stage6_elf_mutation_suite_rejects_and_deletes(tmp_path):
     spec1 = parse(
         "fn inc(x int) int requires x >= 0 && x <= 100 ensures result == x + 1 { return x + 1 }\n"
         "fn main() int { return 0 }\n",
-        filename="mut_s6_scalar.kerb",
+        filename="mut_s6_scalar.krb",
     )
     typecheck(spec1)
     bad1_c = tmp_path / "mut_s6_scalar.c"
@@ -396,7 +416,7 @@ def test_stage6_elf_mutation_suite_rejects_and_deletes(tmp_path):
         "    return i\n"
         "}\n"
         "fn main() int { return 0 }\n",
-        filename="mut_s6_loop.kerb",
+        filename="mut_s6_loop.krb",
     )
     typecheck(spec2)
     bad2_c = tmp_path / "mut_s6_loop.c"
@@ -419,7 +439,7 @@ def test_stage6_elf_mutation_suite_rejects_and_deletes(tmp_path):
         "}\n"
         "fn main() int { return 0 }\n"
     )
-    good_prog = parse(good_src, filename="mut_elf_bytes.kerb")
+    good_prog = parse(good_src, filename="mut_elf_bytes.krb")
     typecheck(good_prog)
     verify(good_prog)
     good_c = tmp_path / "good_bytes.c"
@@ -460,32 +480,60 @@ def test_stage6_elf_mutation_suite_rejects_and_deletes(tmp_path):
         confirm_binary(mut_elf, good_prog)
     assert not mut_elf.exists()
 
+    # 4. Unchecked inline slice access out-of-bounds in hand-crafted C ELF -> Stage 6 catches and deletes
+    spec_oob = parse(
+        "fn bad_oob(s Slice<int>) int requires s.len > 0 ensures result >= 0 { return 0 }\n"
+        "fn main() int { return 0 }\n",
+        filename="mut_s6_slice_oob.krb",
+    )
+    typecheck(spec_oob)
+    oob_c = tmp_path / "mut_s6_slice_oob.c"
+    oob_c.write_text(
+        '#include "kerb_kernels.h"\n'
+        "int64_t bad_oob(KerbSlice s) {\n"
+        "    int64_t v = kerb_slice_get_int_unchecked(s, s.len);\n"
+        "    return v >= 0 ? v : 0;\n"
+        "}\n"
+        "int64_t kerb_main(void) { return 0; }\n"
+        "int main(void) { KerbSlice s = kerb_slice_zeros_int(1); return (int)bad_oob(s); }\n",
+        encoding="utf-8",
+    )
+    oob_elf = tmp_path / "mut_s6_slice_oob_elf"
+    compile_c(oob_c, oob_elf)
+    with pytest.raises(BinaryVerificationError) as exc_oob:
+        confirm_binary(oob_elf, spec_oob)
+    assert "out of bounds" in str(exc_oob.value)
+    assert not oob_elf.exists()
+
 
 def test_python_dual_solver_disagreement_and_missing_cvc5(tmp_path, monkeypatch):
     prog = parse(
         "fn inc(x int) int requires x >= 0 && x <= 10 ensures result == x + 1 { return x + 1 }\n"
         "fn main() int { return 0 }\n",
-        filename="dual_py.kerb",
+        filename="dual_py.krb",
     )
     typecheck(prog)
 
-    # Missing cvc5 must fail closed
+    # Missing cvc5 must fail closed (when tool overrides are explicitly enabled)
     monkeypatch.setenv("KERB_CVC5", str(tmp_path / "missing_cvc5"))
     with pytest.raises(VerificationError) as exc_miss:
-        verify(prog, dual_solver=True)
+        verify(prog, dual_solver=True, allow_tool_overrides=True)
     assert "cvc5" in str(exc_miss.value)
 
-    # Disagreement (z3 unsat, cvc5 sat) must fail closed
+    # Disagreement (z3 unsat, cvc5 sat) must fail closed even for a solver passing the sanity probe
     fake_cvc5 = tmp_path / "fake_cvc5_py.sh"
     fake_cvc5.write_text(
         '#!/usr/bin/env bash\n'
         'if [ "$1" = "--version" ]; then echo "cvc5 fake"; exit 0; fi\n'
+        'inp=$(cat)\n'
+        'if echo "$inp" | grep -q "(assert true)"; then echo "sat"; exit 0; fi\n'
+        'if echo "$inp" | grep -q "(assert false)"; then echo "unsat"; exit 0; fi\n'
         'echo "sat"\n',
         encoding="utf-8",
     )
     fake_cvc5.chmod(0o755)
     monkeypatch.setenv("KERB_CVC5", str(fake_cvc5))
     with pytest.raises(VerificationError) as exc_dis:
-        verify(prog, dual_solver=True)
+        verify(prog, dual_solver=True, allow_tool_overrides=True)
     assert "disagreement" in str(exc_dis.value)
 

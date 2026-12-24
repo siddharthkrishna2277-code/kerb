@@ -1,26 +1,26 @@
-# Kerb (`.kerb`)
+# Kerb (`.krb`)
 
-![Status: v2.1.0](https://img.shields.io/badge/Status-v2.1.0-blue)
+![Status: v2.2.0](https://img.shields.io/badge/Status-v2.2.0-blue)
 
-> **Status: v2.1.0 — dual-solver Stage 3 consensus (`z3` + `cvc5`) & 42-mutation soundness suite on top of self-hosted `kerbc` (`kerbc --version`)**
+> **Status: v2.2.0 — canonical `.krb` extension, zero-cost proven-bounds elimination, Part B security/soundness hardening & 48-mutation adversarial suite on top of dual-solver self-hosted `kerbc` (`kerbc --version`)**
 
 A fast, auditable, formally verified Go-lite programming language built for AI-assisted software development (any project) — with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives. Contracts are proven before codegen, and machine code is confirmed before delivery.
 
-> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3 + CVC5** (`--dual-solver` consensus) and **`angr`**, delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 / 42** false accepts on soundness mutation fuzzing, and follows an active [roadmap](ROADMAP.md) toward zero-cost proven bounds elimination (`v2.2`), `spec fn` equivalence proofs (`v2.3`), verified `kerb.toml` packages (`v2.4`), and cross-platform + hardware-gated GPU backends (`v2.5`).
+> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3** (and optional **CVC5** via `--dual-solver` consensus) and **`angr`**, eliminates proven runtime bounds checks cleanly (**2.66x** faster than bounds-checked C `-O3` on a 40M-op slice pipeline), delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 false accepts** on a curated adversarial mutation/regression suite (`tests/test_soundness_fuzz.py`), and follows an active [roadmap](ROADMAP.md) toward `spec fn` equivalence proofs (`v2.3`), verified `kerb.toml` packages (`v2.4`), and cross-platform + hardware-gated GPU backends (`v2.5`).
 
 ## Overview
 
-Kerb (`.kerb`) is a standalone, statically typed language engineered so AI coding agents and developers can ship provably safe native software across general-purpose systems (`struct`s, bounds-checked `Slice<T>`, verified `while` loops, `int64_t` overflow proofs) as well as AI inference (`Tensor`, `Weights`) and sandboxed agent tools (`ToolResult<T>`, `path_safe`, `cmd_allowed`).
+Kerb (`.krb`) is a standalone, statically typed language engineered so AI coding agents and developers can ship provably safe native software across general-purpose systems (`struct`s, bounds-checked `Slice<T>`, verified `while` loops, `int64_t` overflow proofs) as well as AI inference (`Tensor`, `Weights`) and sandboxed agent tools (`ToolResult<T>`, `path_safe`, `cmd_allowed`).
 
 ```text
-Self-hosted kerbc (`compiler/*.kerb`: lexer → parser → type/shape checker)
+Self-hosted kerbc (`compiler/*.krb`: lexer → parser → type/shape checker)
         │   (with `kerbc.py` Python bootstrap for initial stage1 build)
         ▼
 Native z3 / cvc5 CLIs (`.smt2` obligations via Stage 3; `--dual-solver` requires both `unsat`)
         │   source-level proof of requires/ensures, loops, slices, structs, tensors, and int64 overflow
         │   BEFORE any C code is generated
         ▼
-Flat, deterministic C99 (`compiler/codegen_c.kerb`, -O1 -fno-unroll-loops)
+Flat, deterministic C99 (`compiler/codegen_c.krb`, -O1 -fno-unroll-loops)
         │   + kerb_kernels.c (-O3 -mavx2 -mfma -fopenmp) linked with -fopenmp -lm
         ▼
 External angr (`src.verify_binary`) — symbolic confirmation of x86-64 ELF
@@ -32,40 +32,54 @@ No stage may be skipped, and **no binary survives a failed gate**: Z3 fails on a
 ## Core Guarantees
 
 - **Zero broken builds** — every function contract, loop `invariant`/`decreases`, slice bounds (`0 <= idx < s.len`), struct invariant, tensor shape, and weight bound is proven by Z3 before code generation; the compiled ELF is then re-confirmed by `angr` (including inductive loop cut-points). Broken code can never produce a surviving binary.
-- **Built for any verified project + AI systems** — self-hosted multi-module `kerbc` compiler (`compiler/*.kerb`), multi-file `import` modules, CLI/env/string/scanning/file stdlib (`arg_count`, `arg_at`, `str_concat`, `int_to_str`, `env_get`, `str_byte_at`, `str_slice`, `fs_append`, `exec_cmd_status`), user-defined `struct`s, Z3-verified `Slice<T>` (`int`/`f32`/`bool`/`str`), 2D/3D/4D `Tensor<DType, [D...]>` with symbolic dimensions and OpenMP-accelerated 4D batched kernels, `mmap`-backed `Weights`, `ToolResult<T>`, sandbox predicates (`path_safe`, `cmd_allowed`), and OS/file/exec primitives.
+- **Built for any verified project + AI systems** — self-hosted multi-module `kerbc` compiler (`compiler/*.krb`), multi-file `import` modules, CLI/env/string/scanning/file stdlib (`arg_count`, `arg_at`, `str_concat`, `int_to_str`, `env_get`, `str_byte_at`, `str_slice`, `fs_append`, `exec_cmd_status`), user-defined `struct`s, Z3-verified `Slice<T>` (`int`/`f32`/`bool`/`str`), 2D/3D/4D `Tensor<DType, [D...]>` with symbolic dimensions and OpenMP-accelerated 4D batched kernels, `mmap`-backed `Weights`, `ToolResult<T>`, sandbox predicates (`path_safe`, `cmd_allowed`), and OS/file/exec primitives.
 - **100% open to distribute** — MIT (`z3-solver` bindings, `kerb_kernels.c`) + BSD-2-Clause (`angr`); output binaries are standalone x86-64 Linux ELFs linking only `libc`/`libm`/`libgomp.so.1` with zero Python/Z3/`angr` runtime dependencies.
 - **Runs on modest hardware** — Linux x86-64, Intel Core i5-8250U, 12 GB RAM; peak compiler + Z3 + `angr` memory stays under 2 GB.
 
 ## Quickstart
 
 ```sh
-kerbc check examples/linear_layer.kerb                          # Stages 1-3 → [VERIFIED]
-kerbc check --dual-solver examples/linear_layer.kerb            # dual SMT consensus (z3 + cvc5)
-kerbc check --json examples/broken_shape.kerb                   # machine-readable diagnostics
-kerbc build examples/safe_file_tool.kerb -o build/safe_file_tool  # Stages 1-6 (Z3 + native + angr)
+kerbc check examples/linear_layer.krb                          # Stages 1-3 → [VERIFIED]
+kerbc check --dual-solver examples/linear_layer.krb            # dual SMT consensus (z3 + cvc5)
+kerbc check --json examples/broken_shape.krb                   # machine-readable diagnostics
+kerbc build examples/safe_file_tool.krb -o build/safe_file_tool  # Stages 1-6 (Z3 + native + angr)
 ./build/safe_file_tool                                          # writes hello.txt, exits 0
-kerbc run examples/tiny_mlp.kerb                                # verified build + execute
-kerbc check --freeze-contracts examples/safe_file_tool.kerb examples/safe_file_tool.kerb
+kerbc run --dual-solver examples/tiny_mlp.krb                   # opt-in dual SMT + run
+kerbc check --freeze-contracts examples/safe_file_tool.krb examples/safe_file_tool.krb
 ```
+
+**Default vs. opt-in CLI flags:** Stage 3 (`z3`), Stage 5 (`cc` GCC 13.3.0), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) are **always on by default**. Environment tool overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are **disabled by default** and require `--allow-tool-overrides`. Opt-in flags: `--dual-solver` (adds `cvc5` consensus on `check`/`build`/`run`), `--freeze-contracts REF` (locks `struct`s and `fn` contracts on `check`/`build`/`run`), `--json` (machine-readable output), and `--allow-tool-overrides`.
 
 Coding agents: see [SKILL.md](SKILL.md) for contract-writing rules, the
 `--json` schema, `--freeze-contracts`, and how to fix counter-examples
 without weakening contracts.
 
-## Verified metrics (v2.1.0)
+## Verified metrics (v2.2.0)
 
-- **328 tests passing** (`pytest tests/`), including `tests/test_soundness_fuzz.py`
-  (**0 / 42** false accepts across 36 Stage 3 mutations in single + `--dual-solver`
-  modes, 3 `--freeze-contracts` mutations, and 3 Stage 6 ELF mutations),
+- **339 tests passing** (`pytest tests/`), including `tests/test_soundness_fuzz.py`
+  (**0 / 48** false accepts across 41 Stage 3 mutations in single + `--dual-solver`
+  modes, 3 `--freeze-contracts` mutations, and 4 Stage 6 ELF mutations incl. unchecked inline OOB slice access),
+  `tests/test_hardening_v22.py` (9 regression tests covering every Part B audit finding),
   `tests/test_self_host.py`, and ASan+UBSan C kernel tests.
 - **Fixed-point self-hosting (`stage1` vs `stage2` C99 `sha256sum` match):**
-  `882f3d221212900efd47f99cab30ccdbb9e9d3c878a613531bbf1ce392ae78ec` (`4:54.71` wall, `1,005,552 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build).
-- **`compiler/*.kerb`: 7,369 LOC** (`lexer.kerb` 544, `parser.kerb` 1263, `typecheck.kerb` 1824, `verifier.kerb` 2226, `codegen_c.kerb` 948, `kerbc_main.kerb` 564).
-- **`runtime/kerb_kernels.c`: 1052 LOC** — the entire audited kernel plane.
-- **`./build/kerbc-stage2 build --dual-solver examples/multi_head_attention.kerb`:
-  3.58 s wall, 186,796 KiB (≈182 MB) peak RSS** — well under the 2.0 GB budget.
+  `f00a9bdaa54690d9e795ca23d46cf99e25772e54f651765e18ad30a6f4428ccc` (`6:14.24` wall, `1,139,928 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `6:08.72` wall, `999,376 KiB` peak RSS).
+- **`compiler/*.krb`: 7,743 LOC** (`lexer.krb` 546, `parser.krb` 1263, `typecheck.krb` 1830, `verifier.krb` 2344, `codegen_c.krb` 1079, `kerbc_main.krb` 681).
+- **`runtime/kerb_kernels.c`: 1,043 LOC** (plus `runtime/kerb_kernels.h` branch-free `static inline` unchecked slice accessors and `kerb_slice_clone_*`).
+- **`./build/kerbc-stage2 build --dual-solver benchmarks/slice_pipeline.krb`:
+  3.57 s wall, 222,720 KiB (≈218 MB) peak RSS** — well under the 2.0 GB budget.
 - **`build/kerbc-stage2` and output binaries link only `libc`/`libm`/`libgomp.so.1`** (plus vdso/ld) — zero
   Python, `libz3`, or `angr` linked at runtime.
+
+### Benchmark (`benchmarks/slice_pipeline.krb` — 40,000,000 slice transforms, `N=50000`, `rounds=800`)
+
+| Implementation | Median (ms) | vs Bounds-Checked C | vs Python 3 |
+| :--- | ---: | ---: | ---: |
+| **Kerb v2.2.0 (`z3`+`cvc5`+`angr`, unchecked)** | **135.41** | **2.84x** | **38.11x** |
+| Unproven bounds-checked C (`-O3`) | 384.60 | 1.00x | 13.42x |
+| Unproven raw pointer C (`-O3`) | 179.28 | 2.15x | 28.79x |
+| Python 3.12 | 5161.01 | 0.07x | 1.00x |
+
+Verified identical output across all 4 variants: `checksum=167733 final_sum=812957`.
 
 ## TCB boundary: Plane A vs Plane B
 
@@ -78,19 +92,17 @@ without weakening contracts.
 - **Plane B (trusted, manually audited):** `runtime/kerb_kernels.c` — AVX2/FMA +
   OpenMP tensor math (2D and 3D/4D batched), `mmap` weights, verified
   `KerbSlice` storage (`int`/`f32`/`bool`/`str`), CLI/env/string/process stdlib
-  (`str_byte_at`, zero-copy `str_slice`, `fs_append`, `exec_cmd_status`), OS I/O,
-  and the byte-exact `kerb_path_safe` / `kerb_cmd_allowed` implementations,
+  (`str_byte_at`, zero-copy `str_slice`, `fs_append`, `exec_cmd_status`, `getpid`), OS I/O,
+  and the canonicalized `kerb_path_safe` / word-boundary `kerb_cmd_allowed` implementations,
   behind fixed-capacity handle arenas (64 weights / 1024 tensors / 65,536
-  slices / 1,048,576 allocated strings; exhaustion yields invalid
-  handles/`err`/empty fallbacks, never crashes). Stage 6 trusts it by hooking
-  its calls as contracts.
+  slices / 1,048,576 allocated strings). **OOM and fixed arena exhaustion for slices and strings fail closed via immediate `abort()`** with a diagnostic on `stderr` rather than returning invalid handles or empty strings. Stage 6 trusts Plane B by hooking its calls as contracts. Runtime kernels currently execute `f32` (`Tensor<i8>` is parsed at the type level only; `weights_dequant_q4` unpacks `q4` into `f32`). Tested with system `cc` (GCC 13.3.0); `clang` is currently untested.
 
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | System design: 6-stage pipeline, self-hosted `compiler/*.kerb`, dual-plane runtime, repository layout, and trusted computing base |
-| [SPEC.md](SPEC.md) | v2.1 language specification: grammar, imports, stdlib, compiler primitives, structs, slices, 2D/3D/4D tensors, and contracts |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System design: 6-stage pipeline, self-hosted `compiler/*.krb`, dual-plane runtime, repository layout, and trusted computing base |
+| [SPEC.md](SPEC.md) | v2.2 language specification: grammar, imports, stdlib, compiler primitives, structs, slices, 2D/3D/4D tensors, and contracts |
 | [ROADMAP.md](ROADMAP.md) | Phased implementation plan (Phase 0–6 & v1.1–v2.5) with deliverables and hard gates |
 | [SKILL.md](SKILL.md) | Coding-agent guide: contracts, `--json`, `--freeze-contracts`, counter-example fixes |
 

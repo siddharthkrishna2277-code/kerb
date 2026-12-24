@@ -29,7 +29,7 @@ def run_kerbc(*args, cwd=None):
     )
 
 
-def generated_program(example=None, source=None, filename="prog.kerb"):
+def generated_program(example=None, source=None, filename="prog.krb"):
     program = parse_file(ROOT / "examples" / example) if example else parse(source, filename=filename)
     typecheck(program)
     verify(program)
@@ -59,11 +59,11 @@ def compile_generated(tmp_path, program, stem="generated", extra_sources=()):
 
 
 def test_kerbc_check_examples():
-    for name in ("linear_layer.kerb", "safe_file_tool.kerb"):
+    for name in ("linear_layer.krb", "safe_file_tool.krb"):
         result = run_kerbc("check", f"examples/{name}")
         assert result.returncode == 0, result.stderr
         assert f"[VERIFIED] examples/{name}" in result.stdout
-    result = run_kerbc("check", "examples/broken_shape.kerb")
+    result = run_kerbc("check", "examples/broken_shape.krb")
     assert result.returncode == 1
     assert "[VERIFY FAILED]" in result.stderr
     assert "matmul requires a.cols == b.rows" in result.stderr
@@ -71,7 +71,7 @@ def test_kerbc_check_examples():
 
 def test_kerbc_build_safe_file_tool_and_run_binary(tmp_path):
     output = tmp_path / "safe_file_tool"
-    result = run_kerbc("build", "examples/safe_file_tool.kerb", "-o", str(output))
+    result = run_kerbc("build", "examples/safe_file_tool.krb", "-o", str(output))
     assert result.returncode == 0, result.stderr
     assert "[VERIFIED]" in result.stdout
     assert output.is_file()
@@ -90,20 +90,20 @@ def test_kerbc_build_safe_file_tool_and_run_binary(tmp_path):
 
 def test_kerbc_build_creates_output_parent(tmp_path):
     output = tmp_path / "nested" / "dir" / "safe_file_tool"
-    result = run_kerbc("build", "examples/safe_file_tool.kerb", "-o", str(output))
+    result = run_kerbc("build", "examples/safe_file_tool.krb", "-o", str(output))
     assert result.returncode == 0, result.stderr
     assert output.is_file()
 
 
 def test_kerbc_run_safe_file_tool(tmp_path):
-    result = run_kerbc("run", str(ROOT / "examples" / "safe_file_tool.kerb"), cwd=tmp_path)
+    result = run_kerbc("run", str(ROOT / "examples" / "safe_file_tool.krb"), cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     assert "File written successfully." in result.stdout
     assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "verified by kerb"
 
 
 def test_kerbc_run_returns_program_exit_code(tmp_path):
-    source = tmp_path / "prog.kerb"
+    source = tmp_path / "prog.krb"
     source.write_text(
         'fn main() int { print("yes")\n return 3 }', encoding="utf-8"
     )
@@ -114,7 +114,7 @@ def test_kerbc_run_returns_program_exit_code(tmp_path):
 
 def test_kerbc_build_broken_shape_fails_and_leaves_no_binary(tmp_path):
     output = tmp_path / "broken"
-    result = run_kerbc("build", "examples/broken_shape.kerb", "-o", str(output))
+    result = run_kerbc("build", "examples/broken_shape.krb", "-o", str(output))
     assert result.returncode == 1
     combined = result.stdout + result.stderr
     assert "[VERIFY FAILED]" in combined
@@ -126,10 +126,10 @@ def test_kerbc_build_broken_shape_fails_and_leaves_no_binary(tmp_path):
 
 
 def test_kerbc_build_linear_layer_without_main_fails_cleanly(tmp_path):
-    # linear_layer.kerb is a library function with no main, so linking an
+    # linear_layer.krb is a library function with no main, so linking an
     # executable must fail closed with no surviving binary.
     output = tmp_path / "linear"
-    result = run_kerbc("build", "examples/linear_layer.kerb", "-o", str(output))
+    result = run_kerbc("build", "examples/linear_layer.krb", "-o", str(output))
     assert result.returncode == 1
     assert "main" in result.stderr
     assert "Traceback" not in result.stderr
@@ -138,7 +138,7 @@ def test_kerbc_build_linear_layer_without_main_fails_cleanly(tmp_path):
 
 def test_kerbc_build_missing_file_fails_cleanly(tmp_path):
     output = tmp_path / "missing_bin"
-    result = run_kerbc("build", str(tmp_path / "nope.kerb"), "-o", str(output))
+    result = run_kerbc("build", str(tmp_path / "nope.krb"), "-o", str(output))
     assert result.returncode == 1
     assert "Traceback" not in result.stderr
     assert not output.exists()
@@ -165,14 +165,14 @@ def test_backend_rejects_uncompilable_c(tmp_path):
 
 
 def test_confirm_binary_passes_on_safe_file_tool(tmp_path):
-    program = generated_program(example="safe_file_tool.kerb")
+    program = generated_program(example="safe_file_tool.krb")
     binary = compile_generated(tmp_path, program, stem="safe_stage6")
     confirm_binary(binary, program)
     assert binary.is_file()
 
 
 def test_confirm_binary_passes_on_linear_layer(tmp_path):
-    program = generated_program(example="linear_layer.kerb")
+    program = generated_program(example="linear_layer.krb")
     driver = tmp_path / "linear_main.c"
     driver.write_text(
         '#include "kerb_kernels.h"\n'
@@ -191,7 +191,7 @@ def _hand_program():
             "fn f(x int) int requires x >= 0 requires x <= 100 "
             "ensures result == x + 1 { return x + 1 }"
         ),
-        filename="hand.kerb",
+        filename="hand.krb",
     )
 
 
@@ -236,7 +236,7 @@ def test_confirm_binary_path_safe_matches_requires_and_rejects_same_len_alias(tm
             "{ return path_safe(root, target) }\n"
             "fn main() int { return 0 }\n"
         ),
-        filename="ps_good.kerb",
+        filename="ps_good.krb",
     )
     good_bin = compile_generated(tmp_path, good_program, stem="ps_good")
     confirm_binary(good_bin, good_program)
@@ -249,7 +249,7 @@ def test_confirm_binary_path_safe_matches_requires_and_rejects_same_len_alias(tm
         "    ensures result == true\n"
         "{ return path_safe(root, b) }\n"
         "fn main() int { return 0 }\n",
-        filename="ps_bad.kerb",
+        filename="ps_bad.krb",
     )
     typecheck(bad_program)
     bad_bin = compile_generated(tmp_path, bad_program, stem="ps_bad")
@@ -298,7 +298,7 @@ def test_tiny_mlp_builds_runs_and_matches_reference(tmp_path):
     gen.write_weights(tmp_path / "dummy_weights.bin")
 
     binary = tmp_path / "tiny_mlp"
-    result = run_kerbc("build", "examples/tiny_mlp.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/tiny_mlp.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -318,7 +318,7 @@ def test_tiny_mlp_builds_runs_and_matches_reference(tmp_path):
 
 def test_tiny_mlp_missing_weights_fails_cleanly(tmp_path):
     binary = tmp_path / "tiny_mlp"
-    result = run_kerbc("build", "examples/tiny_mlp.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/tiny_mlp.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     run = subprocess.run(
         [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
@@ -329,7 +329,7 @@ def test_tiny_mlp_missing_weights_fails_cleanly(tmp_path):
 
 def test_agent_patch_tool_builds_runs_and_patches(tmp_path):
     binary = tmp_path / "agent_patch_tool"
-    result = run_kerbc("build", "examples/agent_patch_tool.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/agent_patch_tool.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -346,7 +346,7 @@ def test_agent_patch_tool_builds_runs_and_patches(tmp_path):
 
 def test_agent_patch_tool_rejects_oversized_input(tmp_path):
     binary = tmp_path / "agent_patch_tool"
-    result = run_kerbc("build", "examples/agent_patch_tool.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/agent_patch_tool.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
 
     (tmp_path / "input.txt").write_text("x" * 121, encoding="utf-8")
@@ -360,7 +360,7 @@ def test_agent_patch_tool_rejects_oversized_input(tmp_path):
 
 def test_agent_patch_tool_missing_input_fails(tmp_path):
     binary = tmp_path / "agent_patch_tool"
-    result = run_kerbc("build", "examples/agent_patch_tool.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/agent_patch_tool.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     run = subprocess.run(
         [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
@@ -371,7 +371,7 @@ def test_agent_patch_tool_missing_input_fails(tmp_path):
 
 def test_broken_shape_build_leaves_no_c_or_binary(tmp_path):
     output = tmp_path / "broken_out"
-    result = run_kerbc("build", "examples/broken_shape.kerb", "-o", str(output))
+    result = run_kerbc("build", "examples/broken_shape.krb", "-o", str(output))
     assert result.returncode == 1
     assert "[VERIFY FAILED]" in result.stderr
     assert "matmul requires a.cols == b.rows" in result.stderr
@@ -389,7 +389,7 @@ def test_tiny_mlp_build_peak_rss_under_2gb(tmp_path):
         [
             "/usr/bin/time", "-v",
             sys.executable, str(ROOT / "kerbc.py"), "build",
-            "examples/tiny_mlp.kerb", "-o", str(output),
+            "examples/tiny_mlp.krb", "-o", str(output),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -409,7 +409,7 @@ def test_tiny_mlp_build_peak_rss_under_2gb(tmp_path):
 
 def test_sandboxed_agent_builds_and_runs(tmp_path):
     binary = tmp_path / "sandboxed_agent"
-    result = run_kerbc("build", "examples/sandboxed_agent.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/sandboxed_agent.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -424,7 +424,7 @@ def test_sandboxed_agent_builds_and_runs(tmp_path):
 
 
 def test_unguarded_sandbox_call_build_fails_no_binary_no_c(tmp_path):
-    source = tmp_path / "unguarded.kerb"
+    source = tmp_path / "unguarded.krb"
     source.write_text(
         "fn write_in_sandbox(root str, target str, content str) ToolResult<bool>\n"
         "    requires path_safe(root, target)\n"
@@ -445,17 +445,17 @@ def test_unguarded_sandbox_call_build_fails_no_binary_no_c(tmp_path):
 def test_kerbc_check_json_verified_and_failed():
     import json
 
-    ok = run_kerbc("check", "--json", "examples/linear_layer.kerb")
+    ok = run_kerbc("check", "--json", "examples/linear_layer.krb")
     assert ok.returncode == 0, ok.stderr
     payload = json.loads(ok.stdout)
     assert payload["status"] == "verified"
     assert payload["stage"] == 3
-    assert payload["file"] == "examples/linear_layer.kerb"
+    assert payload["file"] == "examples/linear_layer.krb"
     assert payload["binary_path"] is None
     assert payload["error"] is None
     assert ok.stdout.count("\n") == 1
 
-    bad = run_kerbc("check", "--json", "examples/broken_shape.kerb")
+    bad = run_kerbc("check", "--json", "examples/broken_shape.krb")
     assert bad.returncode == 1
     payload = json.loads(bad.stdout)
     assert payload["status"] == "failed"
@@ -473,7 +473,7 @@ def test_kerbc_build_json_pass_and_fail(tmp_path):
     import json
 
     output = tmp_path / "json_safe"
-    ok = run_kerbc("build", "--json", "examples/safe_file_tool.kerb", "-o", str(output))
+    ok = run_kerbc("build", "--json", "examples/safe_file_tool.krb", "-o", str(output))
     assert ok.returncode == 0, ok.stderr
     payload = json.loads(ok.stdout)
     assert payload["status"] == "verified"
@@ -482,7 +482,7 @@ def test_kerbc_build_json_pass_and_fail(tmp_path):
     assert output.is_file()
 
     bad_output = tmp_path / "json_broken"
-    bad = run_kerbc("build", "--json", "examples/broken_shape.kerb", "-o", str(bad_output))
+    bad = run_kerbc("build", "--json", "examples/broken_shape.krb", "-o", str(bad_output))
     assert bad.returncode == 1
     payload = json.loads(bad.stdout)
     assert payload["status"] == "failed"
@@ -493,15 +493,15 @@ def test_kerbc_build_json_pass_and_fail(tmp_path):
 
 def test_freeze_contracts_identical_passes():
     result = run_kerbc(
-        "check", "--freeze-contracts", "examples/safe_file_tool.kerb",
-        "examples/safe_file_tool.kerb",
+        "check", "--freeze-contracts", "examples/safe_file_tool.krb",
+        "examples/safe_file_tool.krb",
     )
     assert result.returncode == 0, result.stderr
     assert "[VERIFIED]" in result.stdout
 
 
 def test_freeze_contracts_removed_clause_rejected(tmp_path):
-    weakened = tmp_path / "weakened.kerb"
+    weakened = tmp_path / "weakened.krb"
     weakened.write_text(
         "fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>\n"
         "    requires max_bytes > 0\n"
@@ -510,7 +510,7 @@ def test_freeze_contracts_removed_clause_rejected(tmp_path):
         encoding="utf-8",
     )
     result = run_kerbc(
-        "check", "--freeze-contracts", "examples/safe_file_tool.kerb", str(weakened)
+        "check", "--freeze-contracts", "examples/safe_file_tool.krb", str(weakened)
     )
     assert result.returncode == 1
     assert "contract freeze violation" in result.stderr
@@ -519,12 +519,12 @@ def test_freeze_contracts_removed_clause_rejected(tmp_path):
 
 
 def test_freeze_contracts_modified_ensures_rejected(tmp_path):
-    ref = tmp_path / "ref.kerb"
+    ref = tmp_path / "ref.krb"
     ref.write_text(
         "fn g(x int) int requires x > 0 ensures result > 0 { return x }\n",
         encoding="utf-8",
     )
-    changed = tmp_path / "changed.kerb"
+    changed = tmp_path / "changed.krb"
     changed.write_text(
         "fn g(x int) int requires x > 0 ensures result >= 0 { return x }\n",
         encoding="utf-8",
@@ -538,8 +538,8 @@ def test_freeze_contracts_modified_ensures_rejected(tmp_path):
 def test_freeze_contracts_build_json_rejection_leaves_no_binary(tmp_path):
     import json
 
-    ref = ROOT / "examples" / "safe_file_tool.kerb"
-    weakened = tmp_path / "weakened.kerb"
+    ref = ROOT / "examples" / "safe_file_tool.krb"
+    weakened = tmp_path / "weakened.krb"
     weakened.write_text(
         "fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>\n"
         "    requires max_bytes > 0\n"
@@ -618,7 +618,7 @@ def test_multi_layer_mlp_builds_runs_and_matches_reference(tmp_path):
     (tmp_path / "mlp_weights.bin").write_bytes(weights_bytes)
 
     binary = tmp_path / "multi_layer_mlp"
-    result = run_kerbc("build", "examples/multi_layer_mlp.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/multi_layer_mlp.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -636,7 +636,7 @@ def test_multi_layer_mlp_builds_runs_and_matches_reference(tmp_path):
 
 def test_retry_agent_builds_and_runs(tmp_path):
     binary = tmp_path / "retry_agent"
-    result = run_kerbc("build", "examples/retry_agent.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/retry_agent.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -652,7 +652,7 @@ def test_loop_negative_stages_leave_no_c_or_binary(tmp_path):
     import json
 
     # Stage 1: missing invariant/decreases
-    no_inv = tmp_path / "no_inv.kerb"
+    no_inv = tmp_path / "no_inv.krb"
     no_inv.write_text(
         "fn main() int { let mut i = 0\n while i < 3 { i = i + 1 }\n return i }\n",
         encoding="utf-8",
@@ -665,7 +665,7 @@ def test_loop_negative_stages_leave_no_c_or_binary(tmp_path):
     assert not out1.exists()
 
     # Stage 2: reassigning immutable let
-    immut = tmp_path / "immut.kerb"
+    immut = tmp_path / "immut.krb"
     immut.write_text(
         "fn main() int { let x = 0\n x = 1\n return x }\n",
         encoding="utf-8",
@@ -678,7 +678,7 @@ def test_loop_negative_stages_leave_no_c_or_binary(tmp_path):
     assert not out2.exists()
 
     # Stage 3: non-terminating loop
-    non_term = tmp_path / "non_term.kerb"
+    non_term = tmp_path / "non_term.krb"
     non_term.write_text(
         "fn bad_loop(n int) int requires n >= 0 && n <= 10 {\n"
         "    let mut i = 0\n"
@@ -711,7 +711,7 @@ def test_confirm_binary_rejects_broken_loop_and_deletes(tmp_path):
         "}\n"
         "fn main() int { return 0 }\n"
     )
-    program = parse(good_src, filename="broken_loop_bin.kerb")
+    program = parse(good_src, filename="broken_loop_bin.krb")
     typecheck(program)
 
     bad_c = tmp_path / "broken_loop.c"
@@ -748,7 +748,7 @@ def test_multi_layer_mlp_build_peak_rss_under_2gb(tmp_path):
         [
             "/usr/bin/time", "-v",
             sys.executable, str(ROOT / "kerbc.py"), "build",
-            "examples/multi_layer_mlp.kerb", "-o", str(output),
+            "examples/multi_layer_mlp.krb", "-o", str(output),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -768,7 +768,7 @@ def test_multi_layer_mlp_build_peak_rss_under_2gb(tmp_path):
 
 def test_verified_ledger_builds_and_runs(tmp_path):
     binary = tmp_path / "verified_ledger"
-    result = run_kerbc("build", "examples/verified_ledger.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/verified_ledger.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -780,7 +780,7 @@ def test_verified_ledger_builds_and_runs(tmp_path):
 
 def test_kv_cache_step_builds_and_runs(tmp_path):
     binary = tmp_path / "kv_cache_step"
-    result = run_kerbc("build", "examples/kv_cache_step.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/kv_cache_step.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -821,7 +821,7 @@ def test_small_sse_and_large_struct_stage6_confirmed_and_bad_struct_deleted(tmp_
         "    if v.x > 0.0 { return t.a } else { return 0 }\n"
         "}\n"
     )
-    src_path = tmp_path / "structs.kerb"
+    src_path = tmp_path / "structs.krb"
     src_path.write_text(src, encoding="utf-8")
     out_bin = tmp_path / "structs_bin"
     ok = run_kerbc("build", str(src_path), "-o", str(out_bin))
@@ -838,7 +838,7 @@ def test_small_sse_and_large_struct_stage6_confirmed_and_bad_struct_deleted(tmp_
         "}\n"
         "fn main() int { return 0 }\n"
     )
-    program = parse(contract_src, filename="bad_struct.kerb")
+    program = parse(contract_src, filename="bad_struct.krb")
     typecheck(program)
     bad_c = tmp_path / "bad_struct.c"
     bad_c.write_text(
@@ -863,7 +863,7 @@ def test_slice_and_mut_negative_stages_leave_no_c_or_binary(tmp_path):
     import json
 
     # Stage 2: mutating immutable struct field
-    immut = tmp_path / "immut_field.kerb"
+    immut = tmp_path / "immut_field.krb"
     immut.write_text(
         "struct P { x int }\n"
         "fn main() int { let p = P { x: 1 }\n p.x = 2\n return p.x }\n",
@@ -877,7 +877,7 @@ def test_slice_and_mut_negative_stages_leave_no_c_or_binary(tmp_path):
     assert not out1.exists()
 
     # Stage 3: out-of-bounds slice index
-    oob = tmp_path / "oob_slice.kerb"
+    oob = tmp_path / "oob_slice.krb"
     oob.write_text(
         "fn bad_idx(s Slice<int>, i int) int requires i >= 0 { return s[i] }\n"
         "fn main() int { return 0 }\n",
@@ -903,7 +903,7 @@ def test_verified_ledger_build_peak_rss_under_2gb(tmp_path):
         [
             "/usr/bin/time", "-v",
             sys.executable, str(ROOT / "kerbc.py"), "build",
-            "examples/verified_ledger.kerb", "-o", str(output),
+            "examples/verified_ledger.krb", "-o", str(output),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -925,7 +925,7 @@ def test_cli_tool_builds_and_runs_with_args_and_env(tmp_path):
     import os
 
     binary = tmp_path / "cli_tool"
-    result = run_kerbc("build", "examples/cli_tool.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/cli_tool.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -946,10 +946,10 @@ def test_import_and_arg_at_negative_stages_leave_no_c_or_binary(tmp_path):
     import json
 
     # Stage 1: circular import
-    a = tmp_path / "a.kerb"
-    b = tmp_path / "b.kerb"
-    a.write_text('import "b.kerb"\nfn main() int { return 0 }\n', encoding="utf-8")
-    b.write_text('import "a.kerb"\nfn helper() int { return 1 }\n', encoding="utf-8")
+    a = tmp_path / "a.krb"
+    b = tmp_path / "b.krb"
+    a.write_text('import "b.krb"\nfn main() int { return 0 }\n', encoding="utf-8")
+    b.write_text('import "a.krb"\nfn helper() int { return 1 }\n', encoding="utf-8")
     out1 = tmp_path / "circ_out"
     r1 = run_kerbc("build", "--json", str(a), "-o", str(out1))
     assert r1.returncode == 1
@@ -959,7 +959,7 @@ def test_import_and_arg_at_negative_stages_leave_no_c_or_binary(tmp_path):
     assert not out1.exists()
 
     # Stage 3: unguarded arg_at(i)
-    bad_arg = tmp_path / "bad_arg.kerb"
+    bad_arg = tmp_path / "bad_arg.krb"
     bad_arg.write_text(
         "fn pick(i int) str requires i >= 0 { return arg_at(i) }\n"
         "fn main() int { return 0 }\n",
@@ -982,23 +982,23 @@ def test_freeze_contracts_checks_imported_modules(tmp_path):
     tgt_dir = tmp_path / "tgt"
     ref_dir.mkdir()
     tgt_dir.mkdir()
-    (ref_dir / "lib.kerb").write_text(
+    (ref_dir / "lib.krb").write_text(
         "fn safe_inc(x int) int requires x >= 0 && x <= 100 ensures result > x { return x + 1 }\n",
         encoding="utf-8",
     )
-    (ref_dir / "entry.kerb").write_text(
-        'import "lib.kerb"\nfn main() int { return safe_inc(1) }\n',
+    (ref_dir / "entry.krb").write_text(
+        'import "lib.krb"\nfn main() int { return safe_inc(1) }\n',
         encoding="utf-8",
     )
-    (tgt_dir / "lib.kerb").write_text(
+    (tgt_dir / "lib.krb").write_text(
         "fn safe_inc(x int) int requires x >= 0 && x <= 100 { return x + 1 }\n",
         encoding="utf-8",
     )
-    (tgt_dir / "entry.kerb").write_text(
-        'import "lib.kerb"\nfn main() int { return safe_inc(1) }\n',
+    (tgt_dir / "entry.krb").write_text(
+        'import "lib.krb"\nfn main() int { return safe_inc(1) }\n',
         encoding="utf-8",
     )
-    res = run_kerbc("check", "--freeze-contracts", str(ref_dir / "entry.kerb"), str(tgt_dir / "entry.kerb"))
+    res = run_kerbc("check", "--freeze-contracts", str(ref_dir / "entry.krb"), str(tgt_dir / "entry.krb"))
     assert res.returncode == 1
     assert "contract freeze violation" in res.stderr
     assert "safe_inc" in res.stderr
@@ -1012,7 +1012,7 @@ def test_cli_tool_build_peak_rss_under_2gb(tmp_path):
         [
             "/usr/bin/time", "-v",
             sys.executable, str(ROOT / "kerbc.py"), "build",
-            "examples/cli_tool.kerb", "-o", str(output),
+            "examples/cli_tool.krb", "-o", str(output),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -1043,7 +1043,7 @@ def test_multi_head_attention_builds_runs_and_matches_reference(tmp_path):
     ref = gen.reference_output()
 
     binary = tmp_path / "mha"
-    result = run_kerbc("build", "examples/multi_head_attention.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/multi_head_attention.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -1081,7 +1081,7 @@ def test_4d_negative_stage3_and_mha_peak_rss_under_2gb(tmp_path):
         "}\n"
         "fn main() int { return 0 }\n"
     )
-    bad_path = tmp_path / "bad_mha.kerb"
+    bad_path = tmp_path / "bad_mha.krb"
     bad_path.write_text(bad_src, encoding="utf-8")
     bad_out = tmp_path / "bad_mha_bin"
     res = run_kerbc("build", "--json", str(bad_path), "-o", str(bad_out))
@@ -1101,7 +1101,7 @@ def test_4d_negative_stage3_and_mha_peak_rss_under_2gb(tmp_path):
         [
             "/usr/bin/time", "-v",
             sys.executable, str(ROOT / "kerbc.py"), "build",
-            "examples/multi_head_attention.kerb", "-o", str(rss_out),
+            "examples/multi_head_attention.krb", "-o", str(rss_out),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -1121,7 +1121,7 @@ def test_4d_negative_stage3_and_mha_peak_rss_under_2gb(tmp_path):
 
 def test_mini_lexer_and_exec_cmd_status_build_and_run(tmp_path):
     binary = tmp_path / "mini_lexer"
-    result = run_kerbc("build", "examples/mini_lexer.kerb", "-o", str(binary))
+    result = run_kerbc("build", "examples/mini_lexer.krb", "-o", str(binary))
     assert result.returncode == 0, result.stderr
     assert binary.is_file()
     _assert_only_standard_libraries(binary)
@@ -1136,7 +1136,7 @@ def test_mini_lexer_and_exec_cmd_status_build_and_run(tmp_path):
     assert run2.returncode == 0, run2.stderr
     assert run2.stdout == "count=4\n0:let\n1:x\n2:=\n3:99\n"
 
-    status_src = tmp_path / "status.kerb"
+    status_src = tmp_path / "status.krb"
     status_src.write_text(
         "fn main() int {\n"
         "    let c0 = exec_cmd_status(\"true\")\n"
@@ -1161,7 +1161,7 @@ def test_v16_negative_stage3_and_mini_lexer_peak_rss_under_2gb(tmp_path):
         "}\n"
         "fn main() int { return 0 }\n"
     )
-    bad_path = tmp_path / "bad_v16.kerb"
+    bad_path = tmp_path / "bad_v16.krb"
     bad_path.write_text(bad_src, encoding="utf-8")
     bad_out = tmp_path / "bad_v16_bin"
     res = run_kerbc("build", "--json", str(bad_path), "-o", str(bad_out))
@@ -1181,7 +1181,7 @@ def test_v16_negative_stage3_and_mini_lexer_peak_rss_under_2gb(tmp_path):
         [
             "/usr/bin/time", "-v",
             sys.executable, str(ROOT / "kerbc.py"), "build",
-            "examples/mini_lexer.kerb", "-o", str(rss_out),
+            "examples/mini_lexer.krb", "-o", str(rss_out),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -1194,3 +1194,43 @@ def test_v16_negative_stage3_and_mini_lexer_peak_rss_under_2gb(tmp_path):
     assert match is not None, t_res.stderr
     peak_kb = int(match.group(1))
     assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"
+
+
+# v2.2: .krb canonical extension (+ .kerb compat), zero-cost bounds elimination, benchmarks
+
+
+def test_benchmark_slice_pipeline_dual_solver_and_checksum(tmp_path):
+    binary = tmp_path / "slice_pipeline"
+    res = run_kerbc("build", "--dual-solver", "benchmarks/slice_pipeline.krb", "-o", str(binary))
+    assert res.returncode == 0, res.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    run = subprocess.run([str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout == "checksum=167733\nfinal_sum=812957\n"
+
+    # Confirm proven-unchecked inline slice lowering (no calls to checked kerb_slice_get_int / kerb_slice_set_int in transform_pass)
+    obj = subprocess.run(["objdump", "-d", str(binary)], capture_output=True, text=True, timeout=30)
+    assert obj.returncode == 0
+    fn_start = obj.stdout.find("<transform_pass>:")
+    assert fn_start != -1
+    fn_end = obj.stdout.find("\n\n", fn_start)
+    fn_disasm = obj.stdout[fn_start : fn_end if fn_end != -1 else fn_start + 2000]
+    assert "kerb_slice_get_int" not in fn_disasm
+    assert "kerb_slice_set_int" not in fn_disasm
+
+
+def test_legacy_kerb_extension_backward_compatible(tmp_path):
+    legacy = tmp_path / "legacy_ok.kerb"
+    legacy.write_text(
+        "fn add1(x int) int requires x >= 0 && x <= 100 ensures result == x + 1 { return x + 1 }\n"
+        "fn main() int { return add1(4) }\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "legacy_bin"
+    res = run_kerbc("build", str(legacy), "-o", str(out))
+    assert res.returncode == 0, res.stderr
+    run = subprocess.run([str(out)], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 5
+

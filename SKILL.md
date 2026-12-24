@@ -1,6 +1,6 @@
 # Kerb — Agent Skill Guide
 
-Kerb (`.kerb`) is a fast, auditable, Go-derived, statically typed language
+Kerb (`.krb`; legacy `.kerb` CLI alias accepted) is a fast, auditable, Go-derived, statically typed language
 built for AI-assisted software development (any project) — with first-class AI
 model (`Tensor`/`Weights`) and coding-agent sandbox primitives — and a
 **verify-before-build** pipeline. Treat the contracts as the program: if Z3
@@ -21,8 +21,10 @@ cannot prove them, nothing is compiled.
    A `sat` model is a concrete counter-example (e.g. `x.cols = 2` vs
    `out_dim = 1`): add a `requires`, strengthen an `invariant`, add a guarding
    `if`, or fix the code — **never just delete/weaken the clause to make it pass**.
-4. **Codegen** — verified AST → flat C99; contracts erased; `while` loops
-   emit `kerb_loop_cutpoint` markers.
+4. **Codegen** — verified AST → flat C99; contracts erased; `Slice<T>` reads/writes
+   lower to zero-cost branch-free `kerb_slice_{get,set}_*_unchecked` inline
+   accessors (already proven in bounds by Stage 3); `while` loops emit
+   `kerb_loop_cutpoint` markers.
 5. **Native build** — Plane B (`kerb_kernels.c`) with
    `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c`; Plane A (generated
    C99) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`; linked with
@@ -33,15 +35,18 @@ cannot prove them, nothing is compiled.
 ## Commands
 
 ```sh
-kerbc check <file.kerb>                          # Stages 1-3, [VERIFIED] on success
-kerbc check --json <file.kerb>                   # single JSON object on stdout
-kerbc check --dual-solver <file.kerb>            # fail-closed z3 + cvc5 consensus
-kerbc build --dual-solver <file.kerb> -o <out>   # Stages 1-6 with dual SMT consensus
-kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
-kerbc run <file.kerb>                            # build (incl. angr) and execute
-kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 2.1.0
+kerbc check <file.krb>                           # Stages 1-3, [VERIFIED] on success
+kerbc check --json <file.krb>                    # single JSON object on stdout
+kerbc check --dual-solver <file.krb>             # fail-closed z3 + cvc5 consensus
+kerbc build --dual-solver <file.krb> -o <out>    # Stages 1-6 with dual SMT consensus
+kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
+kerbc run <file.krb>                             # build (incl. angr) and execute
+kerbc check --freeze-contracts <ref.krb> <file.krb>
+kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
+kerbc --version                                  # kerbc 2.2.0
 ```
+
+Stage 3 (`z3`), Stage 5 (`cc`, tested with GCC 13.3.0; `clang` untested), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) run by default. Tool environment overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are disabled unless `--allow-tool-overrides` is passed. `--dual-solver` and `--freeze-contracts` (which locks both `struct` definitions and `fn` contracts) are opt-in on `check`, `build`, and `run`. Note: `f32` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are forbidden inside contracts, `weights_slice_f32*` require `offset % 4 == 0`, and OOM/arena exhaustion for slices and strings aborts fail-closed.
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
 `status` (`verified`/`failed`), `stage` (1–6), `file`, `line`, `function`,
@@ -107,7 +112,7 @@ Exit code is `1` on any failure. With `--json` the single stdout object has
 
 ## Multi-file `import`s & everyday stdlib (v1.4)
 
-- Put `import "rel/path.kerb"` at the top of a file; paths resolve relative to
+- Put `import "rel/path.krb"` at the top of a file; paths resolve relative to
   the importing file, diamond imports deduplicate, and circular/missing imports
   fail at Stage 1. Only the entry file should provide `main`.
 - Guard `arg_at(i)` with `i >= 0 && i < arg_count()` (`arg_count()` is pure and
@@ -148,9 +153,10 @@ Exit code is `1` on any failure. With `--json` the single stdout object has
 - `fs_append(path, content)` appends `content` to `path` (`requires str_len(path) > 0`)
   and returns `ToolResult<bool>`.
 
-## Self-hosted compiler, dual-solver & bootstrap (`v2.0`–`v2.1`)
+## Self-hosted compiler, dual-solver & proven-bounds lowering (`v2.0`–`v2.2`)
 
-- Self-hosted `kerbc` (`compiler/*.kerb`) runs natively without Python in Stages
+- Canonical source files use `.krb` (legacy `.kerb` CLI inputs are still accepted).
+- Self-hosted `kerbc` (`compiler/*.krb`) runs natively without Python in Stages
   1–5 (`z3` CLI via portable SMT-LIB2, plus independent `cvc5` consensus under
   `--dual-solver`, and `cc` for Stage 5) and invokes `python -m src.verify_binary`
   (`angr`) externally for Stage 6.
@@ -168,7 +174,7 @@ Removing a clause to silence Z3 defeats evacuation of the bug and is caught
 by `--freeze-contracts` in review/CI:
 
 ```sh
-kerbc check --freeze-contracts <approved-ref.kerb> <file.kerb>
+kerbc check --freeze-contracts <approved-ref.krb> <file.krb>
 ```
 
 This aborts (exit 1, before codegen) if any reference function's

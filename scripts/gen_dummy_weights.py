@@ -1,4 +1,4 @@
-"""Generate the deterministic dummy weight file for examples/tiny_mlp.kerb.
+"""Generate the deterministic dummy weight file for examples/tiny_mlp.krb.
 
 Binary layout (little-endian float32, row-major):
   offset  0: input tensor X   [2, 3]  (24 bytes)

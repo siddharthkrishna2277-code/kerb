@@ -4,8 +4,8 @@ fn linear_relu(
     offset int,
     out_dim int
 ) Tensor<f32, [M, out_dim]>
-    requires offset >= 0
-    requires out_dim > 0
+    requires offset >= 0 && offset % 4 == 0 && offset <= 1000000000
+    requires out_dim > 0 && out_dim <= 65536 && x.cols <= 65536
     requires offset + (x.cols * out_dim * 4) <= w.size
     ensures  result.rows == x.rows && result.cols == out_dim
 {
