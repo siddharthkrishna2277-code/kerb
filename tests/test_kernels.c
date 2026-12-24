@@ -176,8 +176,9 @@ static void test_tools(void) {
     if (fd >= 0) {
         close(fd);
     }
-    written = kerb_fs_write(cstr(path), cstr("verified by kerb"));
+    written = kerb_fs_write(cstr(path), cstr("verified "));
     CHECK(written.is_ok && written.value);
+    CHECK(kerb_fs_append(cstr(path), cstr("by kerb")).is_ok);
     read_back = kerb_fs_read(cstr(path));
     CHECK(read_back.is_ok);
     CHECK(read_back.value.len == 16);

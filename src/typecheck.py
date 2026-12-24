@@ -342,6 +342,15 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             [("requires", "str_len(path) > 0")],
         ),
         _builtin(
+            "fs_append",
+            [
+                _param("path", _scalar("str", "fs_append"), "fs_append"),
+                _param("content", _scalar("str", "fs_append"), "fs_append"),
+            ],
+            _tool(_scalar("bool", "fs_append"), "fs_append"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
             "exec_cmd",
             [_param("cmd", _scalar("str", "exec_cmd"), "exec_cmd"),],
             _tool(_scalar("str", "exec_cmd"), "exec_cmd"),

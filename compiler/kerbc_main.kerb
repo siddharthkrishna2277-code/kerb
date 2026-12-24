@@ -1,0 +1,534 @@
+// Self-hosted Kerb v2.0.0 CLI Driver (Stages 1-6)
+
+import "verifier.kerb"
+import "codegen_c.kerb"
+
+fn trim_end(s str) str {
+    let mut n = str_len(s)
+    while n > 0 && (str_byte_at(s, n - 1) == 10 || str_byte_at(s, n - 1) == 13 || str_byte_at(s, n - 1) == 32)
+        invariant n >= 0 && n <= str_len(s)
+        decreases n
+    {
+        n = n - 1
+    }
+    return str_slice(s, 0, n)
+}
+
+fn file_readable(path str) bool {
+    if str_len(path) == 0 { return false }
+    let r = fs_read(path)
+    match r {
+        ok(s) => { return true }
+        err(e) => { return false }
+    }
+}
+
+fn json_escape(s str) str {
+    let n = str_len(s)
+    let mut out = "\""
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let b = str_byte_at(s, i)
+        if b == 34 { out = safe_cat(out, "\\\"") }
+        else if b == 92 { out = safe_cat(out, "\\\\") }
+        else if b == 10 { out = safe_cat(out, "\\n") }
+        else if b == 9 { out = safe_cat(out, "\\t") }
+        else if b == 13 { out = safe_cat(out, "\\r") }
+        else { out = safe_cat(out, str_slice(s, i, i + 1)) }
+        i = i + 1
+    }
+    return safe_cat(out, "\"")
+}
+
+fn emit_json_diag(status str, stage int, file str, has_line bool, line int, fn_name str, violated str, cex_json str, bin_path str, err_msg str) int {
+    let mut j = safe_cat4("{\"status\": ", json_escape(status), ", \"stage\": ", int_to_str(stage))
+    j = safe_cat3(j, ", \"file\": ", json_escape(file))
+    if has_line {
+        j = safe_cat3(j, ", \"line\": ", int_to_str(line))
+    } else {
+        j = safe_cat(j, ", \"line\": null")
+    }
+    if str_len(fn_name) > 0 {
+        j = safe_cat3(j, ", \"function\": ", json_escape(fn_name))
+    } else {
+        j = safe_cat(j, ", \"function\": null")
+    }
+    if str_len(violated) > 0 {
+        j = safe_cat3(j, ", \"violated_contract\": ", json_escape(violated))
+    } else {
+        j = safe_cat(j, ", \"violated_contract\": null")
+    }
+    if str_len(cex_json) > 0 && cex_json != "{}" {
+        j = safe_cat3(j, ", \"counter_example\": ", cex_json)
+    } else {
+        j = safe_cat(j, ", \"counter_example\": null")
+    }
+    if str_len(bin_path) > 0 {
+        j = safe_cat3(j, ", \"binary_path\": ", json_escape(bin_path))
+    } else {
+        j = safe_cat(j, ", \"binary_path\": null")
+    }
+    if str_len(err_msg) > 0 {
+        j = safe_cat3(j, ", \"error\": ", json_escape(err_msg))
+    } else {
+        j = safe_cat(j, ", \"error\": null")
+    }
+    j = safe_cat(j, "}\n")
+    print(j)
+    return 0
+}
+
+fn format_err_text(c Compiler) str {
+    if c.meta.len <= 17 || c.diag.len <= 5 { return "error" }
+    let stage = c.meta[5]
+    let efile = c.diag[0]
+    let eline = c.meta[6]
+    let ecol = c.meta[17]
+    let efn = c.diag[1]
+    let emsg = c.diag[3]
+    let ecex = c.diag[4]
+    if stage == 1 || stage == 2 {
+        return safe_cat4(efile, ":", int_to_str(eline), safe_cat4(":", int_to_str(ecol), ": error: ", emsg))
+    }
+    if stage == 3 {
+        let mut s = safe_cat4("[VERIFY FAILED] ", efile, ":", int_to_str(eline))
+        s = safe_cat4(s, " in ", efn, "\n  Violated contract: ")
+        s = safe_cat(s, emsg)
+        if str_len(ecex) > 0 {
+            s = safe_cat3(s, "\n  Counter-example:\n", ecex)
+        }
+        s = safe_cat(s, "\nBuild aborted at Stage 3 (Z3). No C generated. No binary emitted.")
+        return s
+    }
+    return emsg
+}
+
+fn report_failure(c Compiler, entry_file str, json_mode bool) int {
+    let txt = format_err_text(c)
+    if c.meta.len <= 6 || c.diag.len <= 5 { return 1 }
+    if json_mode {
+        let stage = c.meta[5]
+        let has_line = stage == 1 || stage == 2 || stage == 3
+        let mut fn_ctx = ""
+        let mut viol = ""
+        let mut cex = ""
+        if stage == 3 || stage == 6 {
+            fn_ctx = c.diag[1]
+            viol = c.diag[2]
+        }
+        if stage == 3 {
+            cex = c.diag[5]
+        }
+        emit_json_diag("failed", stage, entry_file, has_line, c.meta[6], fn_ctx, viol, cex, "", txt)
+    } else {
+        print(safe_cat(txt, "\n"))
+    }
+    return 1
+}
+
+fn resolve_kerb_home() str {
+    let eg = env_get("KERB_HOME")
+    match eg {
+        ok(v) => {
+            if str_len(v) > 0 && file_readable(safe_cat(v, "/runtime/kerb_kernels.h")) {
+                return v
+            }
+        }
+        err(e) => {}
+    }
+    if file_readable("runtime/kerb_kernels.h") { return "." }
+    if arg_count() > 0 {
+        let self_p = arg_at(0)
+        let d1 = path_dirname(self_p)
+        if file_readable(safe_cat(d1, "/runtime/kerb_kernels.h")) { return d1 }
+        let d2 = path_dirname(d1)
+        if file_readable(safe_cat(d2, "/runtime/kerb_kernels.h")) { return d2 }
+        let d3 = path_dirname(d2)
+        if file_readable(safe_cat(d3, "/runtime/kerb_kernels.h")) { return d3 }
+    }
+    return "."
+}
+
+fn resolve_tool_bin(env_name str, rel_path str, fallback str) str {
+    if str_len(env_name) > 0 {
+        let er = env_get(env_name)
+        match er {
+            ok(v) => {
+                if str_len(v) > 0 { return v }
+            }
+            err(e) => {}
+        }
+    }
+    if file_readable(rel_path) { return rel_path }
+    return fallback
+}
+
+fn setup_compiler_tools(c Compiler, json_mode bool) int {
+    let kh = resolve_kerb_home()
+    let z3 = resolve_tool_bin("KERB_Z3", safe_cat(kh, "/.venv/bin/z3"), "z3")
+    let py = resolve_tool_bin("KERB_PYTHON", safe_cat(kh, "/.venv/bin/python"), "python3")
+    let mut st = c
+    if st.meta.len > 15 {
+        if json_mode { st.meta[15] = 1 } else { st.meta[15] = 0 }
+    }
+    if st.diag.len > 10 {
+        st.diag[8] = z3
+        st.diag[9] = py
+        st.diag[10] = kh
+    }
+    return 0
+}
+
+// Contract freeze comparison
+
+fn fn_contract_sigs(c Compiler, fnd int, kind str, out Slice<str>) int
+    requires out.len >= 64
+    ensures result >= 0 && result <= 64
+{
+    let mut mout = out
+    let mut cnt = 0
+    let mut cc = node_c(c, fnd)
+    let mut steps = 0
+    while cc >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64 && cnt >= 0 && cnt <= 64 && mout.len >= 64
+        decreases 64 - steps
+    {
+        let cl = ls_val(c, cc)
+        if node_s(c, cl) == kind && cnt < 64 {
+            mout[cnt] = expr_to_str(c, node_a(c, cl), 0)
+            cnt = cnt + 1
+        }
+        cc = ls_next(c, cc)
+        steps = steps + 1
+    }
+    return cnt
+}
+
+fn check_freeze_fn_clauses(prog Compiler, rc Compiler, rfnd int, tfnd int, fname str, ref_path str, a_r Slice<str>, a_t Slice<str>) int
+    requires a_r.len >= 64 && a_t.len >= 64
+{
+    let mut ki = 0
+    while ki < 2
+        invariant ki >= 0 && ki <= 2 && a_r.len >= 64 && a_t.len >= 64
+        decreases 2 - ki
+    {
+        let mut kname = "requires"
+        if ki == 1 { kname = "ensures" }
+        let rn = fn_contract_sigs(rc, rfnd, kname, a_r)
+        let tn = fn_contract_sigs(prog, tfnd, kname, a_t)
+        let mut mismatch = rn != tn
+        let mut idx = 0
+        let mut shown = ""
+        while idx < rn && idx < 64
+            invariant idx >= 0 && idx <= 64 && a_r.len >= 64 && a_t.len >= 64
+            decreases 64 - idx
+        {
+            let mut found = false
+            let mut j = 0
+            while j < tn && j < 64
+                invariant j >= 0 && j <= 64 && a_r.len >= 64 && a_t.len >= 64
+                decreases 64 - j
+            {
+                if a_r[idx] == a_t[j] { found = true }
+                j = j + 1
+            }
+            if idx < tn && a_r[idx] != a_t[idx] { mismatch = true }
+            if !found && str_len(shown) == 0 { shown = a_r[idx] }
+            idx = idx + 1
+        }
+        if mismatch && rn > 0 {
+            if str_len(shown) == 0 { shown = a_r[0] }
+            let msg = safe_cat4("contract freeze violation: function '", fname, "' ", safe_cat4(kname, " clause '", shown, "' was removed or modified"))
+            set_err(prog, 1, ref_path, 1, 1, fname, safe_cat3(kname, " ", shown), msg)
+            return 1
+        }
+        ki = ki + 1
+    }
+    return 0
+}
+
+fn check_freeze_against(prog Compiler, ref_path str) int {
+    let rc = new_compiler()
+    parse_program_file(rc, ref_path)
+    if rc.meta.len <= 17 || rc.diag.len <= 3 || prog.meta.len <= 21 { return 1 }
+    if has_err(rc) {
+        set_err(prog, rc.meta[5], rc.diag[0], rc.meta[6], rc.meta[17], rc.diag[1], rc.diag[2], rc.diag[3])
+        return 1
+    }
+    let a_r = slice_zeros_str(64)
+    let a_t = slice_zeros_str(64)
+    let mut rf = rc.meta[9]
+    let mut rsteps = 0
+    while rf >= 0 && rsteps < 512 && !has_err(prog)
+        invariant rsteps >= 0 && rsteps <= 512 && prog.meta.len > 21 && a_r.len >= 64 && a_t.len >= 64
+        decreases 512 - rsteps
+    {
+        let rfnd = ls_val(rc, rf)
+        let fname = node_s(rc, rfnd)
+        let tfi = find_fn_idx(prog, fname)
+        if tfi < 0 {
+            set_err(prog, 1, ref_path, 1, 1, fname, safe_cat(fname, " missing"), safe_cat3("contract freeze violation: function '", fname, "' from the reference file is missing"))
+            return 1
+        }
+        if check_freeze_fn_clauses(prog, rc, rfnd, fn_ast(prog, tfi), fname, ref_path, a_r, a_t) != 0 {
+            return 1
+        }
+        rf = ls_next(rc, rf)
+        rsteps = rsteps + 1
+    }
+    return 0
+}
+
+fn load_and_verify(entry_path str, freeze_ref str, json_mode bool) Compiler {
+    let c = new_compiler()
+    setup_compiler_tools(c, json_mode)
+    parse_program_file(c, entry_path)
+    if has_err(c) { return c }
+    typecheck_program(c)
+    if has_err(c) { return c }
+    if str_len(freeze_ref) > 0 {
+        check_freeze_against(c, freeze_ref)
+        if has_err(c) { return c }
+    }
+    verify_program(c)
+    return c
+}
+
+// Stage 5 & Stage 6 build pipeline
+
+fn make_temp_dir() str {
+    let res = exec_cmd("mktemp -d /tmp/kerbc_XXXXXX")
+    match res {
+        ok(s) => { return trim_end(s) }
+        err(e) => { return "" }
+    }
+}
+
+fn cleanup_temp_dir(td str) int {
+    if str_len(td) > 5 {
+        let rm_cmd = safe_cat("rm -rf ", td)
+        if str_len(rm_cmd) > 0 { exec_cmd_status(rm_cmd) }
+    }
+    return 0
+}
+
+fn remove_file_if_any(path str) int {
+    if str_len(path) > 0 {
+        let rm_cmd = safe_cat("rm -f ", path)
+        if str_len(rm_cmd) > 0 { exec_cmd_status(rm_cmd) }
+    }
+    return 0
+}
+
+fn run_cc_step(c Compiler, cmd str, err_file str) bool {
+    let full = safe_cat4(cmd, " 2> ", err_file, "")
+    let mut rc = -1
+    if str_len(full) > 0 { rc = exec_cmd_status(full) }
+    let mut etxt = ""
+    if str_len(err_file) > 0 {
+        let er = fs_read(err_file)
+        match er { ok(s) => { etxt = trim_end(s) } err(e) => {} }
+    }
+    if rc != 0 {
+        set_err(c, 5, "", 1, 1, "", "", safe_cat("native build failed:\n", etxt))
+        return false
+    }
+    if str_len(etxt) > 0 {
+        set_err(c, 5, "", 1, 1, "", "", safe_cat("native build produced diagnostics:\n", etxt))
+        return false
+    }
+    return true
+}
+
+fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
+    let c_path = safe_cat(td, "/gen.c")
+    let a_obj = safe_cat(td, "/plane_a.o")
+    let b_obj = safe_cat(td, "/plane_b.o")
+    let err_f = safe_cat(td, "/cc.err")
+    let bin_p = safe_cat(td, "/binary")
+    generate_c_to_file(c, c_path)
+    if str_len(emit_c_path) > 0 {
+        let cp_cmd = safe_cat4("cp ", c_path, " ", emit_c_path)
+        if str_len(cp_cmd) > 0 { exec_cmd_status(cp_cmd) }
+    }
+    if c.diag.len <= 10 { return "" }
+    let kh = c.diag[10]
+    let rt_dir = safe_cat(kh, "/runtime")
+    let kern_c = safe_cat(rt_dir, "/kerb_kernels.c")
+    let mut cc = "cc"
+    let cce = env_get("CC")
+    match cce {
+        ok(v) => { if str_len(v) > 0 { cc = v } }
+        err(e) => {}
+    }
+    let cmd_a = safe_cat4(cc, " -std=c99 -O1 -fno-unroll-loops -Wall -Werror -I", rt_dir, safe_cat4(" -c ", c_path, " -o ", a_obj))
+    if !run_cc_step(c, cmd_a, err_f) { return "" }
+    let cmd_b = safe_cat4(cc, " -std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -I", rt_dir, safe_cat4(" -c ", kern_c, " -o ", b_obj))
+    if !run_cc_step(c, cmd_b, err_f) { return "" }
+    let cmd_l = safe_cat4(cc, " ", a_obj, safe_cat4(" ", b_obj, " -fopenmp -lm -o ", bin_p))
+    if !run_cc_step(c, cmd_l, err_f) { return "" }
+
+    let py = c.diag[9]
+    let v_out = safe_cat(td, "/v6.out")
+    let v_err = safe_cat(td, "/v6.err")
+    let v_cmd = safe_cat4(safe_cat4("PYTHONPATH=", kh, " ", py), " -m src.verify_binary ", safe_cat(bin_p, " "), safe_cat4(entry_path, " > ", v_out, safe_cat(" 2> ", v_err)))
+    let mut vrc = -1
+    if str_len(v_cmd) > 0 { vrc = exec_cmd_status(v_cmd) }
+    if vrc != 0 {
+        remove_file_if_any(bin_p)
+        let mut msg = "binary verification failed (Stage 6)"
+        if str_len(v_err) > 0 {
+            let r1 = fs_read(v_err)
+            match r1 { ok(s) => { if str_len(trim_end(s)) > 0 { msg = trim_end(s) } } err(e) => {} }
+        }
+        if str_len(v_out) > 0 {
+            let r2 = fs_read(v_out)
+            match r2 { ok(s) => { if str_len(trim_end(s)) > 0 { msg = trim_end(s) } } err(e) => {} }
+        }
+        set_err(c, 6, entry_path, 1, 1, "", msg, msg)
+        return ""
+    }
+    return bin_p
+}
+
+fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode)
+    if has_err(c) {
+        return report_failure(c, entry_path, json_mode)
+    }
+    if str_len(emit_c_path) > 0 {
+        generate_c_to_file(c, emit_c_path)
+    }
+    if json_mode {
+        emit_json_diag("verified", 3, entry_path, false, 0, "", "", "", "", "")
+    } else {
+        print(safe_cat3("[VERIFIED] ", entry_path, "\n"))
+    }
+    return 0
+}
+
+fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode)
+    if has_err(c) {
+        remove_file_if_any(out_path)
+        return report_failure(c, entry_path, json_mode)
+    }
+    let td = make_temp_dir()
+    if str_len(td) == 0 {
+        set_err(c, 5, entry_path, 1, 1, "", "", "failed to create temporary directory")
+        remove_file_if_any(out_path)
+        return report_failure(c, entry_path, json_mode)
+    }
+    let bin_p = build_tentative(c, entry_path, td, emit_c_path)
+    if has_err(c) || str_len(bin_p) == 0 {
+        cleanup_temp_dir(td)
+        remove_file_if_any(out_path)
+        return report_failure(c, entry_path, json_mode)
+    }
+    let odir = path_dirname(out_path)
+    if str_len(odir) > 0 && odir != "." {
+        let mk_cmd = safe_cat("mkdir -p ", odir)
+        if str_len(mk_cmd) > 0 { exec_cmd_status(mk_cmd) }
+    }
+    let mv_cmd = safe_cat4("mv ", bin_p, " ", out_path)
+    let mut mrc = -1
+    if str_len(mv_cmd) > 0 { mrc = exec_cmd_status(mv_cmd) }
+    cleanup_temp_dir(td)
+    if mrc != 0 {
+        set_err(c, 5, entry_path, 1, 1, "", "", safe_cat("failed to move output binary to ", out_path))
+        remove_file_if_any(out_path)
+        return report_failure(c, entry_path, json_mode)
+    }
+    if json_mode {
+        emit_json_diag("verified", 6, entry_path, false, 0, "", "", "", out_path, "")
+    } else {
+        print(safe_cat3("[VERIFIED] ", out_path, "\n"))
+    }
+    return 0
+}
+
+fn run_cmd_run(entry_path str, emit_c_path str) int {
+    let c = load_and_verify(entry_path, "", false)
+    if has_err(c) {
+        return report_failure(c, entry_path, false)
+    }
+    let td = make_temp_dir()
+    if str_len(td) == 0 {
+        print("failed to create temporary directory\n")
+        return 1
+    }
+    let bin_p = build_tentative(c, entry_path, td, emit_c_path)
+    if has_err(c) || str_len(bin_p) == 0 {
+        cleanup_temp_dir(td)
+        return report_failure(c, entry_path, false)
+    }
+    let mut rc = 1
+    if str_len(bin_p) > 0 { rc = exec_cmd_status(bin_p) }
+    cleanup_temp_dir(td)
+    return rc
+}
+
+fn main() int {
+    let ac = arg_count()
+    if ac <= 1 {
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--freeze-contracts REF] [--emit-c PATH]\n")
+        return 2
+    }
+    let mut subcmd = ""
+    let mut file_arg = ""
+    let mut out_arg = ""
+    let mut freeze_arg = ""
+    let mut emit_c_arg = ""
+    let ec_env = env_get("KERB_EMIT_C")
+    match ec_env {
+        ok(v) => { emit_c_arg = v }
+        err(e) => {}
+    }
+    let mut json_mode = false
+    let mut i = 1
+    while i < ac
+        invariant i >= 1 && i <= ac && ac == arg_count()
+        decreases ac - i
+    {
+        let a = arg_at(i)
+        if a == "--version" {
+            print("kerbc 2.0.0\n")
+            return 0
+        }
+        if a == "--json" {
+            json_mode = true
+        } else if (a == "-o" || a == "--output") && i + 1 < ac {
+            out_arg = arg_at(i + 1)
+            i = i + 1
+        } else if a == "--freeze-contracts" && i + 1 < ac {
+            freeze_arg = arg_at(i + 1)
+            i = i + 1
+        } else if a == "--emit-c" && i + 1 < ac {
+            emit_c_arg = arg_at(i + 1)
+            i = i + 1
+        } else if str_len(subcmd) == 0 {
+            subcmd = a
+        } else if str_len(file_arg) == 0 {
+            file_arg = a
+        }
+        i = i + 1
+    }
+    if (subcmd != "check" && subcmd != "build" && subcmd != "run") || str_len(file_arg) == 0 {
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--freeze-contracts REF]\n")
+        return 2
+    }
+    if subcmd == "check" {
+        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode)
+    }
+    if subcmd == "build" {
+        if str_len(out_arg) == 0 {
+            print("kerbc build: error: the following arguments are required: -o/--output\n")
+            return 2
+        }
+        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode)
+    }
+    return run_cmd_run(file_arg, emit_c_arg)
+}

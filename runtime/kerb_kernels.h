@@ -113,8 +113,9 @@ const float *kerb_tensor_data_f32(KerbTensor tensor);
  * contents; err -> err.len > 0. */
 KerbToolResultStr kerb_fs_read(KerbStr path);
 
-/* fs_write: requires path.len > 0. Ensures ok -> value == true. */
+/* fs_write / fs_append: requires path.len > 0. Ensures ok -> value == true. */
 KerbToolResultBool kerb_fs_write(KerbStr path, KerbStr content);
+KerbToolResultBool kerb_fs_append(KerbStr path, KerbStr content);
 
 /* exec_cmd: requires cmd.len > 0. Runs the command via popen and
  * captures stdout; a non-zero exit status is an err result. */

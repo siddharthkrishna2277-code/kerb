@@ -1,0 +1,1824 @@
+// Self-hosted Kerb v2.0.0 Static Type, Mutability & Purity Checker (Stage 2)
+
+import "parser.kerb"
+
+// Additional arena regions used in c.ints / c.strs:
+// c.ints: 851968..864255  types[ty*3 + {0:kind, 1:a, 2:b}] (max 4096)
+// c.ints: 870000..872047  structs[si*4 + {0:ast, 1:fields_head, 2:visit, 3:ty_id}] (max 512)
+// c.ints: 872500..873523  functions[fi*2 + {0:ast, 1:is_builtin}] (max 512)
+// c.ints: 875000..891383  scopes[bi*4 + {0:ty, 1:mut, 2:pending_tool, 3:depth}] (max 4096)
+// c.ints: 891400..895495  scope_line[bi] (max 4096)
+// c.strs: 327680..331775  type_names[ty]
+// c.strs: 333000..333511  struct_names[si]
+// c.strs: 334000..334511  fn_names[fi]
+// c.strs: 335000..339095  scope_names[bi]
+// c.strs: 339100..343195  scope_files[bi]
+// c.strs: 344000..344255  sym_dims[di] (max 256)
+// c.meta: 20:struct_count, 21:fn_count, 22:scope_count, 23:scope_depth,
+//         24:symdim_count, 25:cur_ret_ty, 26:allow_result
+
+fn set_nd_ty(c Compiler, n int, ty int) int {
+    if n >= 0 && n < 65536 {
+        set_int(c, 655360 + n, ty)
+    }
+    return 0
+}
+
+fn nd_ty(c Compiler, n int) int {
+    if n >= 0 && n < 65536 {
+        return get_int(c, 655360 + n)
+    }
+    return 0
+}
+
+fn ty_kind(c Compiler, ty int) int {
+    if ty >= 0 && ty < 4096 { return get_int(c, 851968 + ty * 3) }
+    return 0
+}
+
+fn ty_a(c Compiler, ty int) int {
+    if ty >= 0 && ty < 4096 { return get_int(c, 851968 + ty * 3 + 1) }
+    return 0
+}
+
+fn ty_b(c Compiler, ty int) int {
+    if ty >= 0 && ty < 4096 { return get_int(c, 851968 + ty * 3 + 2) }
+    return -1
+}
+
+fn ty_name(c Compiler, ty int) str {
+    if ty >= 0 && ty < 4096 { return get_str(c, 327680 + ty) }
+    return ""
+}
+
+fn set_type_slot(c Compiler, ty int, kind int, a int, b int, name str) int
+    requires ty >= 0 && ty < 4096
+{
+    let base = 851968 + ty * 3
+    set_int(c, base, kind)
+    set_int(c, base + 1, a)
+    set_int(c, base + 2, b)
+    set_str(c, 327680 + ty, name)
+    return ty
+}
+
+fn init_types(c Compiler) int {
+    let mut st = c
+    if st.meta.len <= 26 { return 0 }
+    st.meta[4] = 13
+    st.meta[20] = 0
+    st.meta[21] = 0
+    st.meta[22] = 0
+    st.meta[23] = 0
+    st.meta[24] = 0
+    st.meta[25] = 0
+    st.meta[26] = 0
+    set_type_slot(c, 0, 0, 0, -1, "<invalid>")
+    set_type_slot(c, 1, 1, 0, -1, "int")
+    set_type_slot(c, 2, 2, 0, -1, "f32")
+    set_type_slot(c, 3, 3, 0, -1, "bool")
+    set_type_slot(c, 4, 4, 0, -1, "str")
+    set_type_slot(c, 5, 5, 0, -1, "Weights")
+    set_type_slot(c, 6, 6, 1, -1, "")
+    set_type_slot(c, 7, 6, 2, -1, "")
+    set_type_slot(c, 8, 6, 3, -1, "")
+    set_type_slot(c, 9, 6, 4, -1, "")
+    set_type_slot(c, 10, 7, 5, -1, "")
+    set_type_slot(c, 11, 7, 4, -1, "")
+    set_type_slot(c, 12, 7, 3, -1, "")
+    return 0
+}
+
+fn new_type_entry(c Compiler, kind int, a int, b int, name str) int {
+    let mut st = c
+    if st.meta.len <= 4 { return 0 }
+    let n = st.meta[4]
+    if n < 0 || n >= 4096 {
+        set_err(c, 2, "", 1, 1, "", "", "type table capacity exceeded")
+        return 0
+    }
+    set_type_slot(c, n, kind, a, b, name)
+    st.meta[4] = n + 1
+    return n
+}
+
+fn intern_tool_type(c Compiler, inner_ty int) int {
+    if c.meta.len <= 4 { return 0 }
+    let n = c.meta[4]
+    let mut i = 1
+    while i < n && i < 4096
+        invariant i >= 1
+        decreases n - i
+    {
+        if ty_kind(c, i) == 7 && ty_a(c, i) == inner_ty {
+            return i
+        }
+        i = i + 1
+    }
+    return new_type_entry(c, 7, inner_ty, -1, "")
+}
+
+fn intern_struct_type(c Compiler, struct_idx int, sname str) int {
+    if c.meta.len <= 4 { return 0 }
+    let n = c.meta[4]
+    let mut i = 1
+    while i < n && i < 4096
+        invariant i >= 1
+        decreases n - i
+    {
+        if ty_kind(c, i) == 8 && ty_name(c, i) == sname {
+            return i
+        }
+        i = i + 1
+    }
+    return new_type_entry(c, 8, struct_idx, -1, sname)
+}
+
+fn intern_tensor_type(c Compiler, dtype str, rank int, ast_node int) int {
+    return new_type_entry(c, 9, rank, ast_node, dtype)
+}
+
+fn ty_equal_sub(c Compiler, t1 int, t2 int) bool {
+    return ty_equal(c, t1, t2)
+}
+
+fn ty_equal(c Compiler, t1 int, t2 int) bool {
+    if t1 == t2 { return t1 > 0 }
+    if t1 <= 0 || t2 <= 0 { return false }
+    let k1 = ty_kind(c, t1)
+    let k2 = ty_kind(c, t2)
+    if k1 != k2 { return false }
+    if k1 >= 1 && k1 <= 5 { return true }
+    if k1 == 6 || k1 == 7 { return ty_equal_sub(c, ty_a(c, t1), ty_a(c, t2)) }
+    if k1 == 8 { return ty_name(c, t1) == ty_name(c, t2) }
+    if k1 == 9 {
+        return ty_name(c, t1) == ty_name(c, t2) && ty_a(c, t1) == ty_a(c, t2)
+    }
+    return false
+}
+
+fn format_dims(c Compiler, dim_head int) str {
+    let mut out = ""
+    let mut cur = dim_head
+    let mut first = true
+    let mut steps = 0
+    while cur >= 0 && steps < 8
+        invariant steps >= 0 && steps <= 8
+        decreases 8 - steps
+    {
+        let dn = ls_val(c, cur)
+        let mut ds = ""
+        if node_kind(c, dn) == 106 {
+            ds = node_s(c, dn)
+        } else {
+            ds = int_to_str(node_a(c, dn))
+        }
+        if !first {
+            out = safe_cat(out, ", ")
+        }
+        out = safe_cat(out, ds)
+        first = false
+        cur = ls_next(c, cur)
+        steps = steps + 1
+    }
+    return out
+}
+
+fn format_type_sub(c Compiler, ty int, depth int) str
+    requires depth >= 0 && depth <= 16
+{
+    return format_type_rec(c, ty, depth)
+}
+
+fn format_type_rec(c Compiler, ty int, depth int) str
+    requires depth >= 0 && depth <= 16
+{
+    let k = ty_kind(c, ty)
+    if k >= 1 && k <= 5 { return ty_name(c, ty) }
+    if k == 8 { return ty_name(c, ty) }
+    if k == 6 && depth < 16 {
+        return safe_cat3("Slice<", format_type_sub(c, ty_a(c, ty), depth + 1), ">")
+    }
+    if k == 7 && depth < 16 {
+        return safe_cat3("ToolResult<", format_type_sub(c, ty_a(c, ty), depth + 1), ">")
+    }
+    if k == 9 {
+        let ast = ty_b(c, ty)
+        let dims = format_dims(c, node_a(c, ast))
+        return safe_cat4(safe_cat("Tensor<", ty_name(c, ty)), ", [", dims, "]>")
+    }
+    return "<unknown>"
+}
+
+fn format_type(c Compiler, ty int) str {
+    return format_type_rec(c, ty, 0)
+}
+
+fn tc_fail(c Compiler, file str, line int, msg str) int {
+    if !has_err(c) {
+        let mut fn_ctx = ""
+        if c.diag.len > 7 { fn_ctx = c.diag[7] }
+        set_err(c, 2, file, line, 1, fn_ctx, "", msg)
+    }
+    return 0
+}
+
+fn tc_fail_node(c Compiler, n int, msg str) int {
+    return tc_fail(c, node_file(c, n), node_line(c, n), msg)
+}
+
+// Tables: structs & functions
+
+fn find_struct_idx(c Compiler, name str) int {
+    if c.meta.len <= 20 { return -1 }
+    let sc = c.meta[20]
+    let mut i = 0
+    while i < sc && i < 512
+        invariant i >= 0
+        decreases sc - i
+    {
+        if get_str(c, 333000 + i) == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn st_ast(c Compiler, si int) int {
+    if si >= 0 && si < 512 { return get_int(c, 870000 + si * 4) }
+    return -1
+}
+
+fn st_ty(c Compiler, si int) int {
+    if si >= 0 && si < 512 { return get_int(c, 870000 + si * 4 + 3) }
+    return 0
+}
+
+fn find_struct_field_ty(c Compiler, si int, fname str) int {
+    let ast = st_ast(c, si)
+    if ast < 0 { return 0 }
+    let mut cell = node_a(c, ast)
+    let mut steps = 0
+    while cell >= 0 && steps < 256
+        invariant steps >= 0 && steps <= 256
+        decreases 256 - steps
+    {
+        let fnd = ls_val(c, cell)
+        if node_s(c, fnd) == fname {
+            return nd_ty(c, fnd)
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return 0
+}
+
+fn find_fn_idx(c Compiler, name str) int {
+    if c.meta.len <= 21 { return -1 }
+    let fc = c.meta[21]
+    let mut i = 0
+    while i < fc && i < 512
+        invariant i >= 0
+        decreases fc - i
+    {
+        if get_str(c, 334000 + i) == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn fn_ast(c Compiler, fi int) int {
+    if fi >= 0 && fi < 512 { return get_int(c, 872500 + fi * 2) }
+    return -1
+}
+
+fn fn_is_builtin(c Compiler, fi int) int {
+    if fi >= 0 && fi < 512 { return get_int(c, 872500 + fi * 2 + 1) }
+    return 0
+}
+
+fn reg_fn(c Compiler, name str, ast_nd int, is_builtin int) int {
+    let mut st = c
+    if st.meta.len <= 21 { return -1 }
+    let fi = st.meta[21]
+    if fi < 0 || fi >= 512 {
+        tc_fail_node(c, ast_nd, "function table capacity exceeded")
+        return -1
+    }
+    set_int(c, 872500 + fi * 2, ast_nd)
+    set_int(c, 872500 + fi * 2 + 1, is_builtin)
+    set_str(c, 334000 + fi, name)
+    st.meta[21] = fi + 1
+    return fi
+}
+
+// Scope & symbolic dimensions
+
+fn push_scope(c Compiler) int {
+    let mut st = c
+    if st.meta.len > 23 && st.meta[23] >= 0 && st.meta[23] < 4096 {
+        st.meta[23] = st.meta[23] + 1
+    }
+    return 0
+}
+
+fn pop_scope(c Compiler, check_pending bool) int {
+    let mut st = c
+    if st.meta.len <= 23 { return 0 }
+    let depth = st.meta[23]
+    let mut sc = st.meta[22]
+    if sc < 0 || sc > 4096 { return 0 }
+    while sc > 0 && sc <= 4096
+        invariant sc >= 0 && sc <= 4096 && st.meta.len > 23
+        decreases sc
+    {
+        let bi = sc - 1
+        let bd = get_int(c, 875000 + bi * 4 + 3)
+        if bd < depth {
+            st.meta[22] = sc
+            if depth > 0 { st.meta[23] = depth - 1 }
+            return 0
+        }
+        if check_pending && !has_err(c) && get_int(c, 875000 + bi * 4 + 2) != 0 {
+            let bty = get_int(c, 875000 + bi * 4)
+            let bname = get_str(c, 335000 + bi)
+            let bfile = get_str(c, 339100 + bi)
+            let bline = get_int(c, 891400 + bi)
+            let msg = safe_cat4("unhandled ", format_type(c, bty), " value '", safe_cat(bname, "': ToolResult must be explicitly unwrapped with match (or returned/passed onward as a ToolResult)"))
+            tc_fail(c, bfile, bline, msg)
+        }
+        sc = sc - 1
+    }
+    st.meta[22] = sc
+    if depth > 0 { st.meta[23] = depth - 1 }
+    return 0
+}
+
+fn scope_lookup(c Compiler, name str) int {
+    if c.meta.len <= 22 { return -1 }
+    let cnt = c.meta[22]
+    if cnt <= 0 || cnt > 4096 { return -1 }
+    let mut i = cnt - 1
+    while i >= 0 && i < 4096
+        invariant i >= -1 && i < 4096
+        decreases i + 1
+    {
+        if get_str(c, 335000 + i) == name { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fn scope_define(c Compiler, name str, ty int, file str, line int, is_mut int) int {
+    let mut st = c
+    if st.meta.len <= 23 { return -1 }
+    let sc = st.meta[22]
+    let depth = st.meta[23]
+    if sc < 0 || sc > 4096 { return -1 }
+    let mut i = sc - 1
+    while i >= 0 && i < 4096
+        invariant i >= -1 && i < 4096
+        decreases i + 1
+    {
+        if get_int(c, 875000 + i * 4 + 3) < depth {
+            i = 0
+        } else {
+            if get_str(c, 335000 + i) == name {
+                tc_fail(c, file, line, safe_cat3("'", name, "' is already defined in this scope (let bindings are immutable)"))
+                return -1
+            }
+        }
+        i = i - 1
+    }
+    if sc < 0 || sc >= 4096 {
+        tc_fail(c, file, line, "local variable scope capacity exceeded")
+        return -1
+    }
+    let pend = 0
+    let mut pflag = pend
+    if ty_kind(c, ty) == 7 { pflag = 1 }
+    let base = 875000 + sc * 4
+    set_int(c, base, ty)
+    set_int(c, base + 1, is_mut)
+    set_int(c, base + 2, pflag)
+    set_int(c, base + 3, depth)
+    set_int(c, 891400 + sc, line)
+    set_str(c, 335000 + sc, name)
+    set_str(c, 339100 + sc, file)
+    st.meta[22] = sc + 1
+    return sc
+}
+
+fn scope_ty(c Compiler, bi int) int {
+    if bi >= 0 && bi < 4096 { return get_int(c, 875000 + bi * 4) }
+    return 0
+}
+
+fn scope_mut(c Compiler, bi int) bool {
+    if bi >= 0 && bi < 4096 { return get_int(c, 875000 + bi * 4 + 1) != 0 }
+    return false
+}
+
+fn scope_pending(c Compiler, bi int) bool {
+    if bi >= 0 && bi < 4096 { return get_int(c, 875000 + bi * 4 + 2) != 0 }
+    return false
+}
+
+fn set_scope_pending(c Compiler, bi int, v int) int {
+    if bi >= 0 && bi < 4096 { set_int(c, 875000 + bi * 4 + 2, v) }
+    return 0
+}
+
+fn has_sym_dim(c Compiler, name str) bool {
+    if c.meta.len <= 24 { return false }
+    let dc = c.meta[24]
+    let mut i = 0
+    while i < dc && i < 256
+        invariant i >= 0
+        decreases dc - i
+    {
+        if get_str(c, 344000 + i) == name { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn add_sym_dim(c Compiler, name str) int {
+    if has_sym_dim(c, name) { return 0 }
+    let mut st = c
+    if st.meta.len <= 24 { return 0 }
+    let dc = st.meta[24]
+    if dc >= 0 && dc < 256 {
+        set_str(c, 344000 + dc, name)
+        st.meta[24] = dc + 1
+    }
+    return 0
+}
+
+fn has_int_in_scope(c Compiler, name str) bool {
+    let bi = scope_lookup(c, name)
+    return bi >= 0 && scope_ty(c, bi) == 1
+}
+
+// Built-in signature builders
+
+fn b_scalar(c Compiler, name str) int {
+    return new_node(c, 100, 0, 0, 0, 0, name, "", "<builtin>", 1)
+}
+
+fn b_weights(c Compiler) int {
+    return new_node(c, 101, 0, 0, 0, 0, "", "", "<builtin>", 1)
+}
+
+fn b_slice(c Compiler, elem str) int {
+    return new_node(c, 102, b_scalar(c, elem), 0, 0, 0, "", "", "<builtin>", 1)
+}
+
+fn b_tool(c Compiler, inner int) int {
+    return new_node(c, 103, inner, 0, 0, 0, "", "", "<builtin>", 1)
+}
+
+fn b_dim_id(c Compiler, name str) int {
+    return new_node(c, 106, 0, 0, 0, 0, name, "", "<builtin>", 1)
+}
+
+fn b_tensor2(c Compiler, d0 str, d1 str) int {
+    let c1 = list_cons(c, b_dim_id(c, d1), -1)
+    let c0 = list_cons(c, b_dim_id(c, d0), c1)
+    return new_node(c, 105, c0, 2, 0, 0, "f32", "", "<builtin>", 1)
+}
+
+fn b_tensor3(c Compiler, d0 str, d1 str, d2 str) int {
+    let c2 = list_cons(c, b_dim_id(c, d2), -1)
+    let c1 = list_cons(c, b_dim_id(c, d1), c2)
+    let c0 = list_cons(c, b_dim_id(c, d0), c1)
+    return new_node(c, 105, c0, 3, 0, 0, "f32", "", "<builtin>", 1)
+}
+
+fn b_tensor4(c Compiler, d0 str, d1 str, d2 str, d3 str) int {
+    let c3 = list_cons(c, b_dim_id(c, d3), -1)
+    let c2 = list_cons(c, b_dim_id(c, d2), c3)
+    let c1 = list_cons(c, b_dim_id(c, d1), c2)
+    let c0 = list_cons(c, b_dim_id(c, d0), c1)
+    return new_node(c, 105, c0, 4, 0, 0, "f32", "", "<builtin>", 1)
+}
+
+fn b_param(c Compiler, name str, ty_nd int, next_cell int) int {
+    let pnd = new_node(c, 113, ty_nd, 0, 0, 0, name, "", "<builtin>", 1)
+    return list_cons(c, pnd, next_cell)
+}
+
+fn add_bc(c Compiler, fn_nd int, kind str, expr_src str) int {
+    if c.meta.len == 0 { return 0 }
+    let t0 = c.meta[0]
+    tokenize_src(c, expr_src, "<builtin>")
+    let t1 = c.meta[0]
+    if has_err(c) || t0 < 0 || t1 <= t0 || t1 > 65536 { return 0 }
+    let nx = parse_expr_mode(c, t0, t1, true)
+    if has_err(c) || nx <= t0 { return 0 }
+    let cl = new_node(c, 114, last_node(c), 0, 0, 0, kind, "", "<builtin>", 1)
+    let cell = list_cons(c, cl, -1)
+    if cell < 0 { return 0 }
+    let cur = node_c(c, fn_nd)
+    if cur < 0 {
+        set_int(c, 262144 + fn_nd * 6 + 3, cell)
+        return 0
+    }
+    let mut ccell = cur
+    let mut steps = 0
+    while ccell >= 0 && steps < 16
+        invariant steps >= 0 && steps <= 16
+        decreases 16 - steps
+    {
+        let nxt = ls_next(c, ccell)
+        if nxt < 0 {
+            if ccell < 65536 { set_int(c, 720896 + ccell * 2 + 1, cell) }
+            return 0
+        }
+        ccell = nxt
+        steps = steps + 1
+    }
+    return 0
+}
+
+fn make_builtin(c Compiler, name str, params_head int, ret_ty int) int {
+    let fnd = new_node(c, 112, params_head, ret_ty, -1, -1, name, "", "<builtin>", 1)
+    reg_fn(c, name, fnd, 1)
+    return fnd
+}
+
+fn register_builtins_ai1(c Compiler) int {
+    let wo = make_builtin(c, "weights_open", b_param(c, "path", b_scalar(c, "str"), -1), b_tool(c, b_weights(c)))
+    add_bc(c, wo, "requires", "str_len(path) > 0")
+
+    let ws_p = b_param(c, "w", b_weights(c), b_param(c, "offset", b_scalar(c, "int"), b_param(c, "rows", b_scalar(c, "int"), b_param(c, "cols", b_scalar(c, "int"), -1))))
+    let ws = make_builtin(c, "weights_slice_f32", ws_p, b_tensor2(c, "rows", "cols"))
+    add_bc(c, ws, "requires", "offset >= 0")
+    add_bc(c, ws, "requires", "rows > 0 && cols > 0")
+    add_bc(c, ws, "requires", "offset + (rows * cols * 4) <= w.size")
+    add_bc(c, ws, "ensures", "result.rows == rows && result.cols == cols")
+
+    let ws3_p = b_param(c, "w", b_weights(c), b_param(c, "offset", b_scalar(c, "int"), b_param(c, "d0", b_scalar(c, "int"), b_param(c, "d1", b_scalar(c, "int"), b_param(c, "d2", b_scalar(c, "int"), -1)))))
+    let ws3 = make_builtin(c, "weights_slice_f32_3d", ws3_p, b_tensor3(c, "d0", "d1", "d2"))
+    add_bc(c, ws3, "requires", "offset >= 0")
+    add_bc(c, ws3, "requires", "d0 > 0 && d1 > 0 && d2 > 0")
+    add_bc(c, ws3, "requires", "offset + (d0 * d1 * d2 * 4) <= w.size")
+    add_bc(c, ws3, "ensures", "result.dim0 == d0 && result.dim1 == d1 && result.dim2 == d2")
+
+    let ws4_p = b_param(c, "w", b_weights(c), b_param(c, "offset", b_scalar(c, "int"), b_param(c, "b", b_scalar(c, "int"), b_param(c, "h", b_scalar(c, "int"), b_param(c, "t", b_scalar(c, "int"), b_param(c, "d", b_scalar(c, "int"), -1))))))
+    let ws4 = make_builtin(c, "weights_slice_f32_4d", ws4_p, b_tensor4(c, "b", "h", "t", "d"))
+    add_bc(c, ws4, "requires", "offset >= 0")
+    add_bc(c, ws4, "requires", "b > 0 && h > 0 && t > 0 && d > 0")
+    add_bc(c, ws4, "requires", "offset + (b * h * t * d * 4) <= w.size")
+    add_bc(c, ws4, "ensures", "result.dim0 == b && result.dim1 == h && result.dim2 == t && result.dim3 == d")
+
+    let wq_p = b_param(c, "w", b_weights(c), b_param(c, "offset", b_scalar(c, "int"), b_param(c, "rows", b_scalar(c, "int"), b_param(c, "cols", b_scalar(c, "int"), -1))))
+    let wq = make_builtin(c, "weights_dequant_q4", wq_p, b_tensor2(c, "rows", "cols"))
+    add_bc(c, wq, "requires", "offset >= 0")
+    add_bc(c, wq, "requires", "rows > 0 && cols > 0")
+    add_bc(c, wq, "requires", "(rows * cols) % 2 == 0")
+    add_bc(c, wq, "requires", "rows * cols <= 9223372036854775807")
+    add_bc(c, wq, "requires", "offset + ((rows * cols) / 2) <= w.size")
+    add_bc(c, wq, "ensures", "result.rows == rows && result.cols == cols")
+    return 0
+}
+
+fn register_builtins_ai2(c Compiler) int {
+    let mm = make_builtin(c, "matmul", b_param(c, "a", b_tensor2(c, "M", "K"), b_param(c, "b", b_tensor2(c, "K", "N"), -1)), b_tensor2(c, "M", "N"))
+    add_bc(c, mm, "requires", "a.cols == b.rows")
+    add_bc(c, mm, "ensures", "result.rows == a.rows && result.cols == b.cols")
+
+    let ta = make_builtin(c, "tensor_add", b_param(c, "a", b_tensor2(c, "M", "N"), b_param(c, "b", b_tensor2(c, "M", "N"), -1)), b_tensor2(c, "M", "N"))
+    add_bc(c, ta, "requires", "a.rows == b.rows && a.cols == b.cols")
+    add_bc(c, ta, "ensures", "result.rows == a.rows && result.cols == a.cols")
+
+    let rl = make_builtin(c, "relu", b_param(c, "x", b_tensor2(c, "M", "N"), -1), b_tensor2(c, "M", "N"))
+    add_bc(c, rl, "ensures", "result.rows == x.rows && result.cols == x.cols")
+
+    let sm = make_builtin(c, "softmax", b_param(c, "x", b_tensor2(c, "M", "N"), -1), b_tensor2(c, "M", "N"))
+    add_bc(c, sm, "ensures", "result.rows == x.rows && result.cols == x.cols")
+
+    let tp = make_builtin(c, "tensor_print", b_param(c, "t", b_tensor2(c, "M", "N"), -1), b_scalar(c, "int"))
+    add_bc(c, tp, "ensures", "result == 0")
+
+    let m4 = make_builtin(c, "matmul_batched_4d", b_param(c, "a", b_tensor4(c, "B", "H", "M", "K"), b_param(c, "b", b_tensor4(c, "B", "H", "K", "N"), -1)), b_tensor4(c, "B", "H", "M", "N"))
+    add_bc(c, m4, "requires", "a.dim0 == b.dim0 && a.dim1 == b.dim1 && a.cols == b.rows")
+    add_bc(c, m4, "ensures", "result.dim0 == a.dim0 && result.dim1 == a.dim1 && result.rows == a.rows && result.cols == b.cols")
+
+    let tr = make_builtin(c, "transpose_4d_last2", b_param(c, "x", b_tensor4(c, "B", "H", "T", "D"), -1), b_tensor4(c, "B", "H", "D", "T"))
+    add_bc(c, tr, "ensures", "result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim3 && result.dim3 == x.dim2")
+
+    let sc4 = make_builtin(c, "scale_4d", b_param(c, "x", b_tensor4(c, "B", "H", "T", "D"), b_param(c, "factor", b_scalar(c, "f32"), -1)), b_tensor4(c, "B", "H", "T", "D"))
+    add_bc(c, sc4, "ensures", "result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim2 && result.dim3 == x.dim3")
+
+    let sm4 = make_builtin(c, "softmax_4d", b_param(c, "x", b_tensor4(c, "B", "H", "T", "S"), -1), b_tensor4(c, "B", "H", "T", "S"))
+    add_bc(c, sm4, "ensures", "result.dim0 == x.dim0 && result.dim1 == x.dim1 && result.dim2 == x.dim2 && result.dim3 == x.dim3")
+
+    let tp4 = make_builtin(c, "tensor_print_4d", b_param(c, "t", b_tensor4(c, "B", "H", "T", "D"), -1), b_scalar(c, "int"))
+    add_bc(c, tp4, "ensures", "result == 0")
+    return 0
+}
+
+fn register_builtins_agent(c Compiler) int {
+    let sl = make_builtin(c, "str_len", b_param(c, "s", b_scalar(c, "str"), -1), b_scalar(c, "int"))
+    add_bc(c, sl, "ensures", "result >= 0")
+
+    make_builtin(c, "path_safe", b_param(c, "root", b_scalar(c, "str"), b_param(c, "target", b_scalar(c, "str"), -1)), b_scalar(c, "bool"))
+    make_builtin(c, "cmd_allowed", b_param(c, "prefix", b_scalar(c, "str"), b_param(c, "cmd", b_scalar(c, "str"), -1)), b_scalar(c, "bool"))
+
+    let fr = make_builtin(c, "fs_read", b_param(c, "path", b_scalar(c, "str"), -1), b_tool(c, b_scalar(c, "str")))
+    add_bc(c, fr, "requires", "str_len(path) > 0")
+
+    let fw = make_builtin(c, "fs_write", b_param(c, "path", b_scalar(c, "str"), b_param(c, "content", b_scalar(c, "str"), -1)), b_tool(c, b_scalar(c, "bool")))
+    add_bc(c, fw, "requires", "str_len(path) > 0")
+
+    let fa = make_builtin(c, "fs_append", b_param(c, "path", b_scalar(c, "str"), b_param(c, "content", b_scalar(c, "str"), -1)), b_tool(c, b_scalar(c, "bool")))
+    add_bc(c, fa, "requires", "str_len(path) > 0")
+
+    let ec = make_builtin(c, "exec_cmd", b_param(c, "cmd", b_scalar(c, "str"), -1), b_tool(c, b_scalar(c, "str")))
+    add_bc(c, ec, "requires", "str_len(cmd) > 0")
+
+    let ecs = make_builtin(c, "exec_cmd_status", b_param(c, "cmd", b_scalar(c, "str"), -1), b_scalar(c, "int"))
+    add_bc(c, ecs, "requires", "str_len(cmd) > 0")
+
+    let pr = make_builtin(c, "print", b_param(c, "msg", b_scalar(c, "str"), -1), b_scalar(c, "int"))
+    add_bc(c, pr, "ensures", "result == 0")
+    return 0
+}
+
+fn register_builtins_std(c Compiler) int {
+    let szi = make_builtin(c, "slice_zeros_int", b_param(c, "n", b_scalar(c, "int"), -1), b_slice(c, "int"))
+    add_bc(c, szi, "requires", "n >= 0")
+    add_bc(c, szi, "ensures", "result.len == n")
+
+    let szf = make_builtin(c, "slice_zeros_f32", b_param(c, "n", b_scalar(c, "int"), -1), b_slice(c, "f32"))
+    add_bc(c, szf, "requires", "n >= 0")
+    add_bc(c, szf, "ensures", "result.len == n")
+
+    let szb = make_builtin(c, "slice_zeros_bool", b_param(c, "n", b_scalar(c, "int"), -1), b_slice(c, "bool"))
+    add_bc(c, szb, "requires", "n >= 0")
+    add_bc(c, szb, "ensures", "result.len == n")
+
+    let szs = make_builtin(c, "slice_zeros_str", b_param(c, "n", b_scalar(c, "int"), -1), b_slice(c, "str"))
+    add_bc(c, szs, "requires", "n >= 0")
+    add_bc(c, szs, "ensures", "result.len == n")
+
+    let ac = make_builtin(c, "arg_count", -1, b_scalar(c, "int"))
+    add_bc(c, ac, "ensures", "result >= 0")
+
+    let aa = make_builtin(c, "arg_at", b_param(c, "i", b_scalar(c, "int"), -1), b_scalar(c, "str"))
+    add_bc(c, aa, "requires", "i >= 0 && i < arg_count()")
+    add_bc(c, aa, "ensures", "str_len(result) >= 0")
+
+    let sc = make_builtin(c, "str_concat", b_param(c, "a", b_scalar(c, "str"), b_param(c, "b", b_scalar(c, "str"), -1)), b_scalar(c, "str"))
+    add_bc(c, sc, "ensures", "str_len(result) == str_len(a) + str_len(b)")
+
+    let its = make_builtin(c, "int_to_str", b_param(c, "n", b_scalar(c, "int"), -1), b_scalar(c, "str"))
+    add_bc(c, its, "ensures", "str_len(result) > 0")
+
+    let eg = make_builtin(c, "env_get", b_param(c, "name", b_scalar(c, "str"), -1), b_tool(c, b_scalar(c, "str")))
+    add_bc(c, eg, "requires", "str_len(name) > 0")
+
+    let sba = make_builtin(c, "str_byte_at", b_param(c, "s", b_scalar(c, "str"), b_param(c, "i", b_scalar(c, "int"), -1)), b_scalar(c, "int"))
+    add_bc(c, sba, "requires", "i >= 0 && i < str_len(s)")
+    add_bc(c, sba, "ensures", "result >= 0 && result <= 255")
+
+    let ss = make_builtin(c, "str_slice", b_param(c, "s", b_scalar(c, "str"), b_param(c, "start", b_scalar(c, "int"), b_param(c, "end", b_scalar(c, "int"), -1))), b_scalar(c, "str"))
+    add_bc(c, ss, "requires", "start >= 0 && end >= start && end <= str_len(s)")
+    add_bc(c, ss, "ensures", "str_len(result) == end - start")
+    return 0
+}
+
+// Type resolution & validation
+
+fn resolve_type_sub(c Compiler, ty_nd int, intro_dims bool, param_names_before int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    return resolve_type_rec(c, ty_nd, intro_dims, param_names_before, depth)
+}
+
+fn resolve_tensor_type(c Compiler, ty_nd int, intro_dims bool, param_names_before int) int {
+    let rank = node_b(c, ty_nd)
+    let dtype = node_s(c, ty_nd)
+    let ttid = intern_tensor_type(c, dtype, rank, ty_nd)
+    if rank != 2 && rank != 3 && rank != 4 {
+        tc_fail_node(c, ty_nd, safe_cat("Tensor type must have 2, 3, or 4 dimensions, got ", format_type(c, ttid)))
+        return 0
+    }
+    let mut cell = node_a(c, ty_nd)
+    let mut steps = 0
+    while cell >= 0 && steps < 8 && !has_err(c)
+        invariant steps >= 0 && steps <= 8
+        decreases 8 - steps
+    {
+        let dn = ls_val(c, cell)
+        let dk = node_kind(c, dn)
+        if dk == 107 {
+            let dv = node_a(c, dn)
+            if dv <= 0 {
+                tc_fail_node(c, dn, safe_cat("Tensor dimension must be positive, got ", int_to_str(dv)))
+                return 0
+            }
+        } else {
+            if dk == 106 {
+                let dname = node_s(c, dn)
+                let bi = scope_lookup(c, dname)
+                if bi >= 0 && bi < param_names_before && scope_ty(c, bi) != 1 {
+                    tc_fail_node(c, dn, safe_cat3("Tensor dimension '", dname, "' must be an int or symbolic dimension"))
+                    return 0
+                }
+                if intro_dims {
+                    add_sym_dim(c, dname)
+                } else {
+                    if !has_sym_dim(c, dname) && !has_int_in_scope(c, dname) {
+                        if bi >= 0 && scope_ty(c, bi) != 1 {
+                            tc_fail_node(c, dn, safe_cat3("Tensor dimension '", dname, "' must be an int or symbolic dimension"))
+                        } else {
+                            tc_fail_node(c, dn, safe_cat3("unbound Tensor dimension '", dname, "': not a symbolic dimension or int variable in scope"))
+                        }
+                        return 0
+                    }
+                }
+            } else {
+                tc_fail_node(c, dn, "Tensor dimension must be an identifier or integer literal")
+                return 0
+            }
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    set_nd_ty(c, ty_nd, ttid)
+    return ttid
+}
+
+fn resolve_type_rec(c Compiler, ty_nd int, intro_dims bool, param_names_before int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    if ty_nd < 0 { return 0 }
+    let k = node_kind(c, ty_nd)
+    if k == 100 {
+        let s = node_s(c, ty_nd)
+        if s == "int" { set_nd_ty(c, ty_nd, 1) return 1 }
+        if s == "f32" { set_nd_ty(c, ty_nd, 2) return 2 }
+        if s == "bool" { set_nd_ty(c, ty_nd, 3) return 3 }
+        if s == "str" { set_nd_ty(c, ty_nd, 4) return 4 }
+        return 0
+    }
+    if k == 101 { set_nd_ty(c, ty_nd, 5) return 5 }
+    if k == 102 {
+        let inn = node_a(c, ty_nd)
+        let mut ity = 0
+        if depth < 16 { ity = resolve_type_sub(c, inn, intro_dims, param_names_before, depth + 1) }
+        if has_err(c) { return 0 }
+        if ity < 1 || ity > 4 {
+            let dummy = new_type_entry(c, 6, ity, -1, "")
+            tc_fail_node(c, ty_nd, safe_cat("Slice<T> only supports int, f32, bool, or str elements, got ", format_type(c, dummy)))
+            return 0
+        }
+        let sty = 5 + ity
+        set_nd_ty(c, ty_nd, sty)
+        return sty
+    }
+    if k == 103 {
+        if depth >= 16 {
+            tc_fail_node(c, ty_nd, "nested ToolResult depth exceeded")
+            return 0
+        }
+        let ity = resolve_type_sub(c, node_a(c, ty_nd), intro_dims, param_names_before, depth + 1)
+        if has_err(c) { return 0 }
+        let tty = intern_tool_type(c, ity)
+        set_nd_ty(c, ty_nd, tty)
+        return tty
+    }
+    if k == 104 {
+        let sname = node_s(c, ty_nd)
+        let si = find_struct_idx(c, sname)
+        if si < 0 {
+            tc_fail_node(c, ty_nd, safe_cat3("unknown type '", sname, "'"))
+            return 0
+        }
+        let sty = st_ty(c, si)
+        set_nd_ty(c, ty_nd, sty)
+        return sty
+    }
+    if k == 105 {
+        return resolve_tensor_type(c, ty_nd, intro_dims, param_names_before)
+    }
+    return 0
+}
+
+// Purity & exhaustive returns
+
+fn is_pure_builtin(name str) bool {
+    return name == "str_len" || name == "str_byte_at" || name == "str_slice" || name == "path_safe" || name == "cmd_allowed" || name == "arg_count"
+}
+
+fn check_purity_sub(c Compiler, expr int, kind str, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    return check_purity_rec(c, expr, kind, depth)
+}
+
+fn check_purity_rec(c Compiler, expr int, kind str, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    if expr < 0 || has_err(c) { return 0 }
+    if depth >= 128 {
+        tc_fail_node(c, expr, "contract expression nesting exceeded")
+        return 0
+    }
+    let k = node_kind(c, expr)
+    if k == 139 {
+        let cname = node_s(c, expr)
+        if !is_pure_builtin(cname) {
+            tc_fail_node(c, expr, safe_cat4("impure call '", cname, "' in '", safe_cat(kind, "' contract: only pure expressions, str_len, str_byte_at, str_slice, path_safe, cmd_allowed, and arg_count are permitted in contracts")))
+            return 0
+        }
+        let mut cell = node_a(c, expr)
+        let mut steps = 0
+        while cell >= 0 && steps < 64 && !has_err(c)
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            check_purity_sub(c, ls_val(c, cell), kind, depth + 1)
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+        return 0
+    }
+    if k == 135 || k == 137 {
+        return check_purity_sub(c, node_a(c, expr), kind, depth + 1)
+    }
+    if k == 136 {
+        check_purity_sub(c, node_a(c, expr), kind, depth + 1)
+        return check_purity_sub(c, node_b(c, expr), kind, depth + 1)
+    }
+    if k == 138 {
+        tc_fail_node(c, expr, safe_cat3("slice indexing is not permitted in '", kind, "' contract (use .len and struct fields)"))
+        return 0
+    }
+    if k == 140 {
+        let mut cell = node_a(c, expr)
+        let mut steps = 0
+        while cell >= 0 && steps < 128 && !has_err(c)
+            invariant steps >= 0 && steps <= 128
+            decreases 128 - steps
+        {
+            let finit = ls_val(c, cell)
+            check_purity_sub(c, node_a(c, finit), kind, depth + 1)
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+    }
+    return 0
+}
+
+fn block_returns(c Compiler, head int, depth int) bool
+    requires depth >= 0 && depth <= 64
+{
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 4096
+        invariant steps >= 0 && steps <= 4096
+        decreases 4096 - steps
+    {
+        if stmt_returns(c, ls_val(c, cell), depth) { return true }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return false
+}
+
+fn stmt_returns_sub(c Compiler, st int, depth int) bool
+    requires depth >= 0 && depth <= 64
+{
+    return stmt_returns(c, st, depth)
+}
+
+fn stmt_returns(c Compiler, st int, depth int) bool
+    requires depth >= 0 && depth <= 64
+{
+    if st < 0 || depth >= 64 { return false }
+    let k = node_kind(c, st)
+    if k == 124 { return true }
+    if k == 126 {
+        if !block_returns(c, node_b(c, st), depth + 1) { return false }
+        if node_d(c, st) >= 0 { return stmt_returns_sub(c, node_d(c, st), depth + 1) }
+        if node_c(c, st) < 0 { return false }
+        return block_returns(c, node_c(c, st), depth + 1)
+    }
+    if k == 128 {
+        return block_returns(c, node_b(c, st), depth + 1) && block_returns(c, node_c(c, st), depth + 1)
+    }
+    return false
+}
+
+// Expressions (tool_mode: 0=forbid, 1=allow, 2=defer)
+
+fn check_expr(c Compiler, expr int, tool_mode int, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    if expr < 0 || has_err(c) { return 0 }
+    if depth >= 128 {
+        tc_fail_node(c, expr, "expression nesting depth exceeded")
+        return 0
+    }
+    let res = check_expr_inner(c, expr, tool_mode, depth)
+    set_nd_ty(c, expr, res)
+    if !has_err(c) && ty_kind(c, res) == 7 && tool_mode == 0 {
+        let ek = node_kind(c, expr)
+        if ek == 134 || ek == 139 {
+            tc_fail_node(c, expr, safe_cat3("unhandled ", format_type(c, res), " value: ToolResult must be explicitly unwrapped with match (or returned/passed onward as a ToolResult)"))
+        }
+    }
+    return res
+}
+
+fn check_expr_inner(c Compiler, expr int, tool_mode int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let k = node_kind(c, expr)
+    if k == 130 { return 1 }
+    if k == 131 { return 2 }
+    if k == 132 { return 3 }
+    if k == 133 { return 4 }
+    if k == 134 { return tc_ident(c, expr, tool_mode == 1) }
+    if k == 135 { return tc_unary(c, expr, depth) }
+    if k == 136 { return tc_binary(c, expr, depth) }
+    if k == 137 { return tc_field(c, expr, depth) }
+    if k == 138 { return tc_index(c, expr, depth) }
+    if k == 139 { return tc_call(c, expr, depth) }
+    if k == 140 { return tc_struct_lit(c, expr, depth) }
+    tc_fail_node(c, expr, "unknown expression node")
+    return 0
+}
+
+fn tc_ident(c Compiler, expr int, allow_tool bool) int {
+    let name = node_s(c, expr)
+    if name == "result" {
+        if c.meta.len <= 26 || c.meta[26] == 0 {
+            tc_fail_node(c, expr, "'result' is only available in 'ensures' clauses")
+            return 0
+        }
+        return c.meta[25]
+    }
+    let bi = scope_lookup(c, name)
+    if bi < 0 {
+        tc_fail_node(c, expr, safe_cat3("undefined identifier '", name, "'"))
+        return 0
+    }
+    if allow_tool && scope_pending(c, bi) {
+        set_scope_pending(c, bi, 0)
+    }
+    return scope_ty(c, bi)
+}
+
+fn tc_unary(c Compiler, expr int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let op = node_s(c, expr)
+    let ot = check_expr(c, node_a(c, expr), 2, depth + 1)
+    if has_err(c) { return 0 }
+    if op == "!" {
+        if ot != 3 {
+            tc_fail_node(c, expr, safe_cat("operator '!' requires bool, got ", format_type(c, ot)))
+            return 0
+        }
+        return 3
+    }
+    if op == "-" {
+        if ot == 1 || ot == 2 { return ot }
+        tc_fail_node(c, expr, safe_cat("operator '-' requires int or f32, got ", format_type(c, ot)))
+        return 0
+    }
+    return 0
+}
+
+fn tc_binary(c Compiler, expr int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let lt = check_expr(c, node_a(c, expr), 2, depth + 1)
+    if has_err(c) { return 0 }
+    let rt = check_expr(c, node_b(c, expr), 2, depth + 1)
+    if has_err(c) { return 0 }
+    let op = node_s(c, expr)
+    if op == "&&" || op == "||" {
+        if lt == 3 && rt == 3 { return 3 }
+        tc_fail_node(c, expr, safe_cat4(safe_cat3("operator '", op, "' requires bool operands, got "), format_type(c, lt), " and ", format_type(c, rt)))
+        return 0
+    }
+    if op == "+" || op == "-" || op == "*" || op == "/" {
+        if ty_equal(c, lt, rt) && (lt == 1 || lt == 2) { return lt }
+        tc_fail_node(c, expr, safe_cat4(safe_cat3("operator '", op, "' requires matching int or f32 operands, got "), format_type(c, lt), " and ", format_type(c, rt)))
+        return 0
+    }
+    if op == "%" {
+        if lt == 1 && rt == 1 { return 1 }
+        tc_fail_node(c, expr, safe_cat4("operator '%' requires int operands, got ", format_type(c, lt), " and ", format_type(c, rt)))
+        return 0
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        if ty_equal(c, lt, rt) && (lt == 1 || lt == 2) { return 3 }
+        tc_fail_node(c, expr, safe_cat4(safe_cat3("operator '", op, "' requires matching int or f32 operands, got "), format_type(c, lt), " and ", format_type(c, rt)))
+        return 0
+    }
+    if op == "==" || op == "!=" {
+        let lk = ty_kind(c, lt)
+        if ty_equal(c, lt, rt) && lk >= 1 && lk <= 4 { return 3 }
+        tc_fail_node(c, expr, safe_cat4(safe_cat3("operator '", op, "' requires matching scalar operands, got "), format_type(c, lt), " and ", format_type(c, rt)))
+        return 0
+    }
+    return 0
+}
+
+fn tc_field(c Compiler, expr int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let ot = check_expr(c, node_a(c, expr), 2, depth + 1)
+    if has_err(c) { return 0 }
+    let oknd = ty_kind(c, ot)
+    let fld = node_s(c, expr)
+    if oknd == 9 {
+        let rank = ty_a(c, ot)
+        if fld == "rows" || fld == "cols" || fld == "dim0" || fld == "dim1" { return 1 }
+        if fld == "dim2" && rank >= 3 { return 1 }
+        if fld == "dim3" && rank >= 4 { return 1 }
+    }
+    if oknd == 5 && fld == "size" { return 1 }
+    if oknd == 6 && fld == "len" { return 1 }
+    if oknd == 8 {
+        let si = ty_a(c, ot)
+        let fty = find_struct_field_ty(c, si, fld)
+        if fty > 0 { return fty }
+        tc_fail_node(c, expr, safe_cat4("struct '", ty_name(c, ot), "' has no field '", safe_cat(fld, "'")))
+        return 0
+    }
+    tc_fail_node(c, expr, safe_cat4("field '.", fld, "' is not defined on ", format_type(c, ot)))
+    return 0
+}
+
+fn tc_index(c Compiler, expr int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let ot = check_expr(c, node_a(c, expr), 2, depth + 1)
+    if has_err(c) { return 0 }
+    if ty_kind(c, ot) != 6 {
+        tc_fail_node(c, expr, safe_cat("indexing requires Slice<T>, got ", format_type(c, ot)))
+        return 0
+    }
+    let idx_nd = node_b(c, expr)
+    let it = check_expr(c, idx_nd, 2, depth + 1)
+    if has_err(c) { return 0 }
+    if it != 1 {
+        tc_fail_node(c, idx_nd, safe_cat("slice index must be int, got ", format_type(c, it)))
+        return 0
+    }
+    return ty_a(c, ot)
+}
+
+fn tc_struct_lit(c Compiler, expr int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let sname = node_s(c, expr)
+    let si = find_struct_idx(c, sname)
+    if si < 0 {
+        tc_fail_node(c, expr, safe_cat3("unknown struct '", sname, "'"))
+        return 0
+    }
+    let sdecl = st_ast(c, si)
+    let seen = slice_zeros_str(64)
+    let mut mseen = seen
+    let mut sc = 0
+    let mut icell = node_a(c, expr)
+    let mut steps = 0
+    while icell >= 0 && steps < 64 && !has_err(c)
+        invariant steps >= 0 && steps <= 64
+        invariant sc >= 0 && sc <= 64 && mseen.len == 64
+        decreases 64 - steps
+    {
+        let finit = ls_val(c, icell)
+        let fname = node_s(c, finit)
+        let fval = node_a(c, finit)
+        let mut dup = false
+        let mut k = 0
+        while k < sc
+            invariant k >= 0 && k <= sc && mseen.len == 64
+            decreases sc - k
+        {
+            if mseen[k] == fname { dup = true }
+            k = k + 1
+        }
+        if dup {
+            tc_fail_node(c, fval, safe_cat4("duplicate field '", fname, "' in '", safe_cat(sname, "' literal")))
+            return 0
+        }
+        let exp_ty = find_struct_field_ty(c, si, fname)
+        if exp_ty == 0 {
+            tc_fail_node(c, fval, safe_cat4("struct '", sname, "' has no field '", safe_cat(fname, "'")))
+            return 0
+        }
+        if sc < 64 {
+            mseen[sc] = fname
+            sc = sc + 1
+        }
+        let mut mode = 2
+        if ty_kind(c, exp_ty) == 7 { mode = 1 }
+        let vt = check_expr(c, fval, mode, depth + 1)
+        if has_err(c) { return 0 }
+        if !ty_equal(c, vt, exp_ty) {
+            tc_fail_node(c, fval, safe_cat4(safe_cat4("type mismatch for field '", sname, ".", fname), "': expected ", format_type(c, exp_ty), safe_cat(", got ", format_type(c, vt))))
+            return 0
+        }
+        icell = ls_next(c, icell)
+        steps = steps + 1
+    }
+    let mut dcell = node_a(c, sdecl)
+    let mut dsteps = 0
+    while dcell >= 0 && dsteps < 64 && !has_err(c)
+        invariant dsteps >= 0 && dsteps <= 64 && mseen.len == 64
+        decreases 64 - dsteps
+    {
+        let df = ls_val(c, dcell)
+        let dfname = node_s(c, df)
+        let mut found = false
+        let mut j = 0
+        while j < sc
+            invariant j >= 0 && j <= sc && mseen.len == 64
+            decreases sc - j
+        {
+            if mseen[j] == dfname { found = true }
+            j = j + 1
+        }
+        if !found {
+            tc_fail_node(c, expr, safe_cat4("missing field '", dfname, "' in '", safe_cat(sname, "' literal")))
+            return 0
+        }
+        dcell = ls_next(c, dcell)
+        dsteps = dsteps + 1
+    }
+    return st_ty(c, si)
+}
+
+fn tc_call(c Compiler, expr int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let fname = node_s(c, expr)
+    let fi = find_fn_idx(c, fname)
+    if fi < 0 {
+        tc_fail_node(c, expr, safe_cat3("call to undefined function '", fname, "'"))
+        return 0
+    }
+    let fnd = fn_ast(c, fi)
+    let mut argc = 0
+    let mut acell = node_a(c, expr)
+    let mut s1 = 0
+    while acell >= 0 && s1 < 64
+        invariant s1 >= 0 && s1 <= 64 && argc == s1
+        decreases 64 - s1
+    {
+        argc = argc + 1
+        acell = ls_next(c, acell)
+        s1 = s1 + 1
+    }
+    let mut paramc = 0
+    let mut pcell = node_a(c, fnd)
+    let mut s2 = 0
+    while pcell >= 0 && s2 < 64
+        invariant s2 >= 0 && s2 <= 64 && paramc == s2
+        decreases 64 - s2
+    {
+        paramc = paramc + 1
+        pcell = ls_next(c, pcell)
+        s2 = s2 + 1
+    }
+    if argc != paramc {
+        tc_fail_node(c, expr, safe_cat4(safe_cat3("function '", fname, "' expects "), int_to_str(paramc), " argument(s), got ", int_to_str(argc)))
+        return 0
+    }
+    let mut ac = node_a(c, expr)
+    let mut pc = node_a(c, fnd)
+    let mut steps = 0
+    while ac >= 0 && pc >= 0 && steps < 64 && !has_err(c)
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let arg = ls_val(c, ac)
+        let prm = ls_val(c, pc)
+        let mut pty = nd_ty(c, prm)
+        if pty == 0 {
+            pty = resolve_type_rec(c, node_a(c, prm), true, 0, 0)
+            set_nd_ty(c, prm, pty)
+        }
+        let mut mode = 2
+        if ty_kind(c, pty) == 7 { mode = 1 }
+        let aty = check_expr(c, arg, mode, depth + 1)
+        if has_err(c) { return 0 }
+        if !ty_equal(c, aty, pty) {
+            tc_fail_node(c, arg, safe_cat4(safe_cat3("argument type mismatch in call to '", fname, "': expected "), format_type(c, pty), ", got ", format_type(c, aty)))
+            return 0
+        }
+        ac = ls_next(c, ac)
+        pc = ls_next(c, pc)
+        steps = steps + 1
+    }
+    let mut rty = nd_ty(c, fnd)
+    if rty == 0 {
+        rty = resolve_type_rec(c, node_b(c, fnd), true, 0, 0)
+        set_nd_ty(c, fnd, rty)
+    }
+    return rty
+}
+
+// Statements
+
+fn check_block(c Compiler, head int, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    push_scope(c)
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 4096 && !has_err(c)
+        invariant steps >= 0 && steps <= 4096
+        decreases 4096 - steps
+    {
+        check_stmt(c, ls_val(c, cell), depth)
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    if !has_err(c) {
+        pop_scope(c, true)
+    }
+    return 0
+}
+
+fn tc_let(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let name = node_s(c, st)
+    let ty_nd = node_a(c, st)
+    let val = node_b(c, st)
+    let is_mut = node_c(c, st)
+    let vt = check_expr(c, val, 1, depth + 1)
+    if has_err(c) { return 0 }
+    let mut bty = vt
+    if ty_nd >= 0 {
+        let ann = resolve_type_rec(c, ty_nd, false, 4096, 0)
+        if has_err(c) { return 0 }
+        if !ty_equal(c, vt, ann) {
+            tc_fail_node(c, val, safe_cat4(safe_cat3("type mismatch for '", name, "': expected "), format_type(c, ann), ", got ", format_type(c, vt)))
+            return 0
+        }
+        bty = ann
+    }
+    set_nd_ty(c, st, bty)
+    scope_define(c, name, bty, node_file(c, st), node_line(c, st), is_mut)
+    return 0
+}
+
+fn tc_assign(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let name = node_s(c, st)
+    let bi = scope_lookup(c, name)
+    if bi < 0 {
+        tc_fail_node(c, st, safe_cat3("undefined identifier '", name, "'"))
+        return 0
+    }
+    if !scope_mut(c, bi) {
+        tc_fail_node(c, st, safe_cat3("cannot assign to immutable variable '", name, "' (declare with 'let mut')"))
+        return 0
+    }
+    let bty = scope_ty(c, bi)
+    if scope_pending(c, bi) {
+        tc_fail_node(c, st, safe_cat4("cannot overwrite unhandled ", format_type(c, bty), " variable '", safe_cat(name, "'")))
+        return 0
+    }
+    let mut mode = 2
+    if ty_kind(c, bty) == 7 { mode = 1 }
+    let val = node_a(c, st)
+    let vt = check_expr(c, val, mode, depth + 1)
+    if has_err(c) { return 0 }
+    if !ty_equal(c, vt, bty) {
+        tc_fail_node(c, val, safe_cat4(safe_cat3("type mismatch in assignment to '", name, "': expected "), format_type(c, bty), ", got ", format_type(c, vt)))
+        return 0
+    }
+    if ty_kind(c, bty) == 7 { set_scope_pending(c, bi, 1) }
+    set_nd_ty(c, st, bty)
+    return 0
+}
+
+fn tc_field_assign(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let oname = node_s(c, st)
+    let fname = node_s2(c, st)
+    let bi = scope_lookup(c, oname)
+    if bi < 0 {
+        tc_fail_node(c, st, safe_cat3("undefined identifier '", oname, "'"))
+        return 0
+    }
+    if !scope_mut(c, bi) {
+        tc_fail_node(c, st, safe_cat3("cannot assign to field of immutable variable '", oname, "' (declare with 'let mut')"))
+        return 0
+    }
+    let bty = scope_ty(c, bi)
+    if ty_kind(c, bty) != 8 {
+        tc_fail_node(c, st, safe_cat4("field '.", fname, "' is not mutable or not defined on ", format_type(c, bty)))
+        return 0
+    }
+    let si = ty_a(c, bty)
+    let exp_ty = find_struct_field_ty(c, si, fname)
+    if exp_ty == 0 {
+        tc_fail_node(c, st, safe_cat4("struct '", ty_name(c, bty), "' has no field '", safe_cat(fname, "'")))
+        return 0
+    }
+    let mut mode = 2
+    if ty_kind(c, exp_ty) == 7 { mode = 1 }
+    let val = node_a(c, st)
+    let vt = check_expr(c, val, mode, depth + 1)
+    if has_err(c) { return 0 }
+    if !ty_equal(c, vt, exp_ty) {
+        tc_fail_node(c, val, safe_cat4(safe_cat4("type mismatch in assignment to '", oname, ".", fname), "': expected ", format_type(c, exp_ty), safe_cat(", got ", format_type(c, vt))))
+        return 0
+    }
+    set_nd_ty(c, st, exp_ty)
+    return 0
+}
+
+fn tc_index_assign(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let target = node_a(c, st)
+    let idx = node_b(c, st)
+    let val = node_c(c, st)
+    let tk = node_kind(c, target)
+    let mut ttype = 0
+    if tk == 134 {
+        let rname = node_s(c, target)
+        let bi = scope_lookup(c, rname)
+        if bi < 0 {
+            tc_fail_node(c, target, safe_cat3("undefined identifier '", rname, "'"))
+            return 0
+        }
+        if !scope_mut(c, bi) {
+            tc_fail_node(c, st, safe_cat3("cannot assign to element of immutable slice '", rname, "' (declare with 'let mut')"))
+            return 0
+        }
+        ttype = scope_ty(c, bi)
+    } else {
+        if tk == 137 && node_kind(c, node_a(c, target)) == 134 {
+            let rname = node_s(c, node_a(c, target))
+            let bi = scope_lookup(c, rname)
+            if bi < 0 {
+                tc_fail_node(c, node_a(c, target), safe_cat3("undefined identifier '", rname, "'"))
+                return 0
+            }
+            if !scope_mut(c, bi) {
+                tc_fail_node(c, st, safe_cat3("cannot assign to slice element of immutable variable '", rname, "' (declare with 'let mut')"))
+                return 0
+            }
+            let bty = scope_ty(c, bi)
+            if ty_kind(c, bty) != 8 {
+                tc_fail_node(c, target, safe_cat4("field '.", node_s(c, target), "' is not defined on ", format_type(c, bty)))
+                return 0
+            }
+            let fty = find_struct_field_ty(c, ty_a(c, bty), node_s(c, target))
+            if fty == 0 {
+                tc_fail_node(c, target, safe_cat4("struct '", ty_name(c, bty), "' has no field '", safe_cat(node_s(c, target), "'")))
+                return 0
+            }
+            ttype = fty
+        } else {
+            tc_fail_node(c, target, "invalid slice assignment target")
+            return 0
+        }
+    }
+    if ty_kind(c, ttype) != 6 {
+        tc_fail_node(c, target, safe_cat("indexing requires Slice<T>, got ", format_type(c, ttype)))
+        return 0
+    }
+    set_nd_ty(c, target, ttype)
+    let it = check_expr(c, idx, 2, depth + 1)
+    if has_err(c) { return 0 }
+    if it != 1 {
+        tc_fail_node(c, idx, safe_cat("slice index must be int, got ", format_type(c, it)))
+        return 0
+    }
+    let vt = check_expr(c, val, 2, depth + 1)
+    if has_err(c) { return 0 }
+    let elem = ty_a(c, ttype)
+    if !ty_equal(c, vt, elem) {
+        tc_fail_node(c, val, safe_cat4("type mismatch in slice element assignment: expected ", format_type(c, elem), ", got ", format_type(c, vt)))
+        return 0
+    }
+    set_nd_ty(c, st, elem)
+    return 0
+}
+
+fn tc_while(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let cond = node_a(c, st)
+    let ct = check_expr(c, cond, 2, depth + 1)
+    if has_err(c) { return 0 }
+    if ct != 3 {
+        tc_fail_node(c, cond, safe_cat("'while' condition must be bool, got ", format_type(c, ct)))
+        return 0
+    }
+    let mut icell = node_b(c, st)
+    let mut steps = 0
+    while icell >= 0 && steps < 64 && !has_err(c)
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let inv = ls_val(c, icell)
+        check_purity_rec(c, inv, "invariant", 0)
+        if has_err(c) { return 0 }
+        let it = check_expr(c, inv, 2, depth + 1)
+        if has_err(c) { return 0 }
+        if it != 3 {
+            tc_fail_node(c, inv, safe_cat("'invariant' clause must have type bool, got ", format_type(c, it)))
+            return 0
+        }
+        icell = ls_next(c, icell)
+        steps = steps + 1
+    }
+    let dec = node_c(c, st)
+    check_purity_rec(c, dec, "decreases", 0)
+    if has_err(c) { return 0 }
+    let dt = check_expr(c, dec, 2, depth + 1)
+    if has_err(c) { return 0 }
+    if dt != 1 {
+        tc_fail_node(c, dec, safe_cat("'decreases' clause must have type int, got ", format_type(c, dt)))
+        return 0
+    }
+    return check_block(c, node_d(c, st), depth + 1)
+}
+
+fn tc_match(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let expr = node_a(c, st)
+    let scr = check_expr(c, expr, 1, depth + 1)
+    if has_err(c) { return 0 }
+    if ty_kind(c, scr) != 7 {
+        tc_fail_node(c, expr, safe_cat("'match' requires a ToolResult value, got ", format_type(c, scr)))
+        return 0
+    }
+    let ok_inner = ty_a(c, scr)
+    set_nd_ty(c, st, ok_inner)
+    push_scope(c)
+    scope_define(c, node_s(c, st), ok_inner, node_file(c, st), node_line(c, st), 0)
+    let mut oc = node_b(c, st)
+    let mut s1 = 0
+    while oc >= 0 && s1 < 4096 && !has_err(c)
+        invariant s1 >= 0 && s1 <= 4096
+        decreases 4096 - s1
+    {
+        check_stmt(c, ls_val(c, oc), depth + 1)
+        oc = ls_next(c, oc)
+        s1 = s1 + 1
+    }
+    if !has_err(c) { pop_scope(c, true) }
+    if has_err(c) { return 0 }
+    push_scope(c)
+    scope_define(c, node_s2(c, st), 4, node_file(c, st), node_line(c, st), 0)
+    let mut ec = node_c(c, st)
+    let mut s2 = 0
+    while ec >= 0 && s2 < 4096 && !has_err(c)
+        invariant s2 >= 0 && s2 <= 4096
+        decreases 4096 - s2
+    {
+        check_stmt(c, ls_val(c, ec), depth + 1)
+        ec = ls_next(c, ec)
+        s2 = s2 + 1
+    }
+    if !has_err(c) { pop_scope(c, true) }
+    return 0
+}
+
+fn check_stmt(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    if st < 0 || has_err(c) { return 0 }
+    if depth >= 64 {
+        tc_fail_node(c, st, "statement nesting depth exceeded")
+        return 0
+    }
+    let k = node_kind(c, st)
+    if k == 120 { return tc_let(c, st, depth) }
+    if k == 121 { return tc_assign(c, st, depth) }
+    if k == 122 { return tc_field_assign(c, st, depth) }
+    if k == 123 { return tc_index_assign(c, st, depth) }
+    if k == 124 {
+        if c.meta.len <= 25 { return 0 }
+        let exp = c.meta[25]
+        let mut mode = 2
+        if ty_kind(c, exp) == 7 { mode = 1 }
+        let re = node_a(c, st)
+        let vt = check_expr(c, re, mode, depth + 1)
+        if has_err(c) { return 0 }
+        if !ty_equal(c, vt, exp) {
+            tc_fail_node(c, re, safe_cat4("return type mismatch: expected ", format_type(c, exp), ", got ", format_type(c, vt)))
+        }
+        return 0
+    }
+    if k == 125 {
+        check_expr(c, node_a(c, st), 0, depth + 1)
+        return 0
+    }
+    if k == 126 {
+        let cond = node_a(c, st)
+        let ct = check_expr(c, cond, 2, depth + 1)
+        if has_err(c) { return 0 }
+        if ct != 3 {
+            tc_fail_node(c, cond, safe_cat("'if' condition must be bool, got ", format_type(c, ct)))
+            return 0
+        }
+        check_block(c, node_b(c, st), depth + 1)
+        if has_err(c) { return 0 }
+        if node_d(c, st) >= 0 {
+            return check_stmt_sub(c, node_d(c, st), depth + 1)
+        }
+        if node_c(c, st) >= 0 {
+            return check_block(c, node_c(c, st), depth + 1)
+        }
+        return 0
+    }
+    if k == 127 { return tc_while(c, st, depth) }
+    if k == 128 { return tc_match(c, st, depth) }
+    return 0
+}
+
+fn check_stmt_sub(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    return check_stmt(c, st, depth)
+}
+
+// Program & function driver
+
+fn check_struct_cycle_sub(c Compiler, si int, file str, line int, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    return check_struct_cycle_dfs(c, si, file, line, depth)
+}
+
+fn check_struct_cycle_dfs(c Compiler, si int, file str, line int, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    if si < 0 || si >= 512 || has_err(c) { return 0 }
+    if depth >= 128 {
+        tc_fail(c, file, line, "struct nesting depth exceeded")
+        return 0
+    }
+    let state = get_int(c, 870000 + si * 4 + 2)
+    if state == 1 {
+        tc_fail(c, file, line, safe_cat3("cyclic struct definition involving '", get_str(c, 333000 + si), "'"))
+        return 0
+    }
+    if state == 2 { return 0 }
+    set_int(c, 870000 + si * 4 + 2, 1)
+    let ast = st_ast(c, si)
+    let mut cell = node_a(c, ast)
+    let mut steps = 0
+    while cell >= 0 && steps < 64 && !has_err(c)
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let fd = ls_val(c, cell)
+        let mut fty = nd_ty(c, fd)
+        let mut d = 0
+        while ty_kind(c, fty) == 7 && d < 16
+            invariant d >= 0 && d <= 16
+            decreases 16 - d
+        {
+            fty = ty_a(c, fty)
+            d = d + 1
+        }
+        if ty_kind(c, fty) == 8 {
+            check_struct_cycle_sub(c, ty_a(c, fty), node_file(c, fd), node_line(c, fd), depth + 1)
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    set_int(c, 870000 + si * 4 + 2, 2)
+    return 0
+}
+
+fn check_function_decl(c Compiler, fnd int) int {
+    let mut st = c
+    if st.meta.len <= 26 || st.diag.len <= 7 { return 0 }
+    let fname = node_s(c, fnd)
+    st.diag[7] = fname
+    st.meta[24] = 0
+    st.meta[22] = 0
+    st.meta[23] = 0
+    push_scope(c)
+
+    let mut pcell = node_a(c, fnd)
+    let mut psteps = 0
+    while pcell >= 0 && psteps < 64 && !has_err(c)
+        invariant psteps >= 0 && psteps <= 64 && st.meta.len > 26 && st.diag.len > 7
+        decreases 64 - psteps
+    {
+        let prm = ls_val(c, pcell)
+        let pname = node_s(c, prm)
+        if scope_lookup(c, pname) >= 0 {
+            tc_fail_node(c, prm, safe_cat3("duplicate parameter '", pname, "'"))
+            return 0
+        }
+        let sc_before = st.meta[22]
+        let pty = resolve_type_rec(c, node_a(c, prm), true, sc_before, 0)
+        if has_err(c) { return 0 }
+        set_nd_ty(c, prm, pty)
+        scope_define(c, pname, pty, node_file(c, prm), node_line(c, prm), 0)
+        pcell = ls_next(c, pcell)
+        psteps = psteps + 1
+    }
+    if has_err(c) { return 0 }
+
+    let rty = resolve_type_rec(c, node_b(c, fnd), false, 4096, 0)
+    if has_err(c) { return 0 }
+    set_nd_ty(c, fnd, rty)
+    st.meta[25] = rty
+
+    let mut ccell = node_c(c, fnd)
+    let mut csteps = 0
+    while ccell >= 0 && csteps < 64 && !has_err(c)
+        invariant csteps >= 0 && csteps <= 64 && st.meta.len > 26 && st.diag.len > 7
+        decreases 64 - csteps
+    {
+        let cl = ls_val(c, ccell)
+        let ckind = node_s(c, cl)
+        let cexpr = node_a(c, cl)
+        check_purity_rec(c, cexpr, ckind, 0)
+        if has_err(c) { return 0 }
+        if ckind == "ensures" { st.meta[26] = 1 } else { st.meta[26] = 0 }
+        let ct = check_expr(c, cexpr, 0, 0)
+        st.meta[26] = 0
+        if has_err(c) { return 0 }
+        if ct != 3 {
+            tc_fail_node(c, cexpr, safe_cat4("'", ckind, "' clause must have type bool, got ", format_type(c, ct)))
+            return 0
+        }
+        ccell = ls_next(c, ccell)
+        csteps = csteps + 1
+    }
+    if has_err(c) { return 0 }
+
+    let mut bcell = node_d(c, fnd)
+    let mut bsteps = 0
+    while bcell >= 0 && bsteps < 4096 && !has_err(c)
+        invariant bsteps >= 0 && bsteps <= 4096 && st.meta.len > 26 && st.diag.len > 7
+        decreases 4096 - bsteps
+    {
+        check_stmt(c, ls_val(c, bcell), 0)
+        bcell = ls_next(c, bcell)
+        bsteps = bsteps + 1
+    }
+    if !has_err(c) { pop_scope(c, true) }
+    if !has_err(c) && !block_returns(c, node_d(c, fnd), 0) {
+        tc_fail_node(c, fnd, safe_cat3("function '", fname, "' may finish without returning a value"))
+    }
+    st.diag[7] = ""
+    return 0
+}
+
+fn typecheck_program(c Compiler) int {
+    init_types(c)
+    register_builtins_ai1(c)
+    register_builtins_ai2(c)
+    register_builtins_agent(c)
+    register_builtins_std(c)
+    if has_err(c) || c.meta.len <= 21 { return 0 }
+
+    let mut st = c
+    let mut scell = st.meta[11]
+    let mut ssteps = 0
+    while scell >= 0 && ssteps < 512 && !has_err(c)
+        invariant ssteps >= 0 && ssteps <= 512 && st.meta.len > 21
+        decreases 512 - ssteps
+    {
+        let sd = ls_val(c, scell)
+        let sname = node_s(c, sd)
+        if find_fn_idx(c, sname) >= 0 {
+            tc_fail_node(c, sd, safe_cat3("struct '", sname, "' redefines a built-in"))
+            return 0
+        }
+        if find_struct_idx(c, sname) >= 0 {
+            tc_fail_node(c, sd, safe_cat3("duplicate struct '", sname, "'"))
+            return 0
+        }
+        let si = st.meta[20]
+        if si < 0 || si >= 512 {
+            tc_fail_node(c, sd, "struct table capacity exceeded")
+            return 0
+        }
+        let sty = intern_struct_type(c, si, sname)
+        set_int(c, 870000 + si * 4, sd)
+        set_int(c, 870000 + si * 4 + 1, node_a(c, sd))
+        set_int(c, 870000 + si * 4 + 2, 0)
+        set_int(c, 870000 + si * 4 + 3, sty)
+        set_str(c, 333000 + si, sname)
+        set_nd_ty(c, sd, sty)
+        st.meta[20] = si + 1
+        let mut fcell = node_a(c, sd)
+        let mut fsteps = 0
+        while fcell >= 0 && fsteps < 64
+            invariant fsteps >= 0 && fsteps <= 64
+            decreases 64 - fsteps
+        {
+            let fd = ls_val(c, fcell)
+            let fname = node_s(c, fd)
+            let mut prev = node_a(c, sd)
+            let mut psteps = 0
+            while prev >= 0 && prev != fcell && psteps < 64
+                invariant psteps >= 0 && psteps <= 64
+                decreases 64 - psteps
+            {
+                if node_s(c, ls_val(c, prev)) == fname {
+                    tc_fail_node(c, fd, safe_cat4("duplicate field '", fname, "' in struct '", safe_cat(sname, "'")))
+                    return 0
+                }
+                prev = ls_next(c, prev)
+                psteps = psteps + 1
+            }
+            fcell = ls_next(c, fcell)
+            fsteps = fsteps + 1
+        }
+        scell = ls_next(c, scell)
+        ssteps = ssteps + 1
+    }
+
+    let n_structs = c.meta[20]
+    let mut i = 0
+    while i < n_structs && i < 512 && !has_err(c)
+        invariant i >= 0
+        decreases n_structs - i
+    {
+        let sd = st_ast(c, i)
+        let mut fcell = node_a(c, sd)
+        let mut fsteps = 0
+        while fcell >= 0 && fsteps < 64 && !has_err(c)
+            invariant fsteps >= 0 && fsteps <= 64
+            decreases 64 - fsteps
+        {
+            let fd = ls_val(c, fcell)
+            let fty = resolve_type_rec(c, node_a(c, fd), false, 4096, 0)
+            set_nd_ty(c, fd, fty)
+            fcell = ls_next(c, fcell)
+            fsteps = fsteps + 1
+        }
+        i = i + 1
+    }
+
+    let mut j = 0
+    while j < n_structs && j < 512 && !has_err(c)
+        invariant j >= 0
+        decreases n_structs - j
+    {
+        let sd = st_ast(c, j)
+        check_struct_cycle_dfs(c, j, node_file(c, sd), node_line(c, sd), 0)
+        j = j + 1
+    }
+    if has_err(c) { return 0 }
+
+    let mut fcell = c.meta[9]
+    let mut fsteps = 0
+    while fcell >= 0 && fsteps < 512 && !has_err(c)
+        invariant fsteps >= 0 && fsteps <= 512
+        decreases 512 - fsteps
+    {
+        let fnd = ls_val(c, fcell)
+        let fname = node_s(c, fnd)
+        let existing = find_fn_idx(c, fname)
+        if existing >= 0 {
+            if fn_is_builtin(c, existing) != 0 {
+                tc_fail_node(c, fnd, safe_cat3("function '", fname, "' redefines a built-in"))
+            } else {
+                tc_fail_node(c, fnd, safe_cat3("duplicate function '", fname, "'"))
+            }
+            return 0
+        }
+        if find_struct_idx(c, fname) >= 0 {
+            tc_fail_node(c, fnd, safe_cat3("function '", fname, "' collides with struct name"))
+            return 0
+        }
+        reg_fn(c, fname, fnd, 0)
+        fcell = ls_next(c, fcell)
+        fsteps = fsteps + 1
+    }
+    if has_err(c) { return 0 }
+
+    let mut ucell = c.meta[9]
+    let mut usteps = 0
+    while ucell >= 0 && usteps < 512 && !has_err(c)
+        invariant usteps >= 0 && usteps <= 512
+        decreases 512 - usteps
+    {
+        check_function_decl(c, ls_val(c, ucell))
+        ucell = ls_next(c, ucell)
+        usteps = usteps + 1
+    }
+    return 0
+}

@@ -66,6 +66,7 @@ KERNEL_HOOKS = [
     "kerb_tensor_print_4d_f32",
     "kerb_fs_read",
     "kerb_fs_write",
+    "kerb_fs_append",
     "kerb_exec_cmd",
     "kerb_print",
     "kerb_path_safe",
@@ -341,7 +342,7 @@ class BinaryVerifier:
         if isinstance(type_, SliceType):
             slice_id = self.fresh_bv(state, f"{prefix}_id")
             length = self.fresh_bv(state, f"{prefix}_len")
-            state.solver.add(slice_id.ULE(1023), length.SGE(0))
+            state.solver.add(slice_id.ULE(65535), length.SGE(0))
             return BinSlice(slice_id, length)
         if isinstance(type_, StructType):
             decl = self.structs[type_.name]
@@ -1001,7 +1002,7 @@ class BinaryVerifier:
         if kind in ("kerb_slice_zeros_int", "kerb_slice_zeros_f32", "kerb_slice_zeros_bool", "kerb_slice_zeros_str"):
             assume(regs[0].SGE(0))
             state.regs.rdx = regs[0]
-            return self.hook_fresh_id(state, "slice_id", 1023)
+            return self.hook_fresh_id(state, "slice_id", 65535)
 
         if kind == "kerb_slice_get_str":
             assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
@@ -1161,7 +1162,7 @@ class BinaryVerifier:
             )
             self.write_value(state, TOOL_STR, sym, hidden)
             return zero64
-        if kind == "kerb_fs_write":
+        if kind in ("kerb_fs_write", "kerb_fs_append"):
             assume(regs[2].SGT(0))
             sym = BinToolResult(
                 self.fresh_bv(state, "write_isok", 8),
@@ -1636,3 +1637,53 @@ def confirm_binary(binary_path: str | Path, program: Program) -> None:
 
 
 verify_binary = confirm_binary
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    import sys
+
+    from .parser import ParseError, parse_file
+    from .typecheck import TypeCheckError, typecheck
+
+    ap = argparse.ArgumentParser(prog="verify_binary")
+    ap.add_argument("binary")
+    ap.add_argument("source")
+    ap.add_argument("--json", action="store_true")
+    ns = ap.parse_args()
+    bin_path = Path(ns.binary)
+    try:
+        prog = parse_file(ns.source)
+        typecheck(prog)
+        confirm_binary(bin_path, prog)
+        if ns.json:
+            print(json.dumps({
+                "status": "verified",
+                "stage": 6,
+                "file": ns.source,
+                "line": None,
+                "function": None,
+                "violated_contract": None,
+                "counter_example": None,
+                "binary_path": ns.binary,
+                "error": None,
+            }))
+    except (ParseError, TypeCheckError, BinaryVerificationError, OSError) as exc:
+        bin_path.unlink(missing_ok=True)
+        if ns.json:
+            fn_name = getattr(exc, "function", None)
+            print(json.dumps({
+                "status": "failed",
+                "stage": 6,
+                "file": ns.source,
+                "line": None,
+                "function": fn_name,
+                "violated_contract": getattr(exc, "detail", str(exc)),
+                "counter_example": None,
+                "binary_path": None,
+                "error": str(exc),
+            }))
+        else:
+            print(str(exc), file=sys.stderr)
+        sys.exit(1)

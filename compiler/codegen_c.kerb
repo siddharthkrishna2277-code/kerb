@@ -1,0 +1,948 @@
+// Self-hosted Kerb v2.0.0 Deterministic C99 Code Generator (Stage 4)
+
+import "typecheck.kerb"
+
+// CGState arena layout:
+// cg.ints (len 8192):
+//   0:need_str_eq, 1:match_cnt, 2:loop_cnt, 3:tr_cnt, 4:ord_cnt, 5:env_cnt, 6:env_depth
+//   100..227:  tr_ty[i] (max 128)
+//   228..355:  tr_depth[i] (max 128)
+//   400..911:  st_visited[si] (max 512)
+//   912..1423: ord_structs[i] (max 512)
+//   1500..2523: env_depth[bi] (max 1024)
+// cg.strs (len 4096):
+//   0:bodies_path
+//   100..227:  tr_names[i] (max 128)
+//   300..1323: env_names[bi] (max 1024)
+
+struct CGState {
+    ints Slice<int>
+    strs Slice<str>
+}
+
+fn new_cgstate(bodies_path str) CGState {
+    let ci = slice_zeros_int(8192)
+    let cs = slice_zeros_str(4096)
+    let mut mcs = cs
+    mcs[0] = bodies_path
+    return CGState { ints: ci, strs: mcs }
+}
+
+fn cget_int(cg CGState, idx int) int {
+    if idx >= 0 && idx < cg.ints.len { return cg.ints[idx] }
+    return 0
+}
+
+fn cset_int(cg CGState, idx int, val int) int {
+    let mut m = cg
+    if idx >= 0 && idx < m.ints.len { m.ints[idx] = val }
+    return 0
+}
+
+fn cget_str(cg CGState, idx int) str {
+    if idx >= 0 && idx < cg.strs.len { return cg.strs[idx] }
+    return ""
+}
+
+fn cset_str(cg CGState, idx int, val str) int {
+    let mut m = cg
+    if idx >= 0 && idx < m.strs.len { m.strs[idx] = val }
+    return 0
+}
+
+fn cg_write(path str, txt str) int {
+    if str_len(path) == 0 { return 0 }
+    let r = fs_write(path, txt)
+    match r { ok(b) => { return 0 } err(e) => { return 1 } }
+}
+
+fn cg_append(path str, txt str) int {
+    if str_len(path) == 0 { return 0 }
+    let r = fs_append(path, txt)
+    match r { ok(b) => { return 0 } err(e) => { return 1 } }
+}
+
+fn cg_append_line(path str, line str) int {
+    return cg_append(path, safe_cat(line, "\n"))
+}
+
+fn cg_emit_body(cg CGState, line str) int {
+    return cg_append_line(cget_str(cg, 0), line)
+}
+
+fn cg_indent_str(indent int) str {
+    let mut s = ""
+    let mut i = 0
+    while i < indent && i < 32
+        invariant i >= 0
+        decreases indent - i
+    {
+        s = safe_cat(s, "    ")
+        i = i + 1
+    }
+    return s
+}
+
+// Types & ToolResult registry
+
+fn cg_tr_depth(c Compiler, ty int) int {
+    let mut cur = ty
+    let mut d = 0
+    while ty_kind(c, cur) == 7 && d < 16
+        invariant d >= 0 && d <= 16
+        decreases 16 - d
+    {
+        cur = ty_a(c, cur)
+        d = d + 1
+    }
+    return d
+}
+
+fn cg_inner_tag_sub(c Compiler, ty int, depth int) str
+    requires depth >= 0 && depth <= 16
+{
+    return cg_inner_tag(c, ty, depth)
+}
+
+fn cg_inner_tag(c Compiler, ty int, depth int) str
+    requires depth >= 0 && depth <= 16
+{
+    let k = ty_kind(c, ty)
+    if k == 1 { return "Int64" }
+    if k == 2 { return "F32" }
+    if k == 3 { return "Bool" }
+    if k == 4 { return "Str" }
+    if k == 5 { return "Weights" }
+    if k == 6 && depth < 16 { return safe_cat("Slice", cg_inner_tag_sub(c, ty_a(c, ty), depth + 1)) }
+    if k == 8 { return safe_cat("Struct", ty_name(c, ty)) }
+    if k == 9 {
+        let dt = ty_name(c, ty)
+        if dt == "i8" { return "TensorI8" }
+        if dt == "q4" { return "TensorQ4" }
+        return "TensorF32"
+    }
+    if k == 7 && depth < 16 { return safe_cat("ToolResult", cg_inner_tag_sub(c, ty_a(c, ty), depth + 1)) }
+    return "Unknown"
+}
+
+fn is_header_toolresult(name str) bool {
+    return name == "KerbToolResultStr" || name == "KerbToolResultBool" || name == "KerbToolResultWeights"
+}
+
+fn cg_type_sub(c Compiler, cg CGState, ty int, depth int) str
+    requires depth >= 0 && depth <= 16
+{
+    return cg_type(c, cg, ty, depth)
+}
+
+fn cg_type(c Compiler, cg CGState, ty int, depth int) str
+    requires depth >= 0 && depth <= 16
+{
+    let k = ty_kind(c, ty)
+    if k == 1 { return "int64_t" }
+    if k == 2 { return "float" }
+    if k == 3 { return "bool" }
+    if k == 4 { return "KerbStr" }
+    if k == 5 { return "KerbWeights" }
+    if k == 6 { return "KerbSlice" }
+    if k == 8 { return safe_cat("KerbStruct_", ty_name(c, ty)) }
+    if k == 9 { return "KerbTensor" }
+    if k == 7 && depth < 16 {
+        let inn = ty_a(c, ty)
+        let name = safe_cat("KerbToolResult", cg_inner_tag(c, inn, 0))
+        let tc = cget_int(cg, 3)
+        let mut found = false
+        let mut i = 0
+        while i < tc && i < 128
+            invariant i >= 0
+            decreases tc - i
+        {
+            if cget_str(cg, 100 + i) == name { found = true }
+            i = i + 1
+        }
+        if !found && tc >= 0 && tc < 128 {
+            cset_int(cg, 100 + tc, ty)
+            cset_int(cg, 228 + tc, cg_tr_depth(c, ty))
+            cset_str(cg, 100 + tc, name)
+            cset_int(cg, 3, tc + 1)
+        }
+        if ty_kind(c, inn) == 7 {
+            cg_type_sub(c, cg, inn, depth + 1)
+        }
+        return name
+    }
+    return "int64_t"
+}
+
+fn cg_c_fn_name(name str) str {
+    if name == "main" { return "kerb_main" }
+    return name
+}
+
+fn cg_builtin_call_name(name str) str {
+    if name == "weights_open" { return "kerb_weights_open" }
+    if name == "weights_slice_f32" { return "kerb_weights_slice_f32" }
+    if name == "weights_slice_f32_3d" { return "kerb_weights_slice_f32_3d" }
+    if name == "weights_slice_f32_4d" { return "kerb_weights_slice_f32_4d" }
+    if name == "weights_dequant_q4" { return "kerb_weights_dequant_q4" }
+    if name == "matmul" { return "kerb_matmul_f32" }
+    if name == "matmul_batched_4d" { return "kerb_matmul_batched_4d_f32" }
+    if name == "transpose_4d_last2" { return "kerb_transpose_4d_last2_f32" }
+    if name == "scale_4d" { return "kerb_scale_4d_f32" }
+    if name == "softmax_4d" { return "kerb_softmax_4d_f32" }
+    if name == "tensor_add" { return "kerb_tensor_add_f32" }
+    if name == "relu" { return "kerb_relu_f32" }
+    if name == "softmax" { return "kerb_softmax_f32" }
+    if name == "tensor_print" { return "kerb_tensor_print_f32" }
+    if name == "tensor_print_4d" { return "kerb_tensor_print_4d_f32" }
+    if name == "fs_read" { return "kerb_fs_read" }
+    if name == "fs_write" { return "kerb_fs_write" }
+    if name == "fs_append" { return "kerb_fs_append" }
+    if name == "exec_cmd" { return "kerb_exec_cmd" }
+    if name == "print" { return "kerb_print" }
+    if name == "path_safe" { return "kerb_path_safe" }
+    if name == "cmd_allowed" { return "kerb_cmd_allowed" }
+    if name == "slice_zeros_int" { return "kerb_slice_zeros_int" }
+    if name == "slice_zeros_f32" { return "kerb_slice_zeros_f32" }
+    if name == "slice_zeros_bool" { return "kerb_slice_zeros_bool" }
+    if name == "slice_zeros_str" { return "kerb_slice_zeros_str" }
+    if name == "arg_count" { return "kerb_arg_count" }
+    if name == "arg_at" { return "kerb_arg_at" }
+    if name == "str_concat" { return "kerb_str_concat" }
+    if name == "int_to_str" { return "kerb_int_to_str" }
+    if name == "env_get" { return "kerb_env_get" }
+    if name == "str_byte_at" { return "kerb_str_byte_at" }
+    if name == "str_slice" { return "kerb_str_slice" }
+    if name == "exec_cmd_status" { return "kerb_exec_cmd_status" }
+    return cg_c_fn_name(name)
+}
+
+fn oct3_str(b int) str {
+    let mut x = b
+    if x < 0 { x = 0 }
+    if x > 255 { x = 255 }
+    let d2 = x % 8
+    let q1 = x / 8
+    let d1 = q1 % 8
+    let d0 = q1 / 8
+    return safe_cat4("\\", int_to_str(d0), int_to_str(d1), int_to_str(d2))
+}
+
+fn c_string_literal(s str) str {
+    let n = str_len(s)
+    let mut out = "\""
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let b = str_byte_at(s, i)
+        if b == 34 { out = safe_cat(out, "\\\"") }
+        else if b == 92 { out = safe_cat(out, "\\\\") }
+        else if b == 10 { out = safe_cat(out, "\\n") }
+        else if b == 9 { out = safe_cat(out, "\\t") }
+        else if b >= 32 && b < 127 { out = safe_cat(out, str_slice(s, i, i + 1)) }
+        else { out = safe_cat(out, oct3_str(b)) }
+        i = i + 1
+    }
+    return safe_cat(out, "\"")
+}
+
+// Local environment for loop cutpoint variable tracking
+
+fn cg_env_push(cg CGState) int {
+    let d = cget_int(cg, 6)
+    if d >= 0 && d < 1024 { cset_int(cg, 6, d + 1) }
+    return 0
+}
+
+fn cg_env_pop(cg CGState) int {
+    let d = cget_int(cg, 6)
+    let mut cnt = cget_int(cg, 5)
+    if cnt < 0 || cnt > 1024 { return 0 }
+    while cnt > 0 && cnt <= 1024
+        invariant cnt >= 0 && cnt <= 1024
+        decreases cnt
+    {
+        if cget_int(cg, 1500 + cnt - 1) < d {
+            cset_int(cg, 5, cnt)
+            if d > 0 { cset_int(cg, 6, d - 1) }
+            return 0
+        }
+        cnt = cnt - 1
+    }
+    cset_int(cg, 5, 0)
+    if d > 0 { cset_int(cg, 6, d - 1) }
+    return 0
+}
+
+fn cg_env_add(cg CGState, name str) int {
+    let d = cget_int(cg, 6)
+    let cnt = cget_int(cg, 5)
+    if cnt >= 0 && cnt < 1024 {
+        cset_int(cg, 1500 + cnt, d)
+        cset_str(cg, 300 + cnt, name)
+        cset_int(cg, 5, cnt + 1)
+    }
+    return 0
+}
+
+fn str_less(a str, b str) bool {
+    let la = str_len(a)
+    let lb = str_len(b)
+    let mut ml = la
+    if lb < ml { ml = lb }
+    let mut i = 0
+    while i < ml
+        invariant i >= 0 && i <= ml
+        decreases ml - i
+    {
+        let ba = str_byte_at(a, i)
+        let bb = str_byte_at(b, i)
+        if ba < bb { return true }
+        if ba > bb { return false }
+        i = i + 1
+    }
+    return la < lb
+}
+
+fn collect_sorted_cp_names(cg CGState, out Slice<str>) int
+    requires out.len >= 256
+    ensures  result >= 0 && result <= 256
+{
+    let mut mout = out
+    let mut oc = 0
+    let cnt = cget_int(cg, 5)
+    let mut i = 0
+    while i < cnt && i < 1024
+        invariant i >= 0 && oc >= 0 && oc <= 256 && mout.len >= 256
+        decreases cnt - i
+    {
+        if cget_int(cg, 1500 + i) >= 1 {
+            let nm = cget_str(cg, 300 + i)
+            let mut dup = false
+            let mut j = 0
+            while j < oc
+                invariant j >= 0 && j <= oc && mout.len >= 256
+                decreases oc - j
+            {
+                if mout[j] == nm { dup = true }
+                j = j + 1
+            }
+            if !dup && oc < 256 {
+                mout[oc] = nm
+                oc = oc + 1
+            }
+        }
+        i = i + 1
+    }
+    let mut a = 0
+    while a < oc
+        invariant a >= 0 && a <= oc && mout.len >= 256
+        decreases oc - a
+    {
+        let mut b = a + 1
+        while b < oc
+            invariant b >= a + 1 && b <= oc && mout.len >= 256
+            decreases oc - b
+        {
+            if str_less(mout[b], mout[a]) {
+                let tmp = mout[a]
+                mout[a] = mout[b]
+                mout[b] = tmp
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return oc
+}
+
+// Expressions & statements
+
+fn cg_expr(c Compiler, cg CGState, e int, depth int) str
+    requires depth >= 0 && depth <= 128
+{
+    if e < 0 || depth >= 128 { return "0" }
+    return cg_expr_inner(c, cg, e, depth)
+}
+
+fn cg_expr_sub(c Compiler, cg CGState, e int, depth int) str
+    requires depth >= 0 && depth <= 128
+{
+    return cg_expr(c, cg, e, depth)
+}
+
+fn cg_expr_inner(c Compiler, cg CGState, e int, depth int) str
+    requires depth >= 0 && depth < 128
+{
+    let k = node_kind(c, e)
+    if k == 130 { return node_s(c, e) }
+    if k == 131 { return safe_cat(node_s(c, e), "f") }
+    if k == 132 {
+        if node_a(c, e) != 0 { return "true" }
+        return "false"
+    }
+    if k == 133 {
+        let s = node_s(c, e)
+        return safe_cat4("(KerbStr){", c_string_literal(s), ", ", safe_cat(int_to_str(str_len(s)), "}"))
+    }
+    if k == 134 { return node_s(c, e) }
+    if k == 135 {
+        return safe_cat4("(", node_s(c, e), "(", safe_cat(cg_expr_sub(c, cg, node_a(c, e), depth + 1), "))"))
+    }
+    if k == 136 {
+        let op = node_s(c, e)
+        let ls = cg_expr_sub(c, cg, node_a(c, e), depth + 1)
+        let rs = cg_expr_sub(c, cg, node_b(c, e), depth + 1)
+        if (op == "==" || op == "!=") && nd_ty(c, node_a(c, e)) == 4 {
+            cset_int(cg, 0, 1)
+            let call = safe_cat4("kerb_gen_str_equal(", ls, ", ", safe_cat(rs, ")"))
+            if op == "==" { return call }
+            return safe_cat3("(!(", call, "))")
+        }
+        return safe_cat4("(", ls, safe_cat3(" ", op, " "), safe_cat(rs, ")"))
+    }
+    if k == 137 {
+        let obj = node_a(c, e)
+        let oty = nd_ty(c, obj)
+        let fld = node_s(c, e)
+        let oe = cg_expr_sub(c, cg, obj, depth + 1)
+        if ty_kind(c, oty) == 9 {
+            let rank = ty_a(c, oty)
+            let mut di = 0
+            if fld == "dim1" { di = 1 }
+            if fld == "dim2" { di = 2 }
+            if fld == "dim3" { di = 3 }
+            if fld == "rows" && rank >= 2 { di = rank - 2 }
+            if fld == "cols" && rank >= 2 { di = rank - 1 }
+            return safe_cat4("((", oe, ").dims[", safe_cat(int_to_str(di), "])"))
+        }
+        return safe_cat4("((", oe, ").", safe_cat(fld, ")"))
+    }
+    if k == 138 {
+        let obj = node_a(c, e)
+        let oty = nd_ty(c, obj)
+        let ety = ty_a(c, oty)
+        let ename = ty_name(c, ety)
+        return safe_cat4(safe_cat("kerb_slice_get_", ename), "(", cg_expr_sub(c, cg, obj, depth + 1), safe_cat3(", ", cg_expr_sub(c, cg, node_b(c, e), depth + 1), ")"))
+    }
+    if k == 139 { return cg_call_expr(c, cg, e, depth) }
+    if k == 140 { return cg_struct_lit(c, cg, e, depth) }
+    return "0"
+}
+
+fn cg_call_expr(c Compiler, cg CGState, e int, depth int) str
+    requires depth >= 0 && depth < 128
+{
+    let fname = node_s(c, e)
+    if fname == "str_len" && node_a(c, e) >= 0 {
+        return safe_cat3("((", cg_expr_sub(c, cg, ls_val(c, node_a(c, e)), depth + 1), ").len)")
+    }
+    let cname = cg_builtin_call_name(fname)
+    let mut args_s = ""
+    let mut ac = node_a(c, e)
+    let mut first = true
+    let mut steps = 0
+    while ac >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        if !first { args_s = safe_cat(args_s, ", ") }
+        args_s = safe_cat(args_s, cg_expr_sub(c, cg, ls_val(c, ac), depth + 1))
+        first = false
+        ac = ls_next(c, ac)
+        steps = steps + 1
+    }
+    return safe_cat4(cname, "(", args_s, ")")
+}
+
+fn cg_struct_lit(c Compiler, cg CGState, e int, depth int) str
+    requires depth >= 0 && depth < 128
+{
+    let sname = node_s(c, e)
+    let si = find_struct_idx(c, sname)
+    if si < 0 { return "0" }
+    let sd = st_ast(c, si)
+    let mut df = node_a(c, sd)
+    if df < 0 {
+        return safe_cat3("(KerbStruct_", sname, "){ ._empty = 0 }")
+    }
+    let mut inits = ""
+    let mut first = true
+    let mut steps = 0
+    while df >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let fname = node_s(c, ls_val(c, df))
+        let mut fval_e = -1
+        let mut ic = node_a(c, e)
+        let mut s2 = 0
+        while ic >= 0 && s2 < 64
+            invariant s2 >= 0 && s2 <= 64
+            decreases 64 - s2
+        {
+            let finit = ls_val(c, ic)
+            if node_s(c, finit) == fname { fval_e = node_a(c, finit) }
+            ic = ls_next(c, ic)
+            s2 = s2 + 1
+        }
+        if !first { inits = safe_cat(inits, ", ") }
+        inits = safe_cat4(inits, ".", fname, safe_cat(" = ", cg_expr_sub(c, cg, fval_e, depth + 1)))
+        first = false
+        df = ls_next(c, df)
+        steps = steps + 1
+    }
+    return safe_cat4("(KerbStruct_", sname, "){ ", safe_cat(inits, " }"))
+}
+
+fn cg_stmt(c Compiler, cg CGState, st int, indent int, depth int) int
+    requires depth >= 0 && depth <= 64 && indent >= 0 && indent <= 64
+{
+    if st < 0 || depth >= 64 || indent >= 64 { return 0 }
+    return cg_stmt_inner(c, cg, st, indent, depth)
+}
+
+fn cg_stmt_sub(c Compiler, cg CGState, st int, indent int, depth int) int
+    requires depth >= 0 && depth <= 64 && indent >= 0 && indent <= 64
+{
+    return cg_stmt(c, cg, st, indent, depth)
+}
+
+fn cg_emit_block(c Compiler, cg CGState, head int, indent int, depth int) int
+    requires depth >= 0 && depth <= 64 && indent >= 0 && indent <= 64
+{
+    cg_env_push(cg)
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 4096
+        invariant steps >= 0 && steps <= 4096
+        decreases 4096 - steps
+    {
+        cg_stmt_sub(c, cg, ls_val(c, cell), indent, depth)
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    cg_env_pop(cg)
+    return 0
+}
+
+fn cg_while(c Compiler, cg CGState, st int, indent int, depth int) int
+    requires depth >= 0 && depth < 64 && indent >= 0 && indent < 64
+{
+    let pad = cg_indent_str(indent)
+    let lid = cget_int(cg, 2)
+    if lid >= 0 && lid < 1000000 { cset_int(cg, 2, lid + 1) }
+    let cps = slice_zeros_str(256)
+    let cp_cnt = collect_sorted_cp_names(cg, cps)
+    let mut cp_arg = "(void **)0"
+    if cp_cnt > 0 {
+        let mut ptrs = ""
+        let mut i = 0
+        while i < cp_cnt && i < 256
+            invariant i >= 0
+            decreases cp_cnt - i
+        {
+            if i > 0 { ptrs = safe_cat(ptrs, ", ") }
+            ptrs = safe_cat(ptrs, safe_cat("(void *)&", cps[i]))
+            i = i + 1
+        }
+        cg_emit_body(cg, safe_cat4(pad, "void *__kerb_cp_", int_to_str(lid), safe_cat3("[] = { ", ptrs, " };")))
+        cp_arg = safe_cat("__kerb_cp_", int_to_str(lid))
+    }
+    let cond_s = cg_expr(c, cg, node_a(c, st), 0)
+    let cut0 = safe_cat4("kerb_loop_cutpoint(0, ", int_to_str(lid), ", ", safe_cat4(cp_arg, ", ", int_to_str(cp_cnt), "), ("))
+    cg_emit_body(cg, safe_cat4(pad, "while (", cut0, safe_cat(cond_s, ")) {")))
+    cg_emit_body(cg, safe_cat4(pad, "    kerb_loop_cutpoint(1, ", int_to_str(lid), safe_cat4(", ", cp_arg, ", ", safe_cat(int_to_str(cp_cnt), ");"))))
+    cg_emit_block(c, cg, node_d(c, st), indent + 1, depth + 1)
+    cg_emit_body(cg, safe_cat(pad, "}"))
+    cg_emit_body(cg, safe_cat4(pad, "kerb_loop_cutpoint(2, ", int_to_str(lid), ", (void **)0, 0);"))
+    return 0
+}
+
+fn cg_if_sub(c Compiler, cg CGState, st int, indent int, leader str, depth int) int
+    requires depth >= 0 && depth <= 64 && indent >= 0 && indent <= 64
+{
+    return cg_if(c, cg, st, indent, leader, depth)
+}
+
+fn cg_if(c Compiler, cg CGState, st int, indent int, leader str, depth int) int
+    requires depth >= 0 && depth <= 64 && indent >= 0 && indent <= 64
+{
+    if depth >= 64 || indent >= 64 { return 0 }
+    let pad = cg_indent_str(indent)
+    cg_emit_body(cg, safe_cat4(pad, leader, " (", safe_cat(cg_expr(c, cg, node_a(c, st), 0), ") {")))
+    cg_emit_block(c, cg, node_b(c, st), indent + 1, depth + 1)
+    if node_d(c, st) >= 0 {
+        cg_if_sub(c, cg, node_d(c, st), indent, "} else if", depth + 1)
+    } else {
+        if node_c(c, st) >= 0 {
+            cg_emit_body(cg, safe_cat(pad, "} else {"))
+            cg_emit_block(c, cg, node_c(c, st), indent + 1, depth + 1)
+            cg_emit_body(cg, safe_cat(pad, "}"))
+        } else {
+            cg_emit_body(cg, safe_cat(pad, "}"))
+        }
+    }
+    return 0
+}
+
+fn cg_match(c Compiler, cg CGState, st int, indent int, depth int) int
+    requires depth >= 0 && depth < 64 && indent >= 0 && indent < 64
+{
+    let pad = cg_indent_str(indent)
+    let scr_ty = nd_ty(c, node_a(c, st))
+    let ok_ty = ty_a(c, scr_ty)
+    let mc = cget_int(cg, 1)
+    if mc >= 0 && mc < 1000000 { cset_int(cg, 1, mc + 1) }
+    let tmp = safe_cat("__kerb_match_", int_to_str(mc))
+    let cty = cg_type(c, cg, scr_ty, 0)
+    let ex = cg_expr(c, cg, node_a(c, st), 0)
+    cg_emit_body(cg, safe_cat4(pad, cty, " ", safe_cat4(tmp, " = ", ex, ";")))
+    cg_emit_body(cg, safe_cat4(pad, "if (", tmp, ".is_ok) {"))
+
+    cg_env_push(cg)
+    let okp = node_s(c, st)
+    cg_env_add(cg, okp)
+    cg_emit_body(cg, safe_cat4(pad, "    ", cg_type(c, cg, ok_ty, 0), safe_cat4(" ", okp, " = ", safe_cat(tmp, ".value;"))))
+    cg_emit_body(cg, safe_cat4(pad, "    (void)", okp, ";"))
+    let mut oc = node_b(c, st)
+    let mut s1 = 0
+    while oc >= 0 && s1 < 4096
+        invariant s1 >= 0 && s1 <= 4096
+        decreases 4096 - s1
+    {
+        cg_stmt_sub(c, cg, ls_val(c, oc), indent + 1, depth + 1)
+        oc = ls_next(c, oc)
+        s1 = s1 + 1
+    }
+    cg_env_pop(cg)
+
+    cg_emit_body(cg, safe_cat(pad, "} else {"))
+    cg_env_push(cg)
+    let errp = node_s2(c, st)
+    cg_env_add(cg, errp)
+    cg_emit_body(cg, safe_cat4(pad, "    KerbStr ", errp, safe_cat(" = ", safe_cat(tmp, ".err;"))))
+    cg_emit_body(cg, safe_cat4(pad, "    (void)", errp, ";"))
+    let mut ec = node_c(c, st)
+    let mut s2 = 0
+    while ec >= 0 && s2 < 4096
+        invariant s2 >= 0 && s2 <= 4096
+        decreases 4096 - s2
+    {
+        cg_stmt_sub(c, cg, ls_val(c, ec), indent + 1, depth + 1)
+        ec = ls_next(c, ec)
+        s2 = s2 + 1
+    }
+    cg_env_pop(cg)
+    cg_emit_body(cg, safe_cat(pad, "}"))
+    return 0
+}
+
+fn cg_stmt_inner(c Compiler, cg CGState, st int, indent int, depth int) int
+    requires depth >= 0 && depth < 64 && indent >= 0 && indent < 64
+{
+    let pad = cg_indent_str(indent)
+    let k = node_kind(c, st)
+    if k == 120 {
+        let bty = nd_ty(c, st)
+        let name = node_s(c, st)
+        let vs = cg_expr(c, cg, node_b(c, st), 0)
+        cg_emit_body(cg, safe_cat4(pad, cg_type(c, cg, bty, 0), safe_cat3(" ", name, " = "), safe_cat(vs, ";")))
+        cg_emit_body(cg, safe_cat4(pad, "(void)", name, ";"))
+        cg_env_add(cg, name)
+        return 0
+    }
+    if k == 121 {
+        cg_emit_body(cg, safe_cat4(pad, node_s(c, st), " = ", safe_cat(cg_expr(c, cg, node_a(c, st), 0), ";")))
+        return 0
+    }
+    if k == 122 {
+        cg_emit_body(cg, safe_cat4(pad, node_s(c, st), safe_cat(".", node_s2(c, st)), safe_cat3(" = ", cg_expr(c, cg, node_a(c, st), 0), ";")))
+        return 0
+    }
+    if k == 123 {
+        let tgt = node_a(c, st)
+        let tty = nd_ty(c, tgt)
+        let ename = ty_name(c, ty_a(c, tty))
+        let args = safe_cat4(cg_expr(c, cg, tgt, 0), ", ", cg_expr(c, cg, node_b(c, st), 0), safe_cat(", ", cg_expr(c, cg, node_c(c, st), 0)))
+        cg_emit_body(cg, safe_cat4(pad, "kerb_slice_set_", ename, safe_cat3("(", args, ");")))
+        return 0
+    }
+    if k == 124 {
+        cg_emit_body(cg, safe_cat4(pad, "return ", cg_expr(c, cg, node_a(c, st), 0), ";"))
+        return 0
+    }
+    if k == 125 {
+        cg_emit_body(cg, safe_cat3(pad, cg_expr(c, cg, node_a(c, st), 0), ";"))
+        return 0
+    }
+    if k == 126 { return cg_if(c, cg, st, indent, "if", depth) }
+    if k == 127 { return cg_while(c, cg, st, indent, depth) }
+    if k == 128 { return cg_match(c, cg, st, indent, depth) }
+    return 0
+}
+
+// Signatures, struct topo-order & assembly
+
+fn cg_signature(c Compiler, cg CGState, fnd int) str {
+    let fname = node_s(c, fnd)
+    let rty = cg_type(c, cg, nd_ty(c, fnd), 0)
+    let mut params = ""
+    let mut pc = node_a(c, fnd)
+    let mut first = true
+    let mut steps = 0
+    while pc >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let prm = ls_val(c, pc)
+        if !first { params = safe_cat(params, ", ") }
+        params = safe_cat4(params, cg_type(c, cg, nd_ty(c, prm), 0), " ", node_s(c, prm))
+        first = false
+        pc = ls_next(c, pc)
+        steps = steps + 1
+    }
+    if first { params = "void" }
+    return safe_cat4("__attribute__((noinline, used)) ", rty, " ", safe_cat4(cg_c_fn_name(fname), "(", params, ")"))
+}
+
+fn cg_gen_function(c Compiler, cg CGState, fnd int) int {
+    cg_emit_body(cg, safe_cat(cg_signature(c, cg, fnd), " {"))
+    cset_int(cg, 2, 0)
+    cset_int(cg, 5, 0)
+    cset_int(cg, 6, 0)
+    let mut pc = node_a(c, fnd)
+    let mut s1 = 0
+    while pc >= 0 && s1 < 64
+        invariant s1 >= 0 && s1 <= 64
+        decreases 64 - s1
+    {
+        let pname = node_s(c, ls_val(c, pc))
+        cg_env_add(cg, pname)
+        cg_emit_body(cg, safe_cat3("    (void)", pname, ";"))
+        pc = ls_next(c, pc)
+        s1 = s1 + 1
+    }
+    cg_env_push(cg)
+    let mut bc = node_d(c, fnd)
+    let mut s2 = 0
+    while bc >= 0 && s2 < 4096
+        invariant s2 >= 0 && s2 <= 4096
+        decreases 4096 - s2
+    {
+        cg_stmt(c, cg, ls_val(c, bc), 1, 0)
+        bc = ls_next(c, bc)
+        s2 = s2 + 1
+    }
+    cg_env_pop(cg)
+    cset_int(cg, 5, 0)
+    cg_emit_body(cg, "}")
+    cg_emit_body(cg, "")
+    return 0
+}
+
+fn cg_visit_struct_sub(c Compiler, cg CGState, si int, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    return cg_visit_struct(c, cg, si, depth)
+}
+
+fn cg_visit_struct(c Compiler, cg CGState, si int, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    if si < 0 || si >= 512 || depth >= 128 { return 0 }
+    if cget_int(cg, 400 + si) != 0 { return 0 }
+    cset_int(cg, 400 + si, 1)
+    let sd = st_ast(c, si)
+    let mut fcell = node_a(c, sd)
+    let mut steps = 0
+    while fcell >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let mut fty = nd_ty(c, ls_val(c, fcell))
+        let mut d = 0
+        while ty_kind(c, fty) == 7 && d < 16
+            invariant d >= 0 && d <= 16
+            decreases 16 - d
+        {
+            fty = ty_a(c, fty)
+            d = d + 1
+        }
+        if ty_kind(c, fty) == 8 {
+            cg_visit_struct_sub(c, cg, ty_a(c, fty), depth + 1)
+        }
+        fcell = ls_next(c, fcell)
+        steps = steps + 1
+    }
+    let oc = cget_int(cg, 4)
+    if oc >= 0 && oc < 512 {
+        cset_int(cg, 912 + oc, si)
+        cset_int(cg, 4, oc + 1)
+    }
+    return 0
+}
+
+fn emit_struct_typedefs(c Compiler, cg CGState, out_path str) int
+    requires c.meta.len > 20
+{
+    let n_structs = c.meta[20]
+    let mut si = 0
+    while si < n_structs && si < 512
+        invariant si >= 0
+        decreases n_structs - si
+    {
+        cg_visit_struct(c, cg, si, 0)
+        si = si + 1
+    }
+    let ord_n = cget_int(cg, 4)
+    let mut oi = 0
+    while oi < ord_n && oi < 512
+        invariant oi >= 0
+        decreases ord_n - oi
+    {
+        let sidx = cget_int(cg, 912 + oi)
+        let sd = st_ast(c, sidx)
+        let sname = node_s(c, sd)
+        let mut fc = node_a(c, sd)
+        let mut fdefs = ""
+        if fc < 0 {
+            fdefs = "uint8_t _empty;"
+        } else {
+            let mut first = true
+            let mut steps = 0
+            while fc >= 0 && steps < 64
+                invariant steps >= 0 && steps <= 64
+                decreases 64 - steps
+            {
+                let fd = ls_val(c, fc)
+                if !first { fdefs = safe_cat(fdefs, " ") }
+                fdefs = safe_cat4(fdefs, cg_type(c, cg, nd_ty(c, fd), 0), " ", safe_cat(node_s(c, fd), ";"))
+                first = false
+                fc = ls_next(c, fc)
+                steps = steps + 1
+            }
+        }
+        cg_append_line(out_path, safe_cat4("typedef struct { ", fdefs, " } KerbStruct_", safe_cat(sname, ";")))
+        oi = oi + 1
+    }
+    if ord_n > 0 { cg_append(out_path, "\n") }
+    return 0
+}
+
+fn emit_toolresult_typedefs(c Compiler, cg CGState, out_path str) int {
+    let tc = cget_int(cg, 3)
+    let tr_idx = slice_zeros_int(128)
+    let mut mtri = tr_idx
+    let mut ec = 0
+    let mut ti = 0
+    while ti < tc && ti < 128
+        invariant ti >= 0 && ec >= 0 && ec <= 128 && mtri.len >= 128
+        decreases tc - ti
+    {
+        if !is_header_toolresult(cget_str(cg, 100 + ti)) && ec < 128 {
+            mtri[ec] = ti
+            ec = ec + 1
+        }
+        ti = ti + 1
+    }
+    let mut a = 0
+    while a < ec
+        invariant a >= 0 && a <= ec && mtri.len >= 128
+        decreases ec - a
+    {
+        let mut b = a + 1
+        while b < ec
+            invariant b >= a + 1 && b <= ec && mtri.len >= 128
+            decreases ec - b
+        {
+            let ia = mtri[a]
+            let ib = mtri[b]
+            if ia >= 0 && ia < 128 && ib >= 0 && ib < 128 {
+                let da = cget_int(cg, 228 + ia)
+                let db = cget_int(cg, 228 + ib)
+                if db < da || (db == da && str_less(cget_str(cg, 100 + ib), cget_str(cg, 100 + ia))) {
+                    mtri[a] = ib
+                    mtri[b] = ia
+                }
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let mut ei = 0
+    while ei < ec
+        invariant ei >= 0 && ei <= ec && mtri.len >= 128
+        decreases ec - ei
+    {
+        let idx = mtri[ei]
+        if idx >= 0 && idx < 128 {
+            let tname = cget_str(cg, 100 + idx)
+            let tty = cget_int(cg, 100 + idx)
+            let c_inner = cg_type(c, cg, ty_a(c, tty), 0)
+            cg_append_line(out_path, safe_cat4("typedef struct { bool is_ok; ", c_inner, " value; KerbStr err; } ", safe_cat(tname, ";")))
+        }
+        ei = ei + 1
+    }
+    if ec > 0 { cg_append(out_path, "\n") }
+    return 0
+}
+
+fn emit_fn_signatures_and_bodies(c Compiler, cg CGState, out_path str, bodies_path str) int
+    requires c.meta.len > 9
+{
+    if cget_int(cg, 0) != 0 {
+        cg_append(out_path, "static bool kerb_gen_str_equal(KerbStr a, KerbStr b) {\n    if (a.len != b.len) {\n        return false;\n    }\n    if (a.len == 0) {\n        return true;\n    }\n    return memcmp(a.data, b.data, (size_t)a.len) == 0;\n}\n\n")
+    }
+    let mut fc2 = c.meta[9]
+    let mut fsteps = 0
+    while fc2 >= 0 && fsteps < 512
+        invariant fsteps >= 0 && fsteps <= 512
+        decreases 512 - fsteps
+    {
+        cg_append_line(out_path, safe_cat(cg_signature(c, cg, ls_val(c, fc2)), ";"))
+        fc2 = ls_next(c, fc2)
+        fsteps = fsteps + 1
+    }
+    if c.meta[9] >= 0 { cg_append(out_path, "\n") }
+    if str_len(bodies_path) > 0 {
+        let br = fs_read(bodies_path)
+        match br {
+            ok(btxt) => { cg_append(out_path, btxt) }
+            err(e) => {}
+        }
+    }
+    let mfi = find_fn_idx(c, "main")
+    if mfi >= 0 && node_a(c, fn_ast(c, mfi)) < 0 {
+        cg_append(out_path, "int main(int argc, char **argv) {\n    kerb_init_args(argc, argv);\n    return (int)kerb_main();\n}\n")
+    }
+    return 0
+}
+
+fn generate_c_to_file(c Compiler, out_path str) int {
+    if c.meta.len <= 20 { return 0 }
+    let bodies_path = safe_cat(out_path, ".bodies.tmp")
+    let cg = new_cgstate(bodies_path)
+    cg_write(bodies_path, "")
+    let mut uc = c.meta[9]
+    let mut usteps = 0
+    while uc >= 0 && usteps < 512
+        invariant usteps >= 0 && usteps <= 512
+        decreases 512 - usteps
+    {
+        cg_gen_function(c, cg, ls_val(c, uc))
+        uc = ls_next(c, uc)
+        usteps = usteps + 1
+    }
+    cg_write(out_path, "/* Generated by kerbc (Stage 4). Do not edit. */\n#include <stdbool.h>\n#include <stdint.h>\n#include \"kerb_kernels.h\"\n#include <string.h>\n\n")
+    emit_struct_typedefs(c, cg, out_path)
+    emit_toolresult_typedefs(c, cg, out_path)
+    emit_fn_signatures_and_bodies(c, cg, out_path, bodies_path)
+    if str_len(bodies_path) > 0 {
+        let rm_cmd = safe_cat("rm -f ", bodies_path)
+        if str_len(rm_cmd) > 0 { exec_cmd_status(rm_cmd) }
+    }
+    return 0
+}

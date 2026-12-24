@@ -1,0 +1,2039 @@
+// Self-hosted Kerb v2.0.0 Modular Stage 3 SMT-LIB2 Verifier (native z3 CLI)
+
+import "typecheck.kerb"
+
+// VState arena layout (reset cleanly per verified function):
+// v.ints (len 32768):
+//   0:sym_count, 1:fcell_count, 2:bind_count, 3:scope_depth, 4:obl_count,
+//   5:fresh_cnt, 6:str_id_cnt, 7:check_obl, 8:has_argc, 9:result_sym,
+//   10:lit_count, 11:disp_count, 12:gf_depth, 13:snap_top, 14:mod_count,
+//   15:td_count, 16:gf_total
+//   100..16483:     syms[id*4 + {0:kind, 1:a, 2:b, 3:aux}] (max 4096)
+//   16500..20595:   struct_field_cells[cell*2 + {0:sym_id, 1:next}] (max 2048)
+//   20600..21623:   bind_sym[bi] (max 1024)
+//   21624..22647:   bind_depth[bi] (max 1024)
+//   22650..23673:   obl_line[oi] (max 1024)
+//   23674..24185:   lit_ids[li] (max 512)
+//   24186..24441:   gf_frame[d*2 + {0:start, 1:len}] (max 64)
+//   24500..24755:   unused scratch (256)
+//   24800..32767:   snap_pool (7968)
+// v.strs (len 24576):
+//   0..8191:        sym_str[id*2 + {0:s1, 1:s2}]
+//   8200..8215:     0:decls_path, 1:body_path, 2:run_path, 3:out_path, 4:argc_var, 5:cur_fn
+//   8500..10547:    fcell_name[cell]
+//   10548..11571:   bind_name[bi]
+//   11572..12595:   obl_file[oi]
+//   12596..13619:   obl_desc[oi]
+//   13620..14643:   obl_cond[oi]
+//   14644..15155:   lit_val[li]
+//   15156..16179:   guard_facts[fi] (max 1024)
+//   16200..16455:   mod_names[mi] (max 256)
+//   16456..16711:   disp_smt[di] (max 256)
+//   16712..16967:   disp_name[di] (max 256)
+//   17000..21095:   tensor_dims/slice_id[ti*4 + k] (max 1024)
+
+struct VState {
+    ints Slice<int>
+    strs Slice<str>
+}
+
+fn new_vstate() VState {
+    let vi = slice_zeros_int(32768)
+    let vs = slice_zeros_str(24576)
+    let mut mvi = vi
+    mvi[7] = 1
+    mvi[9] = -1
+    return VState { ints: mvi, strs: vs }
+}
+
+fn vget_int(v VState, idx int) int {
+    if idx >= 0 && idx < v.ints.len { return v.ints[idx] }
+    return 0
+}
+
+fn vset_int(v VState, idx int, val int) int {
+    let mut mv = v
+    if idx >= 0 && idx < mv.ints.len { mv.ints[idx] = val }
+    return 0
+}
+
+fn vget_str(v VState, idx int) str {
+    if idx >= 0 && idx < v.strs.len { return v.strs[idx] }
+    return ""
+}
+
+fn vset_str(v VState, idx int, val str) int {
+    let mut mv = v
+    if idx >= 0 && idx < mv.strs.len { mv.strs[idx] = val }
+    return 0
+}
+
+fn append_file_line(path str, line str) int {
+    if str_len(path) == 0 { return 0 }
+    let r = fs_append(path, safe_cat(line, "\n"))
+    match r {
+        ok(b) => { return 0 }
+        err(e) => { return 1 }
+    }
+}
+
+fn write_file_str(path str, content str) int {
+    if str_len(path) == 0 { return 0 }
+    let r = fs_write(path, content)
+    match r {
+        ok(b) => { return 0 }
+        err(e) => { return 1 }
+    }
+}
+
+fn emit_decl(v VState, s str) int {
+    return append_file_line(vget_str(v, 8200), s)
+}
+
+fn emit_body(v VState, s str) int {
+    return append_file_line(vget_str(v, 8201), s)
+}
+
+fn emit_fact(v VState, cond str) int {
+    emit_body(v, safe_cat3("(assert ", cond, ")"))
+    let d = vget_int(v, 12)
+    if d > 0 && d <= 64 {
+        let tot = vget_int(v, 16)
+        if tot >= 0 && tot < 1024 {
+            vset_str(v, 15156 + tot, cond)
+            vset_int(v, 16, tot + 1)
+            let fl = vget_int(v, 24186 + (d - 1) * 2 + 1)
+            if fl >= 0 && fl < 1024 { vset_int(v, 24186 + (d - 1) * 2 + 1, fl + 1) }
+        }
+    }
+    return 0
+}
+
+fn push_gf(v VState) int {
+    let d = vget_int(v, 12)
+    if d >= 0 && d < 64 {
+        vset_int(v, 24186 + d * 2, vget_int(v, 16))
+        vset_int(v, 24186 + d * 2 + 1, 0)
+        vset_int(v, 12, d + 1)
+    }
+    return 0
+}
+
+fn pop_gf_imply(v VState, branch_cond str, do_imply bool) int {
+    let d = vget_int(v, 12)
+    if d <= 0 || d > 64 { return 0 }
+    let nd = d - 1
+    let start = vget_int(v, 24186 + nd * 2)
+    let cnt = vget_int(v, 24186 + nd * 2 + 1)
+    vset_int(v, 12, nd)
+    vset_int(v, 16, start)
+    if !do_imply || cnt <= 0 || start < 0 || start >= 1024 { return 0 }
+    let mut conj = ""
+    if cnt == 1 {
+        conj = vget_str(v, 15156 + start)
+    } else {
+        conj = "(and"
+        let mut i = 0
+        while i < cnt && i < 256 && start + i < 1024
+            invariant i >= 0
+            decreases cnt - i
+        {
+            conj = safe_cat3(conj, " ", vget_str(v, 15156 + start + i))
+            i = i + 1
+        }
+        conj = safe_cat(conj, ")")
+    }
+    return emit_fact(v, safe_cat4("(=> ", branch_cond, " ", safe_cat(conj, ")")))
+}
+
+fn next_fresh_id(v VState) int {
+    let cur = vget_int(v, 5)
+    let mut n = 1
+    if cur >= 0 && cur < 10000000 { n = cur + 1 }
+    vset_int(v, 5, n)
+    return n
+}
+
+fn next_str_id(v VState, prefix str) str {
+    let cur = vget_int(v, 6)
+    let mut n = 1
+    if cur >= 0 && cur < 10000000 { n = cur + 1 }
+    vset_int(v, 6, n)
+    let name = safe_cat4("kv_sid_", prefix, "_", int_to_str(n))
+    emit_decl(v, safe_cat3("(declare-const ", name, " Int)"))
+    return name
+}
+
+fn literal_str_id(v VState, val str) str {
+    let cnt = vget_int(v, 10)
+    let mut i = 0
+    while i < cnt && i < 512
+        invariant i >= 0
+        decreases cnt - i
+    {
+        if vget_str(v, 14644 + i) == val {
+            return int_to_str(1000000 + i)
+        }
+        i = i + 1
+    }
+    if cnt >= 0 && cnt < 512 {
+        vset_str(v, 14644 + cnt, val)
+        vset_int(v, 10, cnt + 1)
+        return int_to_str(1000000 + cnt)
+    }
+    let fid = next_fresh_id(v)
+    if fid >= 0 && fid < 10000000 { return int_to_str(2000000 + fid) }
+    return "2000000"
+}
+
+fn reg_display(v VState, smt str, disp str) int {
+    let cnt = vget_int(v, 11)
+    let mut i = 0
+    while i < cnt && i < 256
+        invariant i >= 0
+        decreases cnt - i
+    {
+        if vget_str(v, 16456 + i) == smt { return 0 }
+        i = i + 1
+    }
+    if cnt >= 0 && cnt < 256 {
+        vset_str(v, 16456 + cnt, smt)
+        vset_str(v, 16712 + cnt, disp)
+        vset_int(v, 11, cnt + 1)
+    }
+    return 0
+}
+
+fn queue_obligation(v VState, cond_safe str, file str, line int, desc str) int {
+    if vget_int(v, 7) == 0 { return 0 }
+    let oi = vget_int(v, 4)
+    if oi < 0 || oi >= 1024 { return 0 }
+    vset_int(v, 22650 + oi, line)
+    vset_str(v, 11572 + oi, file)
+    vset_str(v, 12596 + oi, desc)
+    vset_str(v, 13620 + oi, cond_safe)
+    vset_int(v, 4, oi + 1)
+    emit_body(v, safe_cat3("(echo \"OBL_", int_to_str(oi), "\")"))
+    emit_body(v, "(push 1)")
+    emit_body(v, safe_cat3("(assert (not ", cond_safe, "))"))
+    emit_body(v, "(check-sat)")
+    emit_body(v, "(pop 1)")
+    return 0
+}
+
+fn get_argc_var(v VState) str {
+    if vget_int(v, 8) == 0 {
+        let name = safe_cat("kv_argc_", int_to_str(next_fresh_id(v)))
+        emit_decl(v, safe_cat3("(declare-const ", name, " Int)"))
+        emit_fact(v, safe_cat4("(and (>= ", name, " KMIN) (<= ", safe_cat(name, " KMAX))")))
+        emit_fact(v, safe_cat3("(>= ", name, " 0)"))
+        reg_display(v, name, "arg_count()")
+        vset_str(v, 8204, name)
+        vset_int(v, 8, 1)
+    }
+    return vget_str(v, 8204)
+}
+
+fn decl_fresh_int(v VState, hint str) str {
+    let n = next_fresh_id(v)
+    let name = safe_cat4("kv_", hint, "_", int_to_str(n))
+    emit_decl(v, safe_cat3("(declare-const ", name, " Int)"))
+    emit_fact(v, safe_cat4("(and (>= ", name, " KMIN) (<= ", safe_cat(name, " KMAX))")))
+    return name
+}
+
+fn decl_fresh_const(v VState, hint str, sort_s str) str {
+    let n = next_fresh_id(v)
+    let name = safe_cat4("kv_", hint, "_", int_to_str(n))
+    emit_decl(v, safe_cat4("(declare-const ", name, " ", safe_cat(sort_s, ")")))
+    return name
+}
+
+// Sym accessors
+
+fn sym_kind(v VState, id int) int {
+    if id >= 0 && id < 4096 { return vget_int(v, 100 + id * 4) }
+    return 0
+}
+
+fn sym_a(v VState, id int) int {
+    if id >= 0 && id < 4096 { return vget_int(v, 100 + id * 4 + 1) }
+    return 0
+}
+
+fn sym_b(v VState, id int) int {
+    if id >= 0 && id < 4096 { return vget_int(v, 100 + id * 4 + 2) }
+    return -1
+}
+
+fn sym_aux(v VState, id int) int {
+    if id >= 0 && id < 4096 { return vget_int(v, 100 + id * 4 + 3) }
+    return -1
+}
+
+fn sym_s1(v VState, id int) str {
+    if id >= 0 && id < 4096 { return vget_str(v, id * 2) }
+    return ""
+}
+
+fn sym_s2(v VState, id int) str {
+    if id >= 0 && id < 4096 { return vget_str(v, id * 2 + 1) }
+    return ""
+}
+
+fn new_sym(v VState, kind int, a int, b int, aux int, s1 str, s2 str) int {
+    let id = vget_int(v, 0)
+    if id < 0 || id >= 4096 { return 0 }
+    let base = 100 + id * 4
+    vset_int(v, base, kind)
+    vset_int(v, base + 1, a)
+    vset_int(v, base + 2, b)
+    vset_int(v, base + 3, aux)
+    vset_str(v, id * 2, s1)
+    vset_str(v, id * 2 + 1, s2)
+    vset_int(v, 0, id + 1)
+    return id
+}
+
+fn new_td_slot(v VState) int {
+    let ti = vget_int(v, 15)
+    if ti >= 0 && ti < 1024 {
+        vset_int(v, 15, ti + 1)
+        return ti
+    }
+    return 0
+}
+
+fn td_get(v VState, ti int, k int) str {
+    if ti >= 0 && ti < 1024 && k >= 0 && k < 4 {
+        return vget_str(v, 17000 + ti * 4 + k)
+    }
+    return "0"
+}
+
+fn td_set(v VState, ti int, k int, s str) int {
+    if ti >= 0 && ti < 1024 && k >= 0 && k < 4 {
+        vset_str(v, 17000 + ti * 4 + k, s)
+    }
+    return 0
+}
+
+fn fcell_push(v VState, fname str, fsym int, nxt int) int {
+    let cell = vget_int(v, 1)
+    if cell < 0 || cell >= 2048 { return -1 }
+    vset_int(v, 16500 + cell * 2, fsym)
+    vset_int(v, 16500 + cell * 2 + 1, nxt)
+    vset_str(v, 8500 + cell, fname)
+    vset_int(v, 1, cell + 1)
+    return cell
+}
+
+fn sym_struct_get(v VState, ssym int, fname str) int {
+    let mut cell = sym_b(v, ssym)
+    let mut steps = 0
+    while cell >= 0 && cell < 2048 && steps < 128
+        invariant steps >= 0 && steps <= 128
+        decreases 128 - steps
+    {
+        if vget_str(v, 8500 + cell) == fname {
+            return vget_int(v, 16500 + cell * 2)
+        }
+        cell = vget_int(v, 16500 + cell * 2 + 1)
+        steps = steps + 1
+    }
+    return 0
+}
+
+fn sym_struct_with(v VState, ssym int, fname str, val_sym int) int {
+    let st_ty = sym_a(v, ssym)
+    let mut new_head = -1
+    let mut tail = -1
+    let mut cell = sym_b(v, ssym)
+    let mut steps = 0
+    while cell >= 0 && cell < 2048 && steps < 128
+        invariant steps >= 0 && steps <= 128
+        decreases 128 - steps
+    {
+        let fn_name = vget_str(v, 8500 + cell)
+        let mut fs = vget_int(v, 16500 + cell * 2)
+        if fn_name == fname { fs = val_sym }
+        let nc = fcell_push(v, fn_name, fs, -1)
+        if new_head < 0 { new_head = nc } else {
+            if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+        }
+        tail = nc
+        cell = vget_int(v, 16500 + cell * 2 + 1)
+        steps = steps + 1
+    }
+    return new_sym(v, 8, st_ty, new_head, -1, "", "")
+}
+
+// Fresh symbolic values, ITE, and expr_to_str
+
+fn float_to_smt(s str) str {
+    let n = str_len(s)
+    if n == 0 { return "0.0" }
+    let mut i = 0
+    let mut has_dot = false
+    let mut e_pos = -1
+    while i < n
+        invariant i >= 0 && i <= n && e_pos >= -1 && e_pos < n
+        decreases n - i
+    {
+        let ch = str_byte_at(s, i)
+        if ch == 46 { has_dot = true }
+        if (ch == 101 || ch == 69) && e_pos < 0 { e_pos = i }
+        i = i + 1
+    }
+    if e_pos >= 0 && e_pos < n {
+        let mant = str_slice(s, 0, e_pos)
+        let mut neg_exp = false
+        let mut p = e_pos + 1
+        if p < n {
+            let sgn = str_byte_at(s, p)
+            if sgn == 45 { neg_exp = true p = p + 1 } else { if sgn == 43 { p = p + 1 } }
+        }
+        let mut ev = 0
+        while p < n
+            invariant p >= e_pos && p <= n && ev >= 0
+            decreases n - p
+        {
+            let d = str_byte_at(s, p) - 48
+            if d >= 0 && d <= 9 && ev < 100 { ev = ev * 10 + d }
+            p = p + 1
+        }
+        let mut pow10 = "1"
+        let mut k = 0
+        while k < ev && k < 30
+            invariant k >= 0 && k <= ev
+            decreases ev - k
+        {
+            pow10 = safe_cat(pow10, "0")
+            k = k + 1
+        }
+        let mut mnorm = mant
+        let mut mhas = false
+        let mut mi = 0
+        let ml = str_len(mnorm)
+        while mi < ml
+            invariant mi >= 0 && mi <= ml
+            decreases ml - mi
+        {
+            if str_byte_at(mnorm, mi) == 46 { mhas = true }
+            mi = mi + 1
+        }
+        if !mhas { mnorm = safe_cat(mnorm, ".0") }
+        let p_real = safe_cat(pow10, ".0")
+        if neg_exp { return safe_cat4("(/ ", mnorm, " ", safe_cat(p_real, ")")) }
+        return safe_cat4("(* ", mnorm, " ", safe_cat(p_real, ")"))
+    }
+    if !has_dot { return safe_cat(s, ".0") }
+    return s
+}
+
+fn expr_to_str_sub(c Compiler, e int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    return expr_to_str(c, e, depth)
+}
+
+fn expr_to_str(c Compiler, e int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    if e < 0 || depth >= 64 { return "..." }
+    let k = node_kind(c, e)
+    if k == 130 || k == 131 { return node_s(c, e) }
+    if k == 132 {
+        if node_a(c, e) != 0 { return "true" }
+        return "false"
+    }
+    if k == 133 { return safe_cat3("\"", node_s(c, e), "\"") }
+    if k == 134 { return node_s(c, e) }
+    if k == 135 { return safe_cat(node_s(c, e), expr_to_str_sub(c, node_a(c, e), depth + 1)) }
+    if k == 136 {
+        return safe_cat4(expr_to_str_sub(c, node_a(c, e), depth + 1), " ", node_s(c, e), safe_cat(" ", expr_to_str_sub(c, node_b(c, e), depth + 1)))
+    }
+    if k == 137 {
+        return safe_cat3(expr_to_str_sub(c, node_a(c, e), depth + 1), ".", node_s(c, e))
+    }
+    if k == 138 {
+        return safe_cat4(expr_to_str_sub(c, node_a(c, e), depth + 1), "[", expr_to_str_sub(c, node_b(c, e), depth + 1), "]")
+    }
+    if k == 139 {
+        let mut out = safe_cat(node_s(c, e), "(")
+        let mut ac = node_a(c, e)
+        let mut first = true
+        let mut steps = 0
+        while ac >= 0 && steps < 16
+            invariant steps >= 0 && steps <= 16
+            decreases 16 - steps
+        {
+            if !first { out = safe_cat(out, ", ") }
+            out = safe_cat(out, expr_to_str_sub(c, ls_val(c, ac), depth + 1))
+            first = false
+            ac = ls_next(c, ac)
+            steps = steps + 1
+        }
+        return safe_cat(out, ")")
+    }
+    if k == 140 { return safe_cat(node_s(c, e), " { ... }") }
+    return "..."
+}
+
+fn fresh_sym_sub(c Compiler, v VState, ty_id int, prefix str, reg bool, disp str, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    return fresh_sym_rec(c, v, ty_id, prefix, reg, disp, depth)
+}
+
+fn fresh_sym_rec(c Compiler, v VState, ty_id int, prefix str, reg bool, disp str, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    let k = ty_kind(c, ty_id)
+    if k == 1 {
+        let iv = decl_fresh_int(v, prefix)
+        if reg { reg_display(v, iv, disp) }
+        return new_sym(v, 1, 0, -1, -1, iv, "")
+    }
+    if k == 2 {
+        let rv = decl_fresh_const(v, prefix, "Real")
+        if reg { reg_display(v, rv, disp) }
+        return new_sym(v, 3, 0, -1, -1, rv, "")
+    }
+    if k == 3 {
+        let bv = decl_fresh_const(v, prefix, "Bool")
+        if reg { reg_display(v, bv, disp) }
+        return new_sym(v, 2, 0, -1, -1, bv, "")
+    }
+    if k == 4 {
+        let lv = decl_fresh_int(v, safe_cat(prefix, "_len"))
+        emit_fact(v, safe_cat3("(>= ", lv, " 0)"))
+        if reg { reg_display(v, lv, safe_cat(disp, ".length")) }
+        return new_sym(v, 4, 0, -1, -1, lv, next_str_id(v, prefix))
+    }
+    if k == 5 {
+        let sz = decl_fresh_int(v, safe_cat(prefix, "_wsize"))
+        emit_fact(v, safe_cat3("(>= ", sz, " 0)"))
+        if reg { reg_display(v, sz, safe_cat(disp, ".size")) }
+        return new_sym(v, 5, 0, -1, -1, sz, "")
+    }
+    if k == 9 {
+        let rank = ty_a(c, ty_id)
+        let ti = new_td_slot(v)
+        let mut i = 0
+        while i < rank && i < 4
+            invariant i >= 0 && i <= 4
+            decreases 4 - i
+        {
+            let mut label = safe_cat("dim", int_to_str(i))
+            if rank == 2 {
+                if i == 0 { label = "rows" } else { label = "cols" }
+            }
+            let dv = decl_fresh_int(v, safe_cat3(prefix, "_", label))
+            emit_fact(v, safe_cat3("(> ", dv, " 0)"))
+            if reg { reg_display(v, dv, safe_cat3(disp, ".", label)) }
+            td_set(v, ti, i, dv)
+            i = i + 1
+        }
+        return new_sym(v, 6, rank, ti, -1, "", "")
+    }
+    if k == 6 {
+        let elem_ty = ty_a(c, ty_id)
+        let lv = decl_fresh_int(v, safe_cat(prefix, "_slen"))
+        emit_fact(v, safe_cat3("(>= ", lv, " 0)"))
+        if reg { reg_display(v, lv, safe_cat(disp, ".len")) }
+        let mut sort_s = "Int"
+        if elem_ty == 2 { sort_s = "Real" }
+        if elem_ty == 3 { sort_s = "Bool" }
+        let arr = decl_fresh_const(v, safe_cat(prefix, "_arr"), safe_cat3("(Array Int ", sort_s, ")"))
+        let ti = new_td_slot(v)
+        if elem_ty == 4 {
+            let id_arr = decl_fresh_const(v, safe_cat(prefix, "_ids"), "(Array Int Int)")
+            td_set(v, ti, 0, id_arr)
+        }
+        return new_sym(v, 7, elem_ty, ti, -1, lv, arr)
+    }
+    if k == 8 && depth < 16 {
+        let si = ty_a(c, ty_id)
+        let sd = st_ast(c, si)
+        let mut head = -1
+        let mut tail = -1
+        let mut fcell = node_a(c, sd)
+        let mut steps = 0
+        while fcell >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fd = ls_val(c, fcell)
+            let fn_name = node_s(c, fd)
+            let fty = nd_ty(c, fd)
+            let fs = fresh_sym_sub(c, v, fty, safe_cat3(prefix, "_", fn_name), reg, safe_cat3(disp, ".", fn_name), depth + 1)
+            let nc = fcell_push(v, fn_name, fs, -1)
+            if head < 0 { head = nc } else {
+                if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+            }
+            tail = nc
+            fcell = ls_next(c, fcell)
+            steps = steps + 1
+        }
+        return new_sym(v, 8, ty_id, head, -1, "", "")
+    }
+    if k == 7 && depth < 16 {
+        let ok_s = fresh_sym_sub(c, v, ty_a(c, ty_id), safe_cat(prefix, "_ok"), reg, safe_cat(disp, ".ok"), depth + 1)
+        let er_s = fresh_sym_sub(c, v, 4, safe_cat(prefix, "_err"), false, "", depth + 1)
+        return new_sym(v, 9, ok_s, er_s, -1, "", "")
+    }
+    return 0
+}
+
+fn fresh_sym_like_sub(c Compiler, v VState, sym int, prefix str, reg bool, disp str, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    return fresh_sym_like(c, v, sym, prefix, reg, disp, depth)
+}
+
+fn fresh_sym_like(c Compiler, v VState, sym int, prefix str, reg bool, disp str, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    let sk = sym_kind(v, sym)
+    if sk == 1 { return fresh_sym_rec(c, v, 1, prefix, reg, disp, depth) }
+    if sk == 2 { return fresh_sym_rec(c, v, 3, prefix, reg, disp, depth) }
+    if sk == 3 { return fresh_sym_rec(c, v, 2, prefix, reg, disp, depth) }
+    if sk == 4 { return fresh_sym_rec(c, v, 4, prefix, reg, disp, depth) }
+    if sk == 5 { return fresh_sym_rec(c, v, 5, prefix, reg, disp, depth) }
+    if sk == 6 {
+        let rank = sym_a(v, sym)
+        let ti = new_td_slot(v)
+        let mut i = 0
+        while i < rank && i < 4
+            invariant i >= 0 && i <= 4
+            decreases 4 - i
+        {
+            let mut label = safe_cat("dim", int_to_str(i))
+            if rank == 2 {
+                if i == 0 { label = "rows" } else { label = "cols" }
+            }
+            let dv = decl_fresh_int(v, safe_cat3(prefix, "_", label))
+            emit_fact(v, safe_cat3("(> ", dv, " 0)"))
+            if reg { reg_display(v, dv, safe_cat3(disp, ".", label)) }
+            td_set(v, ti, i, dv)
+            i = i + 1
+        }
+        return new_sym(v, 6, rank, ti, -1, "", "")
+    }
+    if sk == 7 {
+        let et = sym_a(v, sym)
+        if et >= 1 && et <= 4 {
+            return fresh_sym_rec(c, v, 5 + et, prefix, reg, disp, depth)
+        }
+        return 0
+    }
+    if sk == 8 && depth < 16 {
+        let mut head = -1
+        let mut tail = -1
+        let mut cell = sym_b(v, sym)
+        let mut steps = 0
+        while cell >= 0 && cell < 2048 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fn_name = vget_str(v, 8500 + cell)
+            let fs = fresh_sym_like_sub(c, v, vget_int(v, 16500 + cell * 2), safe_cat3(prefix, "_", fn_name), reg, safe_cat3(disp, ".", fn_name), depth + 1)
+            let nc = fcell_push(v, fn_name, fs, -1)
+            if head < 0 { head = nc } else {
+                if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+            }
+            tail = nc
+            cell = vget_int(v, 16500 + cell * 2 + 1)
+            steps = steps + 1
+        }
+        return new_sym(v, 8, sym_a(v, sym), head, -1, "", "")
+    }
+    if sk == 9 && depth < 16 {
+        let oks = fresh_sym_like_sub(c, v, sym_a(v, sym), safe_cat(prefix, "_ok"), reg, safe_cat(disp, ".ok"), depth + 1)
+        let ers = fresh_sym_like_sub(c, v, sym_b(v, sym), safe_cat(prefix, "_err"), false, "", depth + 1)
+        return new_sym(v, 9, oks, ers, -1, "", "")
+    }
+    return 0
+}
+
+fn bind_ite_expr(v VState, sort_s str, cond str, tv str, ev str) str {
+    if tv == ev { return tv }
+    let nm = decl_fresh_const(v, "ite", sort_s)
+    emit_decl(v, safe_cat4("(assert (= ", nm, " (ite ", safe_cat4(cond, " ", tv, safe_cat3(" ", ev, ")))"))))
+    return nm
+}
+
+fn ite_sym_sub(v VState, cond str, ts int, es int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    return ite_sym(v, cond, ts, es, depth)
+}
+
+fn ite_sym(v VState, cond str, ts int, es int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    if ts == es { return ts }
+    let sk = sym_kind(v, ts)
+    if sk == 1 { return new_sym(v, 1, 0, -1, -1, bind_ite_expr(v, "Int", cond, sym_s1(v, ts), sym_s1(v, es)), "") }
+    if sk == 2 { return new_sym(v, 2, 0, -1, -1, bind_ite_expr(v, "Bool", cond, sym_s1(v, ts), sym_s1(v, es)), "") }
+    if sk == 3 { return new_sym(v, 3, 0, -1, -1, bind_ite_expr(v, "Real", cond, sym_s1(v, ts), sym_s1(v, es)), "") }
+    if sk == 4 {
+        let lv = bind_ite_expr(v, "Int", cond, sym_s1(v, ts), sym_s1(v, es))
+        let iv = bind_ite_expr(v, "Int", cond, sym_s2(v, ts), sym_s2(v, es))
+        return new_sym(v, 4, 0, -1, -1, lv, iv)
+    }
+    if sk == 5 { return new_sym(v, 5, 0, -1, -1, bind_ite_expr(v, "Int", cond, sym_s1(v, ts), sym_s1(v, es)), "") }
+    if sk == 6 {
+        let rank = sym_a(v, ts)
+        let ti = new_td_slot(v)
+        let t_td = sym_b(v, ts)
+        let e_td = sym_b(v, es)
+        let mut i = 0
+        while i < rank && i < 4
+            invariant i >= 0 && i <= 4
+            decreases 4 - i
+        {
+            td_set(v, ti, i, bind_ite_expr(v, "Int", cond, td_get(v, t_td, i), td_get(v, e_td, i)))
+            i = i + 1
+        }
+        return new_sym(v, 6, rank, ti, -1, "", "")
+    }
+    if sk == 7 {
+        let elem_ty = sym_a(v, ts)
+        let mut sort_s = "Int"
+        if elem_ty == 2 { sort_s = "Real" }
+        if elem_ty == 3 { sort_s = "Bool" }
+        let arr_sort = safe_cat3("(Array Int ", sort_s, ")")
+        let lv = bind_ite_expr(v, "Int", cond, sym_s1(v, ts), sym_s1(v, es))
+        let av = bind_ite_expr(v, arr_sort, cond, sym_s2(v, ts), sym_s2(v, es))
+        let ti = new_td_slot(v)
+        if elem_ty == 4 {
+            td_set(v, ti, 0, bind_ite_expr(v, "(Array Int Int)", cond, td_get(v, sym_b(v, ts), 0), td_get(v, sym_b(v, es), 0)))
+        }
+        return new_sym(v, 7, elem_ty, ti, -1, lv, av)
+    }
+    if sk == 8 && depth < 16 {
+        let mut head = -1
+        let mut tail = -1
+        let mut tc = sym_b(v, ts)
+        let mut ec = sym_b(v, es)
+        let mut steps = 0
+        while tc >= 0 && ec >= 0 && tc < 2048 && ec < 2048 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fn_name = vget_str(v, 8500 + tc)
+            let merged = ite_sym_sub(v, cond, vget_int(v, 16500 + tc * 2), vget_int(v, 16500 + ec * 2), depth + 1)
+            let nc = fcell_push(v, fn_name, merged, -1)
+            if head < 0 { head = nc } else {
+                if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+            }
+            tail = nc
+            tc = vget_int(v, 16500 + tc * 2 + 1)
+            ec = vget_int(v, 16500 + ec * 2 + 1)
+            steps = steps + 1
+        }
+        return new_sym(v, 8, sym_a(v, ts), head, -1, "", "")
+    }
+    if sk == 9 && depth < 16 {
+        let okm = ite_sym_sub(v, cond, sym_a(v, ts), sym_a(v, es), depth + 1)
+        let erm = ite_sym_sub(v, cond, sym_b(v, ts), sym_b(v, es), depth + 1)
+        return new_sym(v, 9, okm, erm, -1, "", "")
+    }
+    return ts
+}
+
+// Verifier scope & snapshots
+
+fn venv_push(v VState) int {
+    let d = vget_int(v, 3)
+    if d >= 0 && d < 1024 { vset_int(v, 3, d + 1) }
+    return 0
+}
+
+fn venv_pop(v VState) int {
+    let d = vget_int(v, 3)
+    let mut bc = vget_int(v, 2)
+    if bc < 0 || bc > 1024 { return 0 }
+    while bc > 0 && bc <= 1024
+        invariant bc >= 0 && bc <= 1024
+        decreases bc
+    {
+        if vget_int(v, 21624 + bc - 1) < d {
+            vset_int(v, 2, bc)
+            if d > 0 { vset_int(v, 3, d - 1) }
+            return 0
+        }
+        bc = bc - 1
+    }
+    vset_int(v, 2, 0)
+    if d > 0 { vset_int(v, 3, d - 1) }
+    return 0
+}
+
+fn venv_put(v VState, name str, sym_id int) int {
+    let d = vget_int(v, 3)
+    let bc = vget_int(v, 2)
+    if bc < 0 || bc > 1024 { return 0 }
+    let mut i = bc - 1
+    while i >= 0 && i < 1024
+        invariant i >= -1 && i < 1024
+        decreases i + 1
+    {
+        if vget_int(v, 21624 + i) < d {
+            i = 0
+        } else {
+            if vget_str(v, 10548 + i) == name {
+                vset_int(v, 20600 + i, sym_id)
+                return 0
+            }
+        }
+        i = i - 1
+    }
+    if bc >= 0 && bc < 1024 {
+        vset_int(v, 20600 + bc, sym_id)
+        vset_int(v, 21624 + bc, d)
+        vset_str(v, 10548 + bc, name)
+        vset_int(v, 2, bc + 1)
+    }
+    return 0
+}
+
+fn venv_assign(v VState, name str, sym_id int) int {
+    let bc = vget_int(v, 2)
+    if bc <= 0 || bc > 1024 { return 0 }
+    let mut i = bc - 1
+    while i >= 0 && i < 1024
+        invariant i >= -1 && i < 1024
+        decreases i + 1
+    {
+        if vget_str(v, 10548 + i) == name {
+            vset_int(v, 20600 + i, sym_id)
+            return 0
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+fn venv_lookup(v VState, name str) int {
+    let bc = vget_int(v, 2)
+    if bc <= 0 || bc > 1024 { return -1 }
+    let mut i = bc - 1
+    while i >= 0 && i < 1024
+        invariant i >= -1 && i < 1024
+        decreases i + 1
+    {
+        if vget_str(v, 10548 + i) == name { return vget_int(v, 20600 + i) }
+        i = i - 1
+    }
+    return -1
+}
+
+fn venv_base_lookup(v VState, name str) int {
+    let bc = vget_int(v, 2)
+    let mut i = 0
+    while i < bc && i < 1024
+        invariant i >= 0
+        decreases bc - i
+    {
+        if vget_int(v, 21624 + i) == 0 && vget_str(v, 10548 + i) == name {
+            return vget_int(v, 20600 + i)
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn vsnap_take(v VState) int {
+    let bc = vget_int(v, 2)
+    let top = vget_int(v, 13)
+    if top < 0 || top > 7967 || bc < 0 || bc > 1024 || top + 1 + bc > 7968 { return -1 }
+    vset_int(v, 24800 + top, bc)
+    let mut i = 0
+    while i < bc && i < 1024
+        invariant i >= 0
+        decreases bc - i
+    {
+        vset_int(v, 24800 + top + 1 + i, vget_int(v, 20600 + i))
+        i = i + 1
+    }
+    vset_int(v, 13, top + 1 + bc)
+    return top
+}
+
+fn vsnap_restore(v VState, snap int) int {
+    if snap < 0 || snap >= 7968 { return 0 }
+    let bc = vget_int(v, 24800 + snap)
+    if bc < 0 || bc > 1024 { return 0 }
+    vset_int(v, 2, bc)
+    let mut i = 0
+    while i < bc && i < 1024 && snap + 1 + i < 7968
+        invariant i >= 0
+        decreases bc - i
+    {
+        vset_int(v, 20600 + i, vget_int(v, 24800 + snap + 1 + i))
+        i = i + 1
+    }
+    return 0
+}
+
+fn vsnap_merge(v VState, cond str, snap_l int, snap_r int) int {
+    if snap_l < 0 || snap_r < 0 || snap_l >= 7968 || snap_r >= 7968 { return 0 }
+    let bc_l = vget_int(v, 24800 + snap_l)
+    let bc_r = vget_int(v, 24800 + snap_r)
+    let mut bc = bc_l
+    if bc_r < bc { bc = bc_r }
+    if bc < 0 || bc > 1024 { return 0 }
+    vset_int(v, 2, bc)
+    let mut i = 0
+    while i < bc && i < 1024 && snap_l + 1 + i < 7968 && snap_r + 1 + i < 7968
+        invariant i >= 0
+        decreases bc - i
+    {
+        let ts = vget_int(v, 24800 + snap_l + 1 + i)
+        let es = vget_int(v, 24800 + snap_r + 1 + i)
+        vset_int(v, 20600 + i, ite_sym(v, cond, ts, es, 0))
+        i = i + 1
+    }
+    return 0
+}
+
+// Forward-friendly expression & contract evaluation
+
+fn eval_expr(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    if depth >= 128 { return 0 }
+    return eval_expr_inner(c, v, e, depth)
+}
+
+fn eval_expr_sub(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth <= 128
+{
+    return eval_expr(c, v, e, depth)
+}
+
+fn check_overflow_smt(c Compiler, v VState, e int, res str) int {
+    if vget_int(v, 7) == 0 { return 0 }
+    let cond_safe = safe_cat4("(and (>= ", res, " KMIN) (<= ", safe_cat(res, " KMAX))"))
+    return queue_obligation(v, cond_safe, node_file(c, e), node_line(c, e), safe_cat("int64 overflow in ", expr_to_str(c, e, 0)))
+}
+
+fn eval_unary(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let opd = eval_expr_sub(c, v, node_a(c, e), depth + 1)
+    let op = node_s(c, e)
+    if op == "!" {
+        return new_sym(v, 2, 0, -1, -1, safe_cat3("(not ", sym_s1(v, opd), ")"), "")
+    }
+    if sym_kind(v, opd) == 1 {
+        let r = safe_cat3("(- ", sym_s1(v, opd), ")")
+        check_overflow_smt(c, v, e, r)
+        return new_sym(v, 1, 0, -1, -1, r, "")
+    }
+    return new_sym(v, 3, 0, -1, -1, safe_cat3("(- ", sym_s1(v, opd), ")"), "")
+}
+
+fn eval_binary(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let op = node_s(c, e)
+    if op == "&&" || op == "||" {
+        let ls = eval_expr_sub(c, v, node_a(c, e), depth + 1)
+        let lv = sym_s1(v, ls)
+        let mut guard = lv
+        if op == "||" { guard = safe_cat3("(not ", lv, ")") }
+        emit_body(v, "(push 1)")
+        emit_body(v, safe_cat3("(assert ", guard, ")"))
+        push_gf(v)
+        let rs = eval_expr_sub(c, v, node_b(c, e), depth + 1)
+        emit_body(v, "(pop 1)")
+        pop_gf_imply(v, guard, true)
+        let rv = sym_s1(v, rs)
+        if op == "&&" { return new_sym(v, 2, 0, -1, -1, safe_cat4("(and ", lv, " ", safe_cat(rv, ")")), "") }
+        return new_sym(v, 2, 0, -1, -1, safe_cat4("(or ", lv, " ", safe_cat(rv, ")")), "")
+    }
+    let ls = eval_expr_sub(c, v, node_a(c, e), depth + 1)
+    let rs = eval_expr_sub(c, v, node_b(c, e), depth + 1)
+    let lk = sym_kind(v, ls)
+    if op == "==" || op == "!=" {
+        let mut eq = ""
+        if lk == 4 {
+            let rhs_eq = safe_cat4(sym_s1(v, rs), ") (= ", sym_s2(v, ls), safe_cat3(" ", sym_s2(v, rs), "))"))
+            eq = safe_cat4("(and (= ", sym_s1(v, ls), " ", rhs_eq)
+        } else {
+            eq = safe_cat4("(= ", sym_s1(v, ls), " ", safe_cat(sym_s1(v, rs), ")"))
+        }
+        if op == "!=" { eq = safe_cat3("(not ", eq, ")") }
+        return new_sym(v, 2, 0, -1, -1, eq, "")
+    }
+    let lv = sym_s1(v, ls)
+    let rv = sym_s1(v, rs)
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        return new_sym(v, 2, 0, -1, -1, safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")")), "")
+    }
+    if lk == 3 {
+        return new_sym(v, 3, 0, -1, -1, safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")")), "")
+    }
+    if op == "+" || op == "-" || op == "*" {
+        let res = safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")"))
+        check_overflow_smt(c, v, e, res)
+        return new_sym(v, 1, 0, -1, -1, res, "")
+    }
+    if op == "/" {
+        if vget_int(v, 7) != 0 {
+            queue_obligation(v, safe_cat3("(not (= ", rv, " 0))"), node_file(c, e), node_line(c, e), safe_cat("division by zero in ", expr_to_str(c, e, 0)))
+        }
+        let q = safe_cat4("(kerb_tdiv ", lv, " ", safe_cat(rv, ")"))
+        if vget_int(v, 7) != 0 {
+            let no_min_ovf = safe_cat4("(not (and (= ", lv, " KMIN) (= ", safe_cat(rv, " (- 1))))"))
+            let ok_s = safe_cat4("(and (>= ", q, " KMIN) (<= ", safe_cat4(q, " KMAX) ", no_min_ovf, ")"))
+            queue_obligation(v, ok_s, node_file(c, e), node_line(c, e), safe_cat("int64 overflow in ", expr_to_str(c, e, 0)))
+        }
+        return new_sym(v, 1, 0, -1, -1, q, "")
+    }
+    // '%'
+    if vget_int(v, 7) != 0 {
+        queue_obligation(v, safe_cat3("(not (= ", rv, " 0))"), node_file(c, e), node_line(c, e), safe_cat("division by zero in ", expr_to_str(c, e, 0)))
+        let no_min_ovf = safe_cat4("(not (and (= ", lv, " KMIN) (= ", safe_cat(rv, " (- 1))))"))
+        queue_obligation(v, no_min_ovf, node_file(c, e), node_line(c, e), safe_cat("int64 overflow in ", expr_to_str(c, e, 0)))
+    }
+    let inner_td = safe_cat4("(kerb_tdiv ", lv, " ", safe_cat(rv, ")"))
+    let rem = safe_cat4("(- ", lv, " (* ", safe_cat4(inner_td, " ", rv, "))"))
+    return new_sym(v, 1, 0, -1, -1, rem, "")
+}
+
+fn eval_field(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let os = eval_expr_sub(c, v, node_a(c, e), depth + 1)
+    let oknd = sym_kind(v, os)
+    let fld = node_s(c, e)
+    if oknd == 6 {
+        let rank = sym_a(v, os)
+        let ti = sym_b(v, os)
+        if fld == "dim0" { return new_sym(v, 1, 0, -1, -1, td_get(v, ti, 0), "") }
+        if fld == "dim1" { return new_sym(v, 1, 0, -1, -1, td_get(v, ti, 1), "") }
+        if fld == "dim2" { return new_sym(v, 1, 0, -1, -1, td_get(v, ti, 2), "") }
+        if fld == "dim3" { return new_sym(v, 1, 0, -1, -1, td_get(v, ti, 3), "") }
+        if fld == "rows" && rank >= 2 { return new_sym(v, 1, 0, -1, -1, td_get(v, ti, rank - 2), "") }
+        if fld == "cols" && rank >= 2 { return new_sym(v, 1, 0, -1, -1, td_get(v, ti, rank - 1), "") }
+    }
+    if oknd == 5 || oknd == 7 {
+        return new_sym(v, 1, 0, -1, -1, sym_s1(v, os), "")
+    }
+    if oknd == 8 {
+        return sym_struct_get(v, os, fld)
+    }
+    return 0
+}
+
+fn translate_contract_conj(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int) str
+    requires arg_syms.len >= 64
+{
+    let outer_obl = vget_int(v, 7)
+    let outer_res = vget_int(v, 9)
+    vset_int(v, 7, 0)
+    vset_int(v, 9, res_sym)
+    venv_push(v)
+    let mut pc = node_a(c, fnd)
+    let mut idx = 0
+    while pc >= 0 && idx < argc && idx < 64
+        invariant idx >= 0 && idx <= 64
+        decreases 64 - idx
+    {
+        let prm = ls_val(c, pc)
+        venv_put(v, node_s(c, prm), arg_syms[idx])
+        pc = ls_next(c, pc)
+        idx = idx + 1
+    }
+    let mut cc = node_c(c, fnd)
+    let mut steps = 0
+    let mut conj = ""
+    let mut cnt = 0
+    while cc >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64 && cnt >= 0 && cnt <= steps
+        decreases 64 - steps
+    {
+        let cl = ls_val(c, cc)
+        if node_s(c, cl) == want_kind {
+            let cs = sym_s1(v, eval_expr_sub(c, v, node_a(c, cl), 0))
+            if cnt == 0 { conj = cs } else { conj = safe_cat4("(and ", conj, " ", safe_cat(cs, ")")) }
+            cnt = cnt + 1
+        }
+        cc = ls_next(c, cc)
+        steps = steps + 1
+    }
+    venv_pop(v)
+    vset_int(v, 9, outer_res)
+    vset_int(v, 7, outer_obl)
+    return conj
+}
+
+fn contract_desc(c Compiler, fnd int, want_kind str) str {
+    let mut out = safe_cat4(node_s(c, fnd), " ", want_kind, " ")
+    let mut cc = node_c(c, fnd)
+    let mut steps = 0
+    let mut first = true
+    while cc >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let cl = ls_val(c, cc)
+        if node_s(c, cl) == want_kind {
+            if !first { out = safe_cat(out, " && ") }
+            out = safe_cat(out, expr_to_str(c, node_a(c, cl), 0))
+            first = false
+        }
+        cc = ls_next(c, cc)
+        steps = steps + 1
+    }
+    return out
+}
+
+fn eval_call_builtin(c Compiler, v VState, e int, fname str, args Slice<int>, argc int) int
+    requires args.len >= 64
+{
+    if fname == "slice_zeros_int" && argc >= 1 {
+        return new_sym(v, 7, 1, new_td_slot(v), -1, sym_s1(v, args[0]), "((as const (Array Int Int)) 0)")
+    }
+    if fname == "slice_zeros_f32" && argc >= 1 {
+        return new_sym(v, 7, 2, new_td_slot(v), -1, sym_s1(v, args[0]), "((as const (Array Int Real)) 0.0)")
+    }
+    if fname == "slice_zeros_bool" && argc >= 1 {
+        return new_sym(v, 7, 3, new_td_slot(v), -1, sym_s1(v, args[0]), "((as const (Array Int Bool)) false)")
+    }
+    if fname == "slice_zeros_str" && argc >= 1 {
+        let ti = new_td_slot(v)
+        td_set(v, ti, 0, safe_cat3("((as const (Array Int Int)) ", literal_str_id(v, ""), ")"))
+        return new_sym(v, 7, 4, ti, -1, sym_s1(v, args[0]), "((as const (Array Int Int)) 0)")
+    }
+    if fname == "str_byte_at" && argc >= 2 {
+        let raw = safe_cat4("(str_byte_at ", sym_s2(v, args[0]), " ", safe_cat(sym_s1(v, args[1]), ")"))
+        let clmp = safe_cat4("(ite (< ", raw, " 0) 0 (ite (> ", safe_cat4(raw, " 255) 255 ", raw, "))"))
+        return new_sym(v, 1, 0, -1, -1, clmp, "")
+    }
+    if fname == "str_slice" && argc >= 3 {
+        let slen = sym_s1(v, args[0])
+        let sid = sym_s2(v, args[0])
+        let stv = sym_s1(v, args[1])
+        let env = sym_s1(v, args[2])
+        let fid = next_str_id(v, "str_slice")
+        let rhs_ss = safe_cat(safe_cat4(env, " ", slen, ")) "), safe_cat4(sid, " ", fid, ")"))
+        let nid = safe_cat4("(ite (and (= ", stv, " 0) (= ", rhs_ss)
+        return new_sym(v, 4, 0, -1, -1, safe_cat4("(- ", env, " ", safe_cat(stv, ")")), nid)
+    }
+    if fname == "str_concat" && argc >= 2 {
+        let tot = safe_cat4("(+ ", sym_s1(v, args[0]), " ", safe_cat(sym_s1(v, args[1]), ")"))
+        check_overflow_smt(c, v, e, tot)
+        return new_sym(v, 4, 0, -1, -1, tot, next_str_id(v, "str_concat"))
+    }
+    if fname == "int_to_str" {
+        let lv = decl_fresh_int(v, "its_len")
+        emit_fact(v, safe_cat4("(and (> ", lv, " 0) (<= ", safe_cat(lv, " 20))")))
+        return new_sym(v, 4, 0, -1, -1, lv, next_str_id(v, "int_to_str"))
+    }
+    if fname == "arg_at" && argc >= 1 {
+        let iv = sym_s1(v, args[0])
+        let raw = safe_cat3("(arg_at_len ", iv, ")")
+        let lv = safe_cat4("(ite (< ", raw, " 0) 0 (ite (> ", safe_cat4(raw, " KMAX) KMAX ", raw, "))"))
+        return new_sym(v, 4, 0, -1, -1, lv, safe_cat3("(arg_at_id ", iv, ")"))
+    }
+    return -1
+}
+
+fn eval_call(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    let fname = node_s(c, e)
+    let args = slice_zeros_int(64)
+    let mut margs = args
+    let mut argc = 0
+    let mut ac = node_a(c, e)
+    while ac >= 0 && argc < 64
+        invariant argc >= 0 && argc <= 64 && margs.len >= 64
+        decreases 64 - argc
+    {
+        margs[argc] = eval_expr_sub(c, v, ls_val(c, ac), depth + 1)
+        argc = argc + 1
+        ac = ls_next(c, ac)
+    }
+    if (fname == "path_safe" || fname == "cmd_allowed") && argc >= 2 {
+        return new_sym(v, 2, 0, -1, -1, safe_cat4(safe_cat("(", fname), " ", sym_s2(v, margs[0]), safe_cat3(" ", sym_s2(v, margs[1]), ")")), "")
+    }
+    if fname == "str_len" && argc >= 1 {
+        return new_sym(v, 1, 0, -1, -1, sym_s1(v, margs[0]), "")
+    }
+    if fname == "arg_count" {
+        return new_sym(v, 1, 0, -1, -1, get_argc_var(v), "")
+    }
+    let fi = find_fn_idx(c, fname)
+    if fi < 0 { return 0 }
+    let fnd = fn_ast(c, fi)
+    let req_c = translate_contract_conj(c, v, fnd, "requires", margs, argc, -1)
+    if str_len(req_c) > 0 && vget_int(v, 7) != 0 {
+        queue_obligation(v, req_c, node_file(c, e), node_line(c, e), contract_desc(c, fnd, "requires"))
+    }
+    let sp = eval_call_builtin(c, v, e, fname, margs, argc)
+    if sp >= 0 { return sp }
+    let res = fresh_sym_rec(c, v, nd_ty(c, fnd), safe_cat(fname, "_res"), false, "", 0)
+    let ens_c = translate_contract_conj(c, v, fnd, "ensures", margs, argc, res)
+    if str_len(ens_c) > 0 { emit_fact(v, ens_c) }
+    return res
+}
+
+fn eval_expr_inner(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth < 128
+{
+    if e < 0 { return 0 }
+    let k = node_kind(c, e)
+    if k == 130 { return new_sym(v, 1, 0, -1, -1, node_s(c, e), "") }
+    if k == 131 { return new_sym(v, 3, 0, -1, -1, float_to_smt(node_s(c, e)), "") }
+    if k == 132 {
+        if node_a(c, e) != 0 { return new_sym(v, 2, 0, -1, -1, "true", "") }
+        return new_sym(v, 2, 0, -1, -1, "false", "")
+    }
+    if k == 133 {
+        let s = node_s(c, e)
+        return new_sym(v, 4, 0, -1, -1, int_to_str(str_len(s)), literal_str_id(v, s))
+    }
+    if k == 134 {
+        let name = node_s(c, e)
+        if name == "result" { return vget_int(v, 9) }
+        return venv_lookup(v, name)
+    }
+    if k == 135 { return eval_unary(c, v, e, depth) }
+    if k == 136 { return eval_binary(c, v, e, depth) }
+    if k == 137 { return eval_field(c, v, e, depth) }
+    if k == 138 {
+        let obj = eval_expr_sub(c, v, node_a(c, e), depth + 1)
+        let idx = eval_expr_sub(c, v, node_b(c, e), depth + 1)
+        let iv = sym_s1(v, idx)
+        let len_s = sym_s1(v, obj)
+        if vget_int(v, 7) != 0 {
+            let ok_s = safe_cat4("(and (>= ", iv, " 0) (< ", safe_cat4(iv, " ", len_s, "))"))
+            queue_obligation(v, ok_s, node_file(c, e), node_line(c, e), safe_cat("slice index out of bounds in ", expr_to_str(c, e, 0)))
+        }
+        let raw = safe_cat4("(select ", sym_s2(v, obj), " ", safe_cat(iv, ")"))
+        let et = sym_a(v, obj)
+        if et == 4 {
+            let cl = safe_cat4("(ite (< ", raw, " 0) 0 (ite (> ", safe_cat4(raw, " KMAX) KMAX ", raw, "))"))
+            let id_sel = safe_cat4("(select ", td_get(v, sym_b(v, obj), 0), " ", safe_cat(iv, ")"))
+            return new_sym(v, 4, 0, -1, -1, cl, id_sel)
+        }
+        if et == 1 {
+            emit_fact(v, safe_cat4("(and (>= ", raw, " KMIN) (<= ", safe_cat(raw, " KMAX))")))
+            return new_sym(v, 1, 0, -1, -1, raw, "")
+        }
+        if et == 2 { return new_sym(v, 3, 0, -1, -1, raw, "") }
+        return new_sym(v, 2, 0, -1, -1, raw, "")
+    }
+    if k == 139 { return eval_call(c, v, e, depth) }
+    if k == 140 {
+        let sty = nd_ty(c, e)
+        let si = ty_a(c, sty)
+        let sd = st_ast(c, si)
+        let mut head = -1
+        let mut tail = -1
+        let mut df = node_a(c, sd)
+        let mut steps = 0
+        while df >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fn_name = node_s(c, ls_val(c, df))
+            let mut fval = 0
+            let mut ic = node_a(c, e)
+            let mut s2 = 0
+            while ic >= 0 && s2 < 64
+                invariant s2 >= 0 && s2 <= 64
+                decreases 64 - s2
+            {
+                let finit = ls_val(c, ic)
+                if node_s(c, finit) == fn_name {
+                    fval = eval_expr_sub(c, v, node_a(c, finit), depth + 1)
+                }
+                ic = ls_next(c, ic)
+                s2 = s2 + 1
+            }
+            let nc = fcell_push(v, fn_name, fval, -1)
+            if head < 0 { head = nc } else {
+                if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+            }
+            tail = nc
+            df = ls_next(c, df)
+            steps = steps + 1
+        }
+        return new_sym(v, 8, sty, head, -1, "", "")
+    }
+    return 0
+}
+
+// Statements & Hoare-logic loop verification
+
+fn add_mod_var(v VState, name str) int {
+    let mc = vget_int(v, 14)
+    let mut i = 0
+    while i < mc && i < 256
+        invariant i >= 0
+        decreases mc - i
+    {
+        if vget_str(v, 16200 + i) == name { return 0 }
+        i = i + 1
+    }
+    if mc >= 0 && mc < 256 {
+        vset_str(v, 16200 + mc, name)
+        vset_int(v, 14, mc + 1)
+    }
+    return 0
+}
+
+fn collect_assigned_sub(c Compiler, v VState, blk_head int, depth int) int
+    requires depth >= 0 && depth <= 32
+{
+    return collect_assigned_rec(c, v, blk_head, depth)
+}
+
+fn collect_assigned_rec(c Compiler, v VState, blk_head int, depth int) int
+    requires depth >= 0 && depth <= 32
+{
+    if depth >= 32 { return 0 }
+    let mut cell = blk_head
+    let mut steps = 0
+    while cell >= 0 && steps < 1024
+        invariant steps >= 0 && steps <= 1024
+        decreases 1024 - steps
+    {
+        let st = ls_val(c, cell)
+        let k = node_kind(c, st)
+        if k == 121 || k == 122 { add_mod_var(v, node_s(c, st)) }
+        if k == 123 {
+            let tgt = node_a(c, st)
+            if node_kind(c, tgt) == 134 { add_mod_var(v, node_s(c, tgt)) }
+            if node_kind(c, tgt) == 137 { add_mod_var(v, node_s(c, node_a(c, tgt))) }
+        }
+        if k == 126 {
+            collect_assigned_sub(c, v, node_b(c, st), depth + 1)
+            if node_d(c, st) >= 0 {
+                let nc = list_cons(c, node_d(c, st), -1)
+                collect_assigned_sub(c, v, nc, depth + 1)
+            } else {
+                if node_c(c, st) >= 0 { collect_assigned_sub(c, v, node_c(c, st), depth + 1) }
+            }
+        }
+        if k == 127 { collect_assigned_sub(c, v, node_d(c, st), depth + 1) }
+        if k == 128 {
+            collect_assigned_sub(c, v, node_b(c, st), depth + 1)
+            collect_assigned_sub(c, v, node_c(c, st), depth + 1)
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return 0
+}
+
+fn havoc_modified_vars(c Compiler, v VState, mc int) int {
+    let mut i = 0
+    while i < mc && i < 256
+        invariant i >= 0
+        decreases mc - i
+    {
+        let name = vget_str(v, 16200 + i)
+        let cur = venv_lookup(v, name)
+        if cur >= 0 {
+            let fr = fresh_sym_like(c, v, cur, safe_cat("loop_", name), true, name, 0)
+            venv_assign(v, name, fr)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn check_verif_stmt(c Compiler, v VState, st int, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    if st < 0 || depth >= 64 { return 0 }
+    let k = node_kind(c, st)
+    if k == 120 {
+        let vs = eval_expr(c, v, node_b(c, st), 0)
+        venv_put(v, node_s(c, st), vs)
+        return 0
+    }
+    if k == 121 {
+        let vs = eval_expr(c, v, node_a(c, st), 0)
+        venv_assign(v, node_s(c, st), vs)
+        return 0
+    }
+    if k == 122 {
+        let vs = eval_expr(c, v, node_a(c, st), 0)
+        let oname = node_s(c, st)
+        let cur = venv_lookup(v, oname)
+        if cur >= 0 {
+            venv_assign(v, oname, sym_struct_with(v, cur, node_s2(c, st), vs))
+        }
+        return 0
+    }
+    if k == 123 { return v_index_assign(c, v, st) }
+    if k == 124 { return v_return_stmt(c, v, st) }
+    if k == 125 { eval_expr(c, v, node_a(c, st), 0) return 0 }
+    if k == 126 { return v_if_stmt(c, v, st, depth) }
+    if k == 127 { return v_while_stmt(c, v, st, depth) }
+    if k == 128 { return v_match_stmt(c, v, st, depth) }
+    return 0
+}
+
+fn check_verif_stmt_sub(c Compiler, v VState, st int, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    return check_verif_stmt(c, v, st, depth)
+}
+
+fn check_verif_block(c Compiler, v VState, head int, is_top bool, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    if !is_top { venv_push(v) }
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 4096
+        invariant steps >= 0 && steps <= 4096
+        decreases 4096 - steps
+    {
+        let st = ls_val(c, cell)
+        check_verif_stmt_sub(c, v, st, depth)
+        if stmt_returns(c, st, 0) {
+            if !is_top { venv_pop(v) }
+            return 0
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    if !is_top { venv_pop(v) }
+    return 0
+}
+
+fn v_index_assign(c Compiler, v VState, st int) int {
+    let idx = eval_expr(c, v, node_b(c, st), 0)
+    let val = eval_expr(c, v, node_c(c, st), 0)
+    let tgt = node_a(c, st)
+    let mut rname = ""
+    let mut fld = ""
+    if node_kind(c, tgt) == 134 {
+        rname = node_s(c, tgt)
+    } else {
+        rname = node_s(c, node_a(c, tgt))
+        fld = node_s(c, tgt)
+    }
+    let root = venv_lookup(v, rname)
+    let mut sl = root
+    if str_len(fld) > 0 { sl = sym_struct_get(v, root, fld) }
+    let iv = sym_s1(v, idx)
+    let len_s = sym_s1(v, sl)
+    if vget_int(v, 7) != 0 {
+        let ok_s = safe_cat4("(and (>= ", iv, " 0) (< ", safe_cat4(iv, " ", len_s, "))"))
+        queue_obligation(v, ok_s, node_file(c, st), node_line(c, st), safe_cat4("slice index out of bounds in ", expr_to_str(c, tgt, 0), "[", safe_cat(expr_to_str(c, node_b(c, st), 0), "]")))
+    }
+    let et = sym_a(v, sl)
+    let narr = safe_cat4("(store ", sym_s2(v, sl), " ", safe_cat4(iv, " ", sym_s1(v, val), ")"))
+    let ti = new_td_slot(v)
+    if et == 4 {
+        let nids = safe_cat4("(store ", td_get(v, sym_b(v, sl), 0), " ", safe_cat4(iv, " ", sym_s2(v, val), ")"))
+        td_set(v, ti, 0, nids)
+    }
+    let nsl = new_sym(v, 7, et, ti, -1, len_s, narr)
+    if str_len(fld) > 0 {
+        venv_assign(v, rname, sym_struct_with(v, root, fld, nsl))
+    } else {
+        venv_assign(v, rname, nsl)
+    }
+    return 0
+}
+
+fn v_return_stmt(c Compiler, v VState, st int) int {
+    let fnd = fn_ast(c, find_fn_idx(c, vget_str(v, 8205)))
+    let res = eval_expr(c, v, node_a(c, st), 0)
+    if fnd < 0 || vget_int(v, 7) == 0 { return 0 }
+    let args = slice_zeros_int(64)
+    let mut margs = args
+    let mut argc = 0
+    let mut pc = node_a(c, fnd)
+    while pc >= 0 && argc < 64
+        invariant argc >= 0 && argc <= 64 && margs.len >= 64
+        decreases 64 - argc
+    {
+        margs[argc] = venv_base_lookup(v, node_s(c, ls_val(c, pc)))
+        argc = argc + 1
+        pc = ls_next(c, pc)
+    }
+    let ens = translate_contract_conj(c, v, fnd, "ensures", margs, argc, res)
+    if str_len(ens) > 0 {
+        queue_obligation(v, ens, node_file(c, st), node_line(c, st), contract_desc(c, fnd, "ensures"))
+    }
+    return 0
+}
+
+fn v_if_stmt(c Compiler, v VState, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let cond_sym = eval_expr(c, v, node_a(c, st), 0)
+    let cv = sym_s1(v, cond_sym)
+    let pre = vsnap_take(v)
+    let top_saved = vget_int(v, 13)
+
+    emit_body(v, "(push 1)")
+    emit_body(v, safe_cat3("(assert ", cv, ")"))
+    push_gf(v)
+    check_verif_block(c, v, node_b(c, st), false, depth + 1)
+    let then_ret = block_returns(c, node_b(c, st), 0)
+    let then_snap = vsnap_take(v)
+    emit_body(v, "(pop 1)")
+    pop_gf_imply(v, cv, !then_ret)
+
+    vsnap_restore(v, pre)
+    let mut else_ret = false
+    let mut else_snap = pre
+    let not_cv = safe_cat3("(not ", cv, ")")
+    if node_d(c, st) >= 0 || node_c(c, st) >= 0 {
+        emit_body(v, "(push 1)")
+        emit_body(v, safe_cat3("(assert ", not_cv, ")"))
+        push_gf(v)
+        if node_d(c, st) >= 0 {
+            check_verif_stmt_sub(c, v, node_d(c, st), depth + 1)
+            else_ret = stmt_returns(c, node_d(c, st), 0)
+        } else {
+            check_verif_block(c, v, node_c(c, st), false, depth + 1)
+            else_ret = block_returns(c, node_c(c, st), 0)
+        }
+        else_snap = vsnap_take(v)
+        emit_body(v, "(pop 1)")
+        pop_gf_imply(v, not_cv, !else_ret)
+    }
+    if then_ret && !else_ret {
+        vsnap_restore(v, else_snap)
+        emit_fact(v, not_cv)
+    } else {
+        if else_ret && !then_ret {
+            vsnap_restore(v, then_snap)
+            emit_fact(v, cv)
+        } else {
+            if !then_ret && !else_ret {
+                vsnap_merge(v, cv, then_snap, else_snap)
+            }
+        }
+    }
+    if pre >= 0 { vset_int(v, 13, top_saved) }
+    return 0
+}
+
+fn eval_spec_expr(c Compiler, v VState, e int) int {
+    let saved = vget_int(v, 7)
+    vset_int(v, 7, 0)
+    let res = eval_expr(c, v, e, 0)
+    vset_int(v, 7, saved)
+    return res
+}
+
+fn v_while_stmt(c Compiler, v VState, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let mut ic = node_b(c, st)
+    let mut isteps = 0
+    while ic >= 0 && isteps < 64
+        invariant isteps >= 0 && isteps <= 64
+        decreases 64 - isteps
+    {
+        let inv = ls_val(c, ic)
+        let isym = eval_spec_expr(c, v, inv)
+        queue_obligation(v, sym_s1(v, isym), node_file(c, inv), node_line(c, inv), safe_cat("loop invariant base case failed: ", expr_to_str(c, inv, 0)))
+        ic = ls_next(c, ic)
+        isteps = isteps + 1
+    }
+
+    vset_int(v, 14, 0)
+    collect_assigned_rec(c, v, node_d(c, st), 0)
+    let mc = vget_int(v, 14)
+
+    let pre = vsnap_take(v)
+    let top_saved = vget_int(v, 13)
+    let disp_saved = vget_int(v, 11)
+    emit_body(v, "(push 1)")
+    push_gf(v)
+
+    havoc_modified_vars(c, v, mc)
+    let mut ic2 = node_b(c, st)
+    let mut i2 = 0
+    while ic2 >= 0 && i2 < 64
+        invariant i2 >= 0 && i2 <= 64
+        decreases 64 - i2
+    {
+        emit_body(v, safe_cat3("(assert ", sym_s1(v, eval_spec_expr(c, v, ls_val(c, ic2))), ")"))
+        ic2 = ls_next(c, ic2)
+        i2 = i2 + 1
+    }
+    let cond_s = eval_expr(c, v, node_a(c, st), 0)
+    emit_body(v, safe_cat3("(assert ", sym_s1(v, cond_s), ")"))
+    let dec_nd = node_c(c, st)
+    let old_dec = sym_s1(v, eval_spec_expr(c, v, dec_nd))
+    queue_obligation(v, safe_cat3("(>= ", old_dec, " 0)"), node_file(c, dec_nd), node_line(c, dec_nd), safe_cat3("loop decreases measure may be negative: ", expr_to_str(c, dec_nd, 0), " >= 0"))
+
+    check_verif_block(c, v, node_d(c, st), false, depth + 1)
+    if !block_returns(c, node_d(c, st), 0) {
+        let mut ic3 = node_b(c, st)
+        let mut i3 = 0
+        while ic3 >= 0 && i3 < 64
+            invariant i3 >= 0 && i3 <= 64
+            decreases 64 - i3
+        {
+            let inv = ls_val(c, ic3)
+            let p_inv = sym_s1(v, eval_spec_expr(c, v, inv))
+            queue_obligation(v, p_inv, node_file(c, inv), node_line(c, inv), safe_cat("loop invariant not preserved: ", expr_to_str(c, inv, 0)))
+            ic3 = ls_next(c, ic3)
+            i3 = i3 + 1
+        }
+        let new_dec = sym_s1(v, eval_spec_expr(c, v, dec_nd))
+        let dec_ok = safe_cat4("(and (>= ", new_dec, " 0) (< ", safe_cat4(new_dec, " ", old_dec, "))"))
+        queue_obligation(v, dec_ok, node_file(c, dec_nd), node_line(c, dec_nd), safe_cat("loop decreases measure not strictly decreasing: ", expr_to_str(c, dec_nd, 0)))
+    }
+
+    pop_gf_imply(v, "true", false)
+    emit_body(v, "(pop 1)")
+    vsnap_restore(v, pre)
+    if pre >= 0 { vset_int(v, 13, top_saved) }
+    vset_int(v, 11, disp_saved)
+
+    havoc_modified_vars(c, v, mc)
+    let mut ic4 = node_b(c, st)
+    let mut i4 = 0
+    while ic4 >= 0 && i4 < 64
+        invariant i4 >= 0 && i4 <= 64
+        decreases 64 - i4
+    {
+        emit_fact(v, sym_s1(v, eval_spec_expr(c, v, ls_val(c, ic4))))
+        ic4 = ls_next(c, ic4)
+        i4 = i4 + 1
+    }
+    let post_c = sym_s1(v, eval_spec_expr(c, v, node_a(c, st)))
+    emit_fact(v, safe_cat3("(not ", post_c, ")"))
+    return 0
+}
+
+fn v_match_stmt(c Compiler, v VState, st int, depth int) int
+    requires depth >= 0 && depth < 64
+{
+    let scr = eval_expr(c, v, node_a(c, st), 0)
+    let ok_cond = decl_fresh_const(v, "match_ok", "Bool")
+    let not_ok = safe_cat3("(not ", ok_cond, ")")
+    let pre = vsnap_take(v)
+    let top_saved = vget_int(v, 13)
+
+    emit_body(v, "(push 1)")
+    emit_body(v, safe_cat3("(assert ", ok_cond, ")"))
+    push_gf(v)
+    venv_push(v)
+    venv_put(v, node_s(c, st), sym_a(v, scr))
+    check_verif_block(c, v, node_b(c, st), true, depth + 1)
+    venv_pop(v)
+    let ok_ret = block_returns(c, node_b(c, st), 0)
+    let ok_snap = vsnap_take(v)
+    emit_body(v, "(pop 1)")
+    pop_gf_imply(v, ok_cond, !ok_ret)
+
+    vsnap_restore(v, pre)
+    emit_body(v, "(push 1)")
+    emit_body(v, safe_cat3("(assert ", not_ok, ")"))
+    push_gf(v)
+    venv_push(v)
+    venv_put(v, node_s2(c, st), sym_b(v, scr))
+    check_verif_block(c, v, node_c(c, st), true, depth + 1)
+    venv_pop(v)
+    let err_ret = block_returns(c, node_c(c, st), 0)
+    let err_snap = vsnap_take(v)
+    emit_body(v, "(pop 1)")
+    pop_gf_imply(v, not_ok, !err_ret)
+
+    if ok_ret && !err_ret {
+        vsnap_restore(v, err_snap)
+        emit_fact(v, not_ok)
+    } else {
+        if err_ret && !ok_ret {
+            vsnap_restore(v, ok_snap)
+            emit_fact(v, ok_cond)
+        } else {
+            if !ok_ret && !err_ret {
+                vsnap_merge(v, ok_cond, ok_snap, err_snap)
+            }
+        }
+    }
+    if pre >= 0 { vset_int(v, 13, top_saved) }
+    return 0
+}
+
+// Param initialization & Z3 batch runner
+
+fn init_param_syms(c Compiler, v VState, fnd int) int {
+    let mut pc = node_a(c, fnd)
+    let mut s1 = 0
+    let dim_names = slice_zeros_str(128)
+    let dim_smts = slice_zeros_str(128)
+    let mut mdn = dim_names
+    let mut mds = dim_smts
+    let mut dc = 0
+    while pc >= 0 && s1 < 64
+        invariant s1 >= 0 && s1 <= 64 && dc >= 0 && dc <= 128 && mdn.len >= 128 && mds.len >= 128
+        decreases 64 - s1
+    {
+        let prm = ls_val(c, pc)
+        let pname = node_s(c, prm)
+        let pty = nd_ty(c, prm)
+        let pk = ty_kind(c, pty)
+        if pk >= 1 && pk <= 5 {
+            let ps = fresh_sym_rec(c, v, pty, pname, true, pname, 0)
+            venv_put(v, pname, ps)
+            if pk == 1 && dc < 128 {
+                mdn[dc] = pname
+                mds[dc] = sym_s1(v, ps)
+                dc = dc + 1
+            }
+        }
+        pc = ls_next(c, pc)
+        s1 = s1 + 1
+    }
+    let mut pc2 = node_a(c, fnd)
+    let mut s2 = 0
+    while pc2 >= 0 && s2 < 64
+        invariant s2 >= 0 && s2 <= 64 && dc >= 0 && dc <= 128 && mdn.len >= 128 && mds.len >= 128
+        decreases 64 - s2
+    {
+        let prm = ls_val(c, pc2)
+        let pname = node_s(c, prm)
+        let pty = nd_ty(c, prm)
+        let pk = ty_kind(c, pty)
+        if pk == 9 {
+            let rank = ty_a(c, pty)
+            let tast = ty_b(c, pty)
+            let ti = new_td_slot(v)
+            let mut dcell = node_a(c, tast)
+            let mut di = 0
+            while dcell >= 0 && di < rank && di < 4
+                invariant di >= 0 && di <= 4 && dc >= 0 && dc <= 128 && mdn.len >= 128 && mds.len >= 128
+                decreases 4 - di
+            {
+                let dn = ls_val(c, dcell)
+                let mut label = safe_cat("dim", int_to_str(di))
+                if rank == 2 {
+                    if di == 0 { label = "rows" } else { label = "cols" }
+                }
+                let disp = safe_cat3(pname, ".", label)
+                let mut dv = ""
+                if node_kind(c, dn) == 107 {
+                    dv = int_to_str(node_a(c, dn))
+                } else {
+                    let dname = node_s(c, dn)
+                    let mut found = -1
+                    let mut k = 0
+                    while k < dc
+                        invariant k >= 0 && k <= dc && found >= -1 && found < dc && mdn.len >= 128 && mds.len >= 128
+                        decreases dc - k
+                    {
+                        if mdn[k] == dname { found = k }
+                        k = k + 1
+                    }
+                    if found >= 0 {
+                        dv = mds[found]
+                        reg_display(v, dv, disp)
+                    } else {
+                        dv = decl_fresh_int(v, safe_cat("dim_", dname))
+                        emit_fact(v, safe_cat3("(> ", dv, " 0)"))
+                        reg_display(v, dv, disp)
+                        if dc < 128 {
+                            mdn[dc] = dname
+                            mds[dc] = dv
+                            dc = dc + 1
+                        }
+                    }
+                }
+                td_set(v, ti, di, dv)
+                dcell = ls_next(c, dcell)
+                di = di + 1
+            }
+            venv_put(v, pname, new_sym(v, 6, rank, ti, -1, "", ""))
+        } else {
+            if pk == 6 || pk == 7 || pk == 8 {
+                venv_put(v, pname, fresh_sym_rec(c, v, pty, pname, true, pname, 0))
+            }
+        }
+        pc2 = ls_next(c, pc2)
+        s2 = s2 + 1
+    }
+    return 0
+}
+
+fn find_substr(hay str, needle str) int {
+    let hl = str_len(hay)
+    let nl = str_len(needle)
+    if nl == 0 { return 0 }
+    if nl > hl { return -1 }
+    let limit = hl - nl + 1
+    let mut i = 0
+    while i < limit
+        invariant i >= 0 && i <= limit
+        decreases limit - i
+    {
+        if str_slice(hay, i, i + nl) == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn trim_cr(s str) str {
+    let n = str_len(s)
+    if n > 0 && str_byte_at(s, n - 1) == 13 { return str_slice(s, 0, n - 1) }
+    return s
+}
+
+fn run_cex_query(c Compiler, v VState, fnd int, oi int) int {
+    let bp = vget_str(v, 8201)
+    let dp = vget_str(v, 8200)
+    let rpath = vget_str(v, 8202)
+    let opath = vget_str(v, 8203)
+    if str_len(bp) == 0 || str_len(dp) == 0 || str_len(opath) == 0 { return 0 }
+    if oi < 0 || oi >= 1024 { return 0 }
+    let body_r = fs_read(bp)
+    let decls_r = fs_read(dp)
+    let mut decls_s = ""
+    match decls_r { ok(s) => { decls_s = s } err(e) => { return 0 } }
+    let mut body_s = ""
+    match body_r { ok(s) => { body_s = s } err(e) => { return 0 } }
+    let marker = safe_cat3("(echo \"OBL_", int_to_str(oi), "\")")
+    let pos = find_substr(body_s, marker)
+    let mut prefix = body_s
+    if pos >= 0 && pos <= str_len(body_s) { prefix = str_slice(body_s, 0, pos) }
+    let dcnt = vget_int(v, 11)
+    let mut gvals = ""
+    if dcnt > 0 {
+        gvals = "(get-value ("
+        let mut i = 0
+        while i < dcnt && i < 256
+            invariant i >= 0
+            decreases dcnt - i
+        {
+            gvals = safe_cat3(gvals, " ", vget_str(v, 16456 + i))
+            i = i + 1
+        }
+        gvals = safe_cat(gvals, "))\n")
+    }
+    let query = safe_cat4(decls_s, prefix, safe_cat3("(assert (not ", vget_str(v, 13620 + oi), "))\n(check-sat)\n"), gvals)
+    write_file_str(rpath, query)
+    if c.diag.len <= 8 { return 0 }
+    let z3bin = c.diag[8]
+    let cmd = safe_cat4(z3bin, " -smt2 ", rpath, safe_cat(" > ", opath))
+    if str_len(cmd) > 0 { exec_cmd_status(cmd) }
+    let mut out_s = ""
+    let rr = fs_read(opath)
+    match rr { ok(s) => { out_s = s } err(e) => { return 0 } }
+    let mut cex_txt = ""
+    let mut cex_json = "{"
+    let mut jfirst = true
+    let mut di = 0
+    while di < dcnt && di < 256
+        invariant di >= 0
+        decreases dcnt - di
+    {
+        let smt_n = vget_str(v, 16456 + di)
+        let disp_n = vget_str(v, 16712 + di)
+        let key = safe_cat3("(", smt_n, " ")
+        let kp = find_substr(out_s, key)
+        let on = str_len(out_s)
+        if kp >= 0 && kp <= on && str_len(key) <= 1000 && on <= 10000000 {
+            let vp = kp + str_len(key)
+            if vp < on {
+                let mut val_s = ""
+                if str_slice(out_s, vp, vp + 1) == "(" && vp + 2 < on && str_slice(out_s, vp, vp + 2) == "(-" {
+                    let mut q = vp + 2
+                    while q < on && str_byte_at(out_s, q) == 32
+                        invariant q >= vp + 2 && q <= on
+                        decreases on - q
+                    { q = q + 1 }
+                    let q0 = q
+                    while q < on && str_byte_at(out_s, q) != 41
+                        invariant q >= q0 && q <= on
+                        decreases on - q
+                    { q = q + 1 }
+                    val_s = safe_cat("-", str_slice(out_s, q0, q))
+                } else {
+                    let mut q = vp
+                    while q < on && str_byte_at(out_s, q) != 41 && str_byte_at(out_s, q) != 10
+                        invariant q >= vp && q <= on
+                        decreases on - q
+                    { q = q + 1 }
+                    val_s = str_slice(out_s, vp, q)
+                }
+                if str_len(val_s) > 0 {
+                    cex_txt = safe_cat4(cex_txt, "    ", disp_n, safe_cat3(" = ", val_s, "\n"))
+                    if !jfirst { cex_json = safe_cat(cex_json, ", ") }
+                    cex_json = safe_cat4(cex_json, "\"", disp_n, safe_cat("\": ", val_s))
+                    jfirst = false
+                }
+            }
+        }
+        di = di + 1
+    }
+    cex_json = safe_cat(cex_json, "}")
+    let mut st = c
+    if st.diag.len > 5 {
+        st.diag[4] = cex_txt
+        st.diag[5] = cex_json
+    }
+    return 0
+}
+
+fn check_z3_results(c Compiler, v VState, fnd int, out_s str) int {
+    let oc = vget_int(v, 4)
+    let on = str_len(out_s)
+    let mut p = 0
+    let mut cur_obl = -1
+    while p < on && !has_err(c)
+        invariant p >= 0 && p <= on
+        decreases on - p
+    {
+        let mut nl = p
+        while nl < on && str_byte_at(out_s, nl) != 10
+            invariant nl >= p && nl <= on
+            decreases on - nl
+        { nl = nl + 1 }
+        let line = trim_cr(str_slice(out_s, p, nl))
+        if str_len(line) > 4 && str_slice(line, 0, 4) == "OBL_" {
+            let num_s = str_slice(line, 4, str_len(line))
+            let mut iv = 0
+            let mut k = 0
+            let nsl = str_len(num_s)
+            while k < nsl
+                invariant k >= 0 && k <= nsl && iv >= 0
+                decreases nsl - k
+            {
+                let d = str_byte_at(num_s, k) - 48
+                if d >= 0 && d <= 9 && iv < 100000 { iv = iv * 10 + d }
+                k = k + 1
+            }
+            cur_obl = iv
+        } else {
+            if cur_obl >= 0 && cur_obl < oc && cur_obl < 1024 && line != "unsat" {
+                let desc = vget_str(v, 12596 + cur_obl)
+                let ofile = vget_str(v, 11572 + cur_obl)
+                let oline = vget_int(v, 22650 + cur_obl)
+                if line == "sat" {
+                    run_cex_query(c, v, fnd, cur_obl)
+                    set_err(c, 3, ofile, oline, 1, node_s(c, fnd), desc, desc)
+                } else {
+                    set_err(c, 3, ofile, oline, 1, node_s(c, fnd), desc, safe_cat(desc, " (solver unknown after timeout)"))
+                }
+                return 0
+            }
+        }
+        if nl < on { p = nl + 1 } else { p = on }
+    }
+    return 0
+}
+
+fn verify_function_z3(c Compiler, fnd int) int {
+    let fname = node_s(c, fnd)
+    let v = new_vstate()
+    let mut tid = 1
+    if c.meta.len > 13 && c.meta[13] >= 0 && c.meta[13] < 10000000 { tid = c.meta[13] + 1 }
+    let mut st = c
+    if st.meta.len > 13 { st.meta[13] = tid }
+    let base = safe_cat("/tmp/kerb_v_", int_to_str(tid))
+    vset_str(v, 8200, safe_cat(base, "_decls.smt2"))
+    vset_str(v, 8201, safe_cat(base, "_body.smt2"))
+    vset_str(v, 8202, safe_cat(base, "_run.smt2"))
+    vset_str(v, 8203, safe_cat(base, "_out.txt"))
+    vset_str(v, 8205, fname)
+
+    let mut tms = 5000
+    if c.meta.len > 18 && c.meta[18] > 0 { tms = c.meta[18] }
+    let hdr_decls = "(declare-fun path_safe (Int Int) Bool)\n(declare-fun cmd_allowed (Int Int) Bool)\n(declare-fun arg_at_len (Int) Int)\n(declare-fun arg_at_id (Int) Int)\n(declare-fun str_byte_at (Int Int) Int)\n"
+    let hdr_defs = ")\n(define-fun KMIN () Int (- 9223372036854775808))\n(define-fun KMAX () Int 9223372036854775807)\n(define-fun kerb_abs ((x Int)) Int (ite (>= x 0) x (- x)))\n(define-fun kerb_tdiv ((a Int) (b Int)) Int (ite (xor (< a 0) (< b 0)) (- (div (kerb_abs a) (kerb_abs b))) (div (kerb_abs a) (kerb_abs b))))\n"
+    let hdr = safe_cat4("(set-option :timeout ", int_to_str(tms), hdr_defs, hdr_decls)
+    write_file_str(vget_str(v, 8200), hdr)
+    write_file_str(vget_str(v, 8201), "")
+
+    init_param_syms(c, v, fnd)
+
+    let mut cc = node_c(c, fnd)
+    let mut csteps = 0
+    while cc >= 0 && csteps < 64
+        invariant csteps >= 0 && csteps <= 64
+        decreases 64 - csteps
+    {
+        let cl = ls_val(c, cc)
+        if node_s(c, cl) == "requires" {
+            let cs = sym_s1(v, eval_spec_expr(c, v, node_a(c, cl)))
+            emit_body(v, safe_cat3("(assert ", cs, ")"))
+        }
+        cc = ls_next(c, cc)
+        csteps = csteps + 1
+    }
+
+    check_verif_block(c, v, node_d(c, fnd), true, 0)
+
+    let oc = vget_int(v, 4)
+    if oc == 0 || c.diag.len <= 8 { return 0 }
+    if c.diag.len <= 8 { return 0 }
+    let z3bin = c.diag[8]
+    if str_len(z3bin) == 0 {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "z3 binary path not configured")
+        return 0
+    }
+    let dp = vget_str(v, 8200)
+    let bp = vget_str(v, 8201)
+    let rpath = vget_str(v, 8202)
+    let opath = vget_str(v, 8203)
+    if str_len(dp) == 0 || str_len(bp) == 0 || str_len(opath) == 0 { return 0 }
+    let decl_r = fs_read(dp)
+    let body_r = fs_read(bp)
+    let mut dtxt = ""
+    let mut btxt = ""
+    match decl_r { ok(s) => { dtxt = s } err(e) => { return 0 } }
+    match body_r { ok(s) => { btxt = s } err(e) => { return 0 } }
+    write_file_str(rpath, dtxt)
+    if str_len(rpath) > 0 {
+        let ar = fs_append(rpath, btxt)
+        match ar { ok(b) => {} err(e) => {} }
+    }
+    let cmd = safe_cat4(z3bin, " -smt2 ", rpath, safe_cat(" > ", opath))
+    let mut rc = -1
+    if str_len(cmd) > 0 { rc = exec_cmd_status(cmd) }
+    let out_r = fs_read(opath)
+    let mut otxt = ""
+    match out_r {
+        ok(s) => { otxt = s }
+        err(e) => {
+            set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to read z3 solver output")
+            return 0
+        }
+    }
+    check_z3_results(c, v, fnd, otxt)
+    if !has_err(c) && rc != 0 && rc != 1 {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", safe_cat("z3 exited with status ", int_to_str(rc)))
+    }
+    let rm_v = safe_cat4("rm -f ", base, "_decls.smt2 ", safe_cat4(base, "_body.smt2 ", base, safe_cat4("_run.smt2 ", base, "_out.txt", "")))
+    if str_len(rm_v) > 0 { exec_cmd_status(rm_v) }
+    return 0
+}
+
+fn verify_program(c Compiler) int {
+    if c.meta.len <= 9 { return 0 }
+    let mut cell = c.meta[9]
+    let mut steps = 0
+    while cell >= 0 && steps < 512 && !has_err(c)
+        invariant steps >= 0 && steps <= 512 && c.meta.len > 9
+        decreases 512 - steps
+    {
+        verify_function_z3(c, ls_val(c, cell))
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return 0
+}

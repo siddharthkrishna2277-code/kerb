@@ -38,7 +38,7 @@ kerbc check --json <file.kerb>                   # single JSON object on stdout
 kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
 kerbc run <file.kerb>                            # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 1.6.0
+kerbc --version                                  # kerbc 2.0.0
 ```
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
@@ -143,6 +143,16 @@ Parse JSON instead of scraping stderr in automation.
   conditions, and contracts.
 - `exec_cmd_status(cmd)` requires `str_len(cmd) > 0` and returns the process
   exit status (`int`, or `-1` on spawn/signal failure).
+- `fs_append(path, content)` appends `content` to `path` (`requires str_len(path) > 0`)
+  and returns `ToolResult<bool>`.
+
+## Self-hosted compiler & bootstrap (`v2.0`)
+
+- Self-hosted `kerbc` (`compiler/*.kerb`) runs natively without Python in Stages
+  1–5 (`z3` CLI via SMT-LIB2 for Stage 3, `cc` for Stage 5) and invokes
+  `python -m src.verify_binary` (`angr`) externally for Stage 6.
+- Optional `--emit-c <path>` (or `KERB_EMIT_C=<path>`) saves Stage 4 generated
+  C99 alongside `check`/`build` for auditability and fixed-point bootstrap checks.
 
 ## Fixing counter-examples (do not weaken)
 

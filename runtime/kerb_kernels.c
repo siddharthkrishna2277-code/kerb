@@ -672,7 +672,7 @@ KerbToolResultStr kerb_fs_read(KerbStr path) {
     return result;
 }
 
-KerbToolResultBool kerb_fs_write(KerbStr path, KerbStr content) {
+static KerbToolResultBool kerb_fs_write_mode(KerbStr path, KerbStr content, const char *mode) {
     KerbToolResultBool result;
     char *path_c = kerb_dup_cstr(path);
     FILE *stream;
@@ -683,7 +683,7 @@ KerbToolResultBool kerb_fs_write(KerbStr path, KerbStr content) {
         free(path_c);
         return result;
     }
-    stream = fopen(path_c, "wb");
+    stream = fopen(path_c, mode);
     free(path_c);
     if (stream == NULL) {
         return result;
@@ -701,6 +701,14 @@ KerbToolResultBool kerb_fs_write(KerbStr path, KerbStr content) {
     result.err.data = NULL;
     result.err.len = 0;
     return result;
+}
+
+KerbToolResultBool kerb_fs_write(KerbStr path, KerbStr content) {
+    return kerb_fs_write_mode(path, content, "wb");
+}
+
+KerbToolResultBool kerb_fs_append(KerbStr path, KerbStr content) {
+    return kerb_fs_write_mode(path, content, "ab");
 }
 
 KerbToolResultStr kerb_exec_cmd(KerbStr cmd) {
@@ -813,7 +821,7 @@ void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t cou
     (void)count;
 }
 
-#define KERB_MAX_SLICES 1024
+#define KERB_MAX_SLICES 65536
 
 typedef struct {
     void *data;
@@ -936,7 +944,7 @@ KerbStr kerb_arg_at(int64_t i) {
     return kerb_str_literal("");
 }
 
-#define KERB_MAX_STRINGS 4096
+#define KERB_MAX_STRINGS 1048576
 static char *g_strings[KERB_MAX_STRINGS];
 static int64_t g_string_count = 0;
 

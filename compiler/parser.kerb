@@ -1,0 +1,1263 @@
+// Self-hosted Kerb v2.0.0 Parser & Multi-File Import Loader
+
+import "lexer.kerb"
+
+// AST node base offsets in c.ints / c.strs:
+// c.ints: nodes start at 262144 + n*6 (0:kind, 1:a, 2:b, 3:c, 4:d, 5:line)
+// c.ints: node types at 655360 + n
+// c.ints: list cells at 720896 + l*2 (0:val, 1:next)
+// c.strs: nodes start at 131072 + n*3 (0:s, 1:s2, 2:file)
+// c.strs: mod_paths at 331776 + i (len 256), vis_paths at 332032 + i (len 256)
+
+fn node_kind(c Compiler, n int) int {
+    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6) }
+    return 0
+}
+
+fn node_a(c Compiler, n int) int {
+    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 1) }
+    return -1
+}
+
+fn node_b(c Compiler, n int) int {
+    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 2) }
+    return -1
+}
+
+fn node_c(c Compiler, n int) int {
+    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 3) }
+    return -1
+}
+
+fn node_d(c Compiler, n int) int {
+    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 4) }
+    return -1
+}
+
+fn node_line(c Compiler, n int) int {
+    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 5) }
+    return 0
+}
+
+fn node_s(c Compiler, n int) str {
+    if n >= 0 && n < 65536 { return get_str(c, 131072 + n * 3) }
+    return ""
+}
+
+fn node_s2(c Compiler, n int) str {
+    if n >= 0 && n < 65536 { return get_str(c, 131072 + n * 3 + 1) }
+    return ""
+}
+
+fn node_file(c Compiler, n int) str {
+    if n >= 0 && n < 65536 { return get_str(c, 131072 + n * 3 + 2) }
+    return ""
+}
+
+fn set_last_node(c Compiler, n int) int {
+    let mut st = c
+    if st.meta.len > 19 { st.meta[19] = n }
+    return 0
+}
+
+fn last_node(c Compiler) int {
+    if c.meta.len > 19 { return c.meta[19] }
+    return -1
+}
+
+fn new_node(c Compiler, kind int, a int, b int, cc int, d int, s str, s2 str, file str, line int) int {
+    let mut st = c
+    if st.meta.len <= 2 { return -1 }
+    let n = st.meta[2]
+    if n < 0 || n >= 65536 {
+        set_err(c, 1, file, line, 1, "", "", "AST node arena capacity exceeded")
+        return -1
+    }
+    let base = 262144 + n * 6
+    set_int(c, base, kind)
+    set_int(c, base + 1, a)
+    set_int(c, base + 2, b)
+    set_int(c, base + 3, cc)
+    set_int(c, base + 4, d)
+    set_int(c, base + 5, line)
+    let sb = 131072 + n * 3
+    set_str(c, sb, s)
+    set_str(c, sb + 1, s2)
+    set_str(c, sb + 2, file)
+    st.meta[2] = n + 1
+    set_last_node(c, n)
+    return n
+}
+
+fn ls_val(c Compiler, cell int) int {
+    if cell >= 0 && cell < 65536 { return get_int(c, 720896 + cell * 2) }
+    return -1
+}
+
+fn ls_next(c Compiler, cell int) int {
+    if cell >= 0 && cell < 65536 { return get_int(c, 720896 + cell * 2 + 1) }
+    return -1
+}
+
+fn list_cons(c Compiler, val int, next_cell int) int {
+    let mut st = c
+    if st.meta.len <= 3 { return -1 }
+    let l = st.meta[3]
+    if l < 0 || l >= 65536 {
+        set_err(c, 1, "", 1, 1, "", "", "list cell arena capacity exceeded")
+        return -1
+    }
+    set_int(c, 720896 + l * 2, val)
+    set_int(c, 720896 + l * 2 + 1, next_cell)
+    st.meta[3] = l + 1
+    return l
+}
+
+fn list_append_tail(c Compiler, tail int, val int) int {
+    let cell = list_cons(c, val, -1)
+    if cell < 0 { return tail }
+    if tail >= 0 && tail < 65536 {
+        set_int(c, 720896 + tail * 2 + 1, cell)
+    }
+    return cell
+}
+
+fn list_append(c Compiler, head_tail Slice<int>, val int) int
+    requires head_tail.len >= 2
+{
+    let mut ht = head_tail
+    let cell = list_cons(c, val, -1)
+    if cell < 0 { return -1 }
+    if ht[0] < 0 {
+        ht[0] = cell
+        ht[1] = cell
+    } else {
+        if ht[1] >= 0 && ht[1] < 65536 {
+            set_int(c, 720896 + ht[1] * 2 + 1, cell)
+        }
+        ht[1] = cell
+    }
+    return cell
+}
+
+fn add_top_fn(c Compiler, fn_node int) int {
+    let mut st = c
+    if st.meta.len <= 10 { return 0 }
+    let cell = list_cons(c, fn_node, -1)
+    if cell < 0 { return 0 }
+    if st.meta[9] < 0 {
+        st.meta[9] = cell
+        st.meta[10] = cell
+    } else {
+        let tail = st.meta[10]
+        if tail >= 0 && tail < 65536 {
+            set_int(c, 720896 + tail * 2 + 1, cell)
+        }
+        st.meta[10] = cell
+    }
+    return 0
+}
+
+fn add_top_struct(c Compiler, st_node int) int {
+    let mut st = c
+    if st.meta.len <= 12 { return 0 }
+    let cell = list_cons(c, st_node, -1)
+    if cell < 0 { return 0 }
+    if st.meta[11] < 0 {
+        st.meta[11] = cell
+        st.meta[12] = cell
+    } else {
+        let tail = st.meta[12]
+        if tail >= 0 && tail < 65536 {
+            set_int(c, 720896 + tail * 2 + 1, cell)
+        }
+        st.meta[12] = cell
+    }
+    return 0
+}
+
+fn fail_tok(c Compiler, p int, expected str) int {
+    let k = tok_kind(c, p)
+    let mut got = tok_str(c, p)
+    if k == 1 { got = "end of file" }
+    let msg = safe_cat4("expected ", expected, ", found '", safe_cat(got, "'"))
+    set_err(c, 1, tok_file(c, p), tok_line(c, p), tok_col(c, p), "", "", msg)
+    return p
+}
+
+fn expect_tok(c Compiler, p int, limit int, kind int, expected str) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p < limit && tok_kind(c, p) == kind {
+        return p + 1
+    }
+    fail_tok(c, p, expected)
+    return limit
+}
+
+fn is_type_start(kind int) bool {
+    return kind == 2 || (kind >= 59 && kind <= 66)
+}
+
+fn parse_dim(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p < limit {
+        let k = tok_kind(c, p)
+        if k == 2 {
+            new_node(c, 106, 0, 0, 0, 0, tok_str(c, p), "", tok_file(c, p), tok_line(c, p))
+            return p + 1
+        }
+        if k == 3 {
+            new_node(c, 107, tok_int(c, p), 0, 0, 0, tok_str(c, p), "", tok_file(c, p), tok_line(c, p))
+            return p + 1
+        }
+    }
+    fail_tok(c, p, "dimension (identifier or integer literal)")
+    return limit
+}
+
+fn parse_type_sub(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    return parse_type_node(c, p, limit)
+}
+
+fn parse_tensor_type(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p >= limit {
+        fail_tok(c, p, "'Tensor'")
+        return limit
+    }
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    let mut cur = expect_tok(c, p + 1, limit, 18, "'<'")
+    if has_err(c) || cur >= limit { return limit }
+    let dt_k = tok_kind(c, cur)
+    let dt_s = tok_str(c, cur)
+    if dt_k != 60 && !(dt_k == 2 && (dt_s == "i8" || dt_s == "q4")) {
+        fail_tok(c, cur, "dtype ('f32', 'i8', or 'q4')")
+        return limit
+    }
+    cur = expect_tok(c, cur + 1, limit, 16, "','")
+    cur = expect_tok(c, cur, limit, 14, "'['")
+    if has_err(c) { return limit }
+    let mut hd = -1
+    let mut tl = -1
+    cur = parse_dim(c, cur, limit)
+    if has_err(c) { return limit }
+    tl = list_append_tail(c, tl, last_node(c))
+    if hd < 0 { hd = tl }
+    let mut rank = 1
+    while cur < limit && tok_kind(c, cur) == 16 && !has_err(c)
+        invariant cur >= p && cur <= limit
+        invariant rank >= 1
+        decreases limit - cur
+    {
+        cur = parse_dim(c, cur + 1, limit)
+        if !has_err(c) {
+            tl = list_append_tail(c, tl, last_node(c))
+            if hd < 0 { hd = tl }
+            if rank <= 100 { rank = rank + 1 }
+        }
+    }
+    cur = expect_tok(c, cur, limit, 15, "']'")
+    cur = expect_tok(c, cur, limit, 19, "'>'")
+    new_node(c, 105, hd, rank, 0, 0, dt_s, "", file, line)
+    return cur
+}
+
+fn parse_type_node(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p >= limit {
+        fail_tok(c, p, "type")
+        return limit
+    }
+    let k = tok_kind(c, p)
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    if k >= 59 && k <= 62 {
+        new_node(c, 100, 0, 0, 0, 0, tok_str(c, p), "", file, line)
+        return p + 1
+    }
+    if k == 64 {
+        new_node(c, 101, 0, 0, 0, 0, "Weights", "", file, line)
+        return p + 1
+    }
+    if k == 2 {
+        new_node(c, 104, 0, 0, 0, 0, tok_str(c, p), "", file, line)
+        return p + 1
+    }
+    if k == 66 {
+        let mut cur = expect_tok(c, p + 1, limit, 18, "'<'")
+        if has_err(c) { return limit }
+        cur = parse_type_sub(c, cur, limit)
+        let inner = last_node(c)
+        if has_err(c) { return limit }
+        cur = expect_tok(c, cur, limit, 19, "'>'")
+        new_node(c, 102, inner, 0, 0, 0, "", "", file, line)
+        return cur
+    }
+    if k == 65 {
+        let mut cur = expect_tok(c, p + 1, limit, 18, "'<'")
+        if has_err(c) { return limit }
+        cur = parse_type_sub(c, cur, limit)
+        let inner = last_node(c)
+        if has_err(c) { return limit }
+        cur = expect_tok(c, cur, limit, 19, "'>'")
+        new_node(c, 103, inner, 0, 0, 0, "", "", file, line)
+        return cur
+    }
+    if k == 63 {
+        return parse_tensor_type(c, p, limit)
+    }
+    fail_tok(c, p, "type")
+    return limit
+}
+
+// Expressions (lowest to highest precedence)
+
+fn parse_expr_mode(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    return parse_or(c, p, limit, allow_struct)
+}
+
+fn parse_struct_lit(c Compiler, p int, limit int, name str, file str, line int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = expect_tok(c, p, limit, 12, "'{'")
+    if has_err(c) { return limit }
+    let mut hd = -1
+    let mut tl = -1
+    if cur < limit && tok_kind(c, cur) == 13 {
+        cur = expect_tok(c, cur, limit, 13, "'}'")
+        new_node(c, 140, hd, 0, 0, 0, name, "", file, line)
+        return cur
+    }
+    while cur < limit && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        if tok_kind(c, cur) != 2 {
+            fail_tok(c, cur, "field name in struct literal")
+            return limit
+        }
+        let fname = tok_str(c, cur)
+        let fline = tok_line(c, cur)
+        cur = expect_tok(c, cur + 1, limit, 17, "':'")
+        if has_err(c) { return limit }
+        let nx = parse_expr_mode(c, cur, limit, true)
+        let val_nd = last_node(c)
+        if has_err(c) || nx <= cur { return limit }
+        cur = nx
+        let fi = new_node(c, 141, val_nd, 0, 0, 0, fname, "", file, fline)
+        tl = list_append_tail(c, tl, fi)
+        if hd < 0 { hd = tl }
+        if cur < limit && tok_kind(c, cur) == 16 {
+            cur = cur + 1
+            if cur < limit && tok_kind(c, cur) == 13 {
+                cur = expect_tok(c, cur, limit, 13, "'}'")
+                new_node(c, 140, hd, 0, 0, 0, name, "", file, line)
+                return cur
+            }
+        } else {
+            cur = expect_tok(c, cur, limit, 13, "'}'")
+            new_node(c, 140, hd, 0, 0, 0, name, "", file, line)
+            return cur
+        }
+    }
+    cur = expect_tok(c, cur, limit, 13, "'}'")
+    new_node(c, 140, hd, 0, 0, 0, name, "", file, line)
+    return cur
+}
+
+fn parse_primary(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p >= limit {
+        fail_tok(c, p, "expression")
+        return limit
+    }
+    let k = tok_kind(c, p)
+    let s = tok_str(c, p)
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    if k == 3 {
+        new_node(c, 130, tok_int(c, p), 0, 0, 0, s, "", file, line)
+        return p + 1
+    }
+    if k == 4 {
+        new_node(c, 131, 0, 0, 0, 0, s, "", file, line)
+        return p + 1
+    }
+    if k == 5 {
+        new_node(c, 133, 0, 0, 0, 0, s, "", file, line)
+        return p + 1
+    }
+    if k == 54 {
+        new_node(c, 132, 1, 0, 0, 0, "true", "", file, line)
+        return p + 1
+    }
+    if k == 55 {
+        new_node(c, 132, 0, 0, 0, 0, "false", "", file, line)
+        return p + 1
+    }
+    if k == 53 {
+        new_node(c, 134, 0, 0, 0, 0, "result", "", file, line)
+        return p + 1
+    }
+    if k == 2 {
+        if allow_struct && p + 1 < limit && tok_kind(c, p + 1) == 12 {
+            return parse_struct_lit(c, p + 1, limit, s, file, line)
+        }
+        new_node(c, 134, 0, 0, 0, 0, s, "", file, line)
+        return p + 1
+    }
+    if k == 10 {
+        let mut cur = parse_expr_mode(c, p + 1, limit, true)
+        if has_err(c) { return limit }
+        cur = expect_tok(c, cur, limit, 11, "')'")
+        return cur
+    }
+    fail_tok(c, p, "expression")
+    return limit
+}
+
+fn parse_call_args(c Compiler, p int, limit int, fn_name str, file str, line int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = expect_tok(c, p, limit, 10, "'('")
+    if has_err(c) { return limit }
+    let mut hd = -1
+    let mut tl = -1
+    if cur < limit && tok_kind(c, cur) != 11 {
+        let nx = parse_expr_mode(c, cur, limit, true)
+        if has_err(c) || nx <= cur { return limit }
+        tl = list_append_tail(c, tl, last_node(c))
+        if hd < 0 { hd = tl }
+        cur = nx
+        while cur < limit && tok_kind(c, cur) == 16 && !has_err(c)
+            invariant cur >= p && cur <= limit
+            decreases limit - cur
+        {
+            let nx2 = parse_expr_mode(c, cur + 1, limit, true)
+            if has_err(c) || nx2 <= cur + 1 { return limit }
+            tl = list_append_tail(c, tl, last_node(c))
+            if hd < 0 { hd = tl }
+            cur = nx2
+        }
+    }
+    cur = expect_tok(c, cur, limit, 11, "')'")
+    new_node(c, 139, hd, 0, 0, 0, fn_name, "", file, line)
+    return cur
+}
+
+fn parse_postfix(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = parse_primary(c, p, limit, allow_struct)
+    let mut expr = last_node(c)
+    while cur < limit && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let k = tok_kind(c, cur)
+        if k == 27 {
+            if cur + 1 >= limit || tok_kind(c, cur + 1) != 2 {
+                fail_tok(c, cur + 1, "field name")
+                return limit
+            }
+            expr = new_node(c, 137, expr, 0, 0, 0, tok_str(c, cur + 1), "", node_file(c, expr), node_line(c, expr))
+            cur = cur + 2
+        } else {
+            if k == 14 {
+                let nx = parse_expr_mode(c, cur + 1, limit, true)
+                let idx_nd = last_node(c)
+                if has_err(c) || nx <= cur + 1 { return limit }
+                cur = expect_tok(c, nx, limit, 15, "']'")
+                expr = new_node(c, 138, expr, idx_nd, 0, 0, "", "", node_file(c, expr), node_line(c, expr))
+            } else {
+                if k == 10 {
+                    if node_kind(c, expr) != 134 {
+                        fail_tok(c, cur, "field name or '['")
+                        return limit
+                    }
+                    let nx = parse_call_args(c, cur, limit, node_s(c, expr), node_file(c, expr), node_line(c, expr))
+                    if has_err(c) || nx <= cur { return limit }
+                    expr = last_node(c)
+                    cur = nx
+                } else {
+                    set_last_node(c, expr)
+                    return cur
+                }
+            }
+        }
+    }
+    set_last_node(c, expr)
+    return cur
+}
+
+fn parse_unary_sub(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    return parse_unary(c, p, limit, allow_struct)
+}
+
+fn parse_unary(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p < limit {
+        let k = tok_kind(c, p)
+        if k == 26 || k == 22 {
+            let op = tok_str(c, p)
+            let nx = parse_unary_sub(c, p + 1, limit, allow_struct)
+            let opd = last_node(c)
+            new_node(c, 135, opd, 0, 0, 0, op, "", tok_file(c, p), tok_line(c, p))
+            return nx
+        }
+    }
+    return parse_postfix(c, p, limit, allow_struct)
+}
+
+fn parse_mul(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = parse_unary(c, p, limit, allow_struct)
+    let mut left = last_node(c)
+    while cur < limit && (tok_kind(c, cur) == 23 || tok_kind(c, cur) == 24 || tok_kind(c, cur) == 25) && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let op = tok_str(c, cur)
+        let nx = parse_unary(c, cur + 1, limit, allow_struct)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
+        cur = nx
+    }
+    set_last_node(c, left)
+    return cur
+}
+
+fn parse_add(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = parse_mul(c, p, limit, allow_struct)
+    let mut left = last_node(c)
+    while cur < limit && (tok_kind(c, cur) == 21 || tok_kind(c, cur) == 22) && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let op = tok_str(c, cur)
+        let nx = parse_mul(c, cur + 1, limit, allow_struct)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
+        cur = nx
+    }
+    set_last_node(c, left)
+    return cur
+}
+
+fn parse_rel(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = parse_add(c, p, limit, allow_struct)
+    let mut left = last_node(c)
+    while cur < limit && (tok_kind(c, cur) == 18 || tok_kind(c, cur) == 19 || tok_kind(c, cur) == 32 || tok_kind(c, cur) == 33) && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let op = tok_str(c, cur)
+        let nx = parse_add(c, cur + 1, limit, allow_struct)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
+        cur = nx
+    }
+    set_last_node(c, left)
+    return cur
+}
+
+fn parse_eq(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = parse_rel(c, p, limit, allow_struct)
+    let mut left = last_node(c)
+    while cur < limit && (tok_kind(c, cur) == 30 || tok_kind(c, cur) == 31) && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let op = tok_str(c, cur)
+        let nx = parse_rel(c, cur + 1, limit, allow_struct)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
+        cur = nx
+    }
+    set_last_node(c, left)
+    return cur
+}
+
+fn parse_and(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = parse_eq(c, p, limit, allow_struct)
+    let mut left = last_node(c)
+    while cur < limit && tok_kind(c, cur) == 34 && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let nx = parse_eq(c, cur + 1, limit, allow_struct)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        left = new_node(c, 136, left, last_node(c), 0, 0, "&&", "", node_file(c, left), node_line(c, left))
+        cur = nx
+    }
+    set_last_node(c, left)
+    return cur
+}
+
+fn parse_or(c Compiler, p int, limit int, allow_struct bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = parse_and(c, p, limit, allow_struct)
+    let mut left = last_node(c)
+    while cur < limit && tok_kind(c, cur) == 35 && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let nx = parse_and(c, cur + 1, limit, allow_struct)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        left = new_node(c, 136, left, last_node(c), 0, 0, "||", "", node_file(c, left), node_line(c, left))
+        cur = nx
+    }
+    set_last_node(c, left)
+    return cur
+}
+
+// Statements & Blocks
+
+fn parse_stmt(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p >= limit {
+        fail_tok(c, p, "statement")
+        return limit
+    }
+    let k = tok_kind(c, p)
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    if k == 43 {
+        let mut cur = p + 1
+        let mut is_mut = 0
+        if cur < limit && tok_kind(c, cur) == 44 {
+            is_mut = 1
+            cur = cur + 1
+        }
+        if cur >= limit || tok_kind(c, cur) != 2 {
+            fail_tok(c, cur, "identifier after 'let'")
+            return limit
+        }
+        let vname = tok_str(c, cur)
+        cur = cur + 1
+        let mut ty_nd = -1
+        if cur < limit && is_type_start(tok_kind(c, cur)) {
+            let nx_ty = parse_type_node(c, cur, limit)
+            ty_nd = last_node(c)
+            if has_err(c) || nx_ty <= cur { return limit }
+            cur = nx_ty
+        }
+        cur = expect_tok(c, cur, limit, 20, "'='")
+        if has_err(c) { return limit }
+        cur = parse_expr_mode(c, cur, limit, true)
+        new_node(c, 120, ty_nd, last_node(c), is_mut, 0, vname, "", file, line)
+        return cur
+    }
+    if k == 50 {
+        let cur = parse_expr_mode(c, p + 1, limit, true)
+        new_node(c, 124, last_node(c), 0, 0, 0, "", "", file, line)
+        return cur
+    }
+    if k == 45 {
+        return parse_if_stmt(c, p, limit)
+    }
+    if k == 47 {
+        return parse_while_stmt(c, p, limit)
+    }
+    if k == 56 {
+        return parse_match_stmt(c, p, limit)
+    }
+    let mut cur = parse_expr_mode(c, p, limit, true)
+    let lhs = last_node(c)
+    if has_err(c) { return limit }
+    if cur < limit && tok_kind(c, cur) == 20 {
+        let nx = parse_expr_mode(c, cur + 1, limit, true)
+        let rhs = last_node(c)
+        if has_err(c) { return limit }
+        let lk = node_kind(c, lhs)
+        if lk == 134 {
+            let nm = node_s(c, lhs)
+            if nm == "result" {
+                set_err(c, 1, node_file(c, lhs), node_line(c, lhs), 1, "", "", "assignment target must be a variable identifier")
+                return limit
+            }
+            new_node(c, 121, rhs, 0, 0, 0, nm, "", node_file(c, lhs), node_line(c, lhs))
+            return nx
+        }
+        if lk == 137 && node_kind(c, node_a(c, lhs)) == 134 {
+            let obj_nm = node_s(c, node_a(c, lhs))
+            if obj_nm == "result" {
+                set_err(c, 1, node_file(c, lhs), node_line(c, lhs), 1, "", "", "cannot assign to field of 'result'")
+                return limit
+            }
+            new_node(c, 122, rhs, 0, 0, 0, obj_nm, node_s(c, lhs), node_file(c, lhs), node_line(c, lhs))
+            return nx
+        }
+        if lk == 138 {
+            let targ = node_a(c, lhs)
+            let tk = node_kind(c, targ)
+            if tk == 134 || (tk == 137 && node_kind(c, node_a(c, targ)) == 134) {
+                new_node(c, 123, targ, node_b(c, lhs), rhs, 0, "", "", node_file(c, lhs), node_line(c, lhs))
+                return nx
+            }
+        }
+        set_err(c, 1, node_file(c, lhs), node_line(c, lhs), 1, "", "", "assignment target must be a variable, field, or slice element")
+        return limit
+    }
+    new_node(c, 125, lhs, 0, 0, 0, "", "", node_file(c, lhs), node_line(c, lhs))
+    return cur
+}
+
+fn parse_block(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let mut cur = expect_tok(c, p, limit, 12, "'{'")
+    if has_err(c) { return limit }
+    let mut hd = -1
+    let mut tl = -1
+    while cur < limit && tok_kind(c, cur) != 13 && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        if tok_kind(c, cur) == 1 {
+            fail_tok(c, cur, "statement or '}'")
+            return limit
+        }
+        let nx = parse_stmt(c, cur, limit)
+        if has_err(c) { return limit }
+        if nx <= cur {
+            fail_tok(c, cur, "statement")
+            return limit
+        }
+        tl = list_append_tail(c, tl, last_node(c))
+        if hd < 0 { hd = tl }
+        cur = nx
+    }
+    cur = expect_tok(c, cur, limit, 13, "'}'")
+    set_last_node(c, hd)
+    return cur
+}
+
+fn parse_else_if(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    return parse_if_stmt(c, p, limit)
+}
+
+fn parse_if_stmt(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p >= limit {
+        fail_tok(c, p, "'if'")
+        return limit
+    }
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    let mut cur = parse_expr_mode(c, p + 1, limit, false)
+    let cond = last_node(c)
+    if has_err(c) { return limit }
+    cur = parse_block(c, cur, limit)
+    let then_blk = last_node(c)
+    if has_err(c) { return limit }
+    let mut else_blk = -1
+    let mut else_if = -1
+    if cur < limit && tok_kind(c, cur) == 46 {
+        cur = cur + 1
+        if cur < limit && tok_kind(c, cur) == 45 {
+            cur = parse_else_if(c, cur, limit)
+            else_if = last_node(c)
+        } else {
+            cur = parse_block(c, cur, limit)
+            else_blk = last_node(c)
+        }
+    }
+    new_node(c, 126, cond, then_blk, else_blk, else_if, "", "", file, line)
+    return cur
+}
+
+fn parse_while_stmt(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p >= limit {
+        fail_tok(c, p, "'while'")
+        return limit
+    }
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    let mut cur = parse_expr_mode(c, p + 1, limit, false)
+    let cond = last_node(c)
+    if has_err(c) { return limit }
+    if cur >= limit || tok_kind(c, cur) != 48 {
+        fail_tok(c, cur, "at least one 'invariant' clause in 'while' loop")
+        return limit
+    }
+    let mut ihd = -1
+    let mut itl = -1
+    while cur < limit && tok_kind(c, cur) == 48 && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let nx = parse_expr_mode(c, cur + 1, limit, false)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        itl = list_append_tail(c, itl, last_node(c))
+        if ihd < 0 { ihd = itl }
+        cur = nx
+    }
+    cur = expect_tok(c, cur, limit, 49, "'decreases' clause in 'while' loop")
+    if has_err(c) { return limit }
+    cur = parse_expr_mode(c, cur, limit, false)
+    let dec = last_node(c)
+    if has_err(c) { return limit }
+    cur = parse_block(c, cur, limit)
+    let body = last_node(c)
+    new_node(c, 127, cond, ihd, dec, body, "", "", file, line)
+    return cur
+}
+
+fn parse_match_stmt(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    if p >= limit {
+        fail_tok(c, p, "'match'")
+        return limit
+    }
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    let mut cur = parse_expr_mode(c, p + 1, limit, false)
+    let expr = last_node(c)
+    if has_err(c) { return limit }
+    cur = expect_tok(c, cur, limit, 12, "'{'")
+    cur = expect_tok(c, cur, limit, 57, "'ok'")
+    cur = expect_tok(c, cur, limit, 10, "'('")
+    if has_err(c) || cur >= limit || tok_kind(c, cur) != 2 {
+        if !has_err(c) { fail_tok(c, cur, "identifier in 'ok(...)' arm") }
+        return limit
+    }
+    let ok_param = tok_str(c, cur)
+    cur = expect_tok(c, cur + 1, limit, 11, "')'")
+    cur = expect_tok(c, cur, limit, 36, "'=>'")
+    if has_err(c) { return limit }
+    cur = parse_block(c, cur, limit)
+    let ok_body = last_node(c)
+    cur = expect_tok(c, cur, limit, 58, "'err'")
+    cur = expect_tok(c, cur, limit, 10, "'('")
+    if has_err(c) || cur >= limit || tok_kind(c, cur) != 2 {
+        if !has_err(c) { fail_tok(c, cur, "identifier in 'err(...)' arm") }
+        return limit
+    }
+    let err_param = tok_str(c, cur)
+    cur = expect_tok(c, cur + 1, limit, 11, "')'")
+    cur = expect_tok(c, cur, limit, 36, "'=>'")
+    if has_err(c) { return limit }
+    cur = parse_block(c, cur, limit)
+    let err_body = last_node(c)
+    cur = expect_tok(c, cur, limit, 13, "'}'")
+    new_node(c, 128, expr, ok_body, err_body, 0, ok_param, err_param, file, line)
+    return cur
+}
+
+// Top-level Declarations & Multi-file Imports
+
+fn parse_struct_decl(c Compiler, p int, limit int) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    if p + 1 >= limit || tok_kind(c, p + 1) != 2 {
+        fail_tok(c, p + 1, "struct name")
+        return limit
+    }
+    let sname = tok_str(c, p + 1)
+    let mut cur = expect_tok(c, p + 2, limit, 12, "'{'")
+    if has_err(c) { return limit }
+    let mut hd = -1
+    let mut tl = -1
+    while cur < limit && tok_kind(c, cur) != 13 && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        if tok_kind(c, cur) == 1 {
+            fail_tok(c, cur, "field or '}'")
+            return limit
+        }
+        if tok_kind(c, cur) != 2 {
+            fail_tok(c, cur, "field name")
+            return limit
+        }
+        let fname = tok_str(c, cur)
+        let fline = tok_line(c, cur)
+        let nx = parse_type_node(c, cur + 1, limit)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        let fnode = new_node(c, 111, last_node(c), 0, 0, 0, fname, "", file, fline)
+        tl = list_append_tail(c, tl, fnode)
+        if hd < 0 { hd = tl }
+        cur = nx
+        if cur < limit && tok_kind(c, cur) == 16 {
+            cur = cur + 1
+        }
+    }
+    cur = expect_tok(c, cur, limit, 13, "'}'")
+    let snode = new_node(c, 110, hd, 0, 0, 0, sname, "", file, line)
+    add_top_struct(c, snode)
+    return cur
+}
+
+fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool) int
+    requires p >= 0 && p <= limit && limit <= 65536
+    ensures  result >= p && result <= limit
+{
+    let file = tok_file(c, p)
+    let line = tok_line(c, p)
+    if p + 1 >= limit || tok_kind(c, p + 1) != 2 {
+        fail_tok(c, p + 1, "function name")
+        return limit
+    }
+    let fname = tok_str(c, p + 1)
+    if fname == "main" && !is_entry {
+        set_err(c, 1, file, line, tok_col(c, p + 1), "", "", "'main' can only be defined in the entry file")
+        return limit
+    }
+    let mut cur = expect_tok(c, p + 2, limit, 10, "'('")
+    if has_err(c) { return limit }
+    let mut phd = -1
+    let mut ptl = -1
+    while cur < limit && tok_kind(c, cur) != 11 && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        if tok_kind(c, cur) != 2 {
+            fail_tok(c, cur, "parameter name")
+            return limit
+        }
+        let pname = tok_str(c, cur)
+        let pline = tok_line(c, cur)
+        let nx = parse_type_node(c, cur + 1, limit)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        let pnd = new_node(c, 113, last_node(c), 0, 0, 0, pname, "", file, pline)
+        ptl = list_append_tail(c, ptl, pnd)
+        if phd < 0 { phd = ptl }
+        cur = nx
+        if cur < limit && tok_kind(c, cur) == 16 {
+            cur = cur + 1
+        }
+    }
+    cur = expect_tok(c, cur, limit, 11, "')'")
+    if has_err(c) { return limit }
+    cur = parse_type_node(c, cur, limit)
+    let ret_ty = last_node(c)
+    if has_err(c) { return limit }
+    let mut chd = -1
+    let mut ctl = -1
+    while cur < limit && (tok_kind(c, cur) == 51 || tok_kind(c, cur) == 52) && !has_err(c)
+        invariant cur >= p && cur <= limit
+        decreases limit - cur
+    {
+        let ckind = tok_str(c, cur)
+        let cline = tok_line(c, cur)
+        let nx = parse_expr_mode(c, cur + 1, limit, false)
+        if has_err(c) || nx <= cur + 1 { return limit }
+        let cnd = new_node(c, 114, last_node(c), 0, 0, 0, ckind, "", file, cline)
+        ctl = list_append_tail(c, ctl, cnd)
+        if chd < 0 { chd = ctl }
+        cur = nx
+    }
+    cur = parse_block(c, cur, limit)
+    let body = last_node(c)
+    let fnode = new_node(c, 112, phd, ret_ty, chd, body, fname, "", file, line)
+    add_top_fn(c, fnode)
+    return cur
+}
+
+// Pure path canonicalization & multi-file DFS loader
+
+fn path_dirname(path str) str {
+    let n = str_len(path)
+    let mut i = n - 1
+    while i >= 0 && str_byte_at(path, i) != 47
+        invariant i >= -1 && i < n
+        decreases i + 1
+    {
+        i = i - 1
+    }
+    if i < 0 { return "." }
+    if i == 0 { return "/" }
+    return str_slice(path, 0, i)
+}
+
+fn path_normalize(raw str) str {
+    let n = str_len(raw)
+    if n == 0 { return "." }
+    let is_abs = str_byte_at(raw, 0) == 47
+    let mut segs = slice_zeros_str(128)
+    let mut sc = 0
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        invariant sc >= 0 && sc <= 128 && segs.len == 128
+        decreases n - i
+    {
+        let i0 = i
+        while i < n && str_byte_at(raw, i) == 47
+            invariant i >= i0 && i <= n
+            decreases n - i
+        {
+            i = i + 1
+        }
+        let s = i
+        while i < n && str_byte_at(raw, i) != 47
+            invariant i >= s && i <= n
+            decreases n - i
+        {
+            i = i + 1
+        }
+        if i > s {
+            let part = str_slice(raw, s, i)
+            if part == "." {
+                let noop = 0
+            } else {
+                if part == ".." {
+                    if sc > 0 && segs[sc - 1] != ".." {
+                        sc = sc - 1
+                    } else {
+                        if !is_abs && sc < 128 {
+                            segs[sc] = ".."
+                            sc = sc + 1
+                        }
+                    }
+                } else {
+                    if sc < 128 {
+                        segs[sc] = part
+                        sc = sc + 1
+                    }
+                }
+            }
+        }
+    }
+    if sc == 0 {
+        if is_abs { return "/" }
+        return "."
+    }
+    let mut out = ""
+    if is_abs { out = "/" }
+    let mut k = 0
+    while k < sc
+        invariant k >= 0 && k <= sc && segs.len == 128
+        decreases sc - k
+    {
+        if k > 0 && str_len(out) <= 100000 {
+            out = str_concat(out, "/")
+        }
+        if str_len(out) <= 100000 && str_len(segs[k]) <= 100000 {
+            out = str_concat(out, segs[k])
+        }
+        k = k + 1
+    }
+    return out
+}
+
+fn resolve_import_path(importing_file str, rel str) str {
+    let rlen = str_len(rel)
+    if rlen > 0 && str_byte_at(rel, 0) == 47 {
+        return path_normalize(rel)
+    }
+    let dir = path_dirname(importing_file)
+    if dir == "." {
+        return path_normalize(rel)
+    }
+    if str_len(dir) <= 100000 && rlen <= 100000 {
+        return path_normalize(str_concat(dir, str_concat("/", rel)))
+    }
+    return path_normalize(rel)
+}
+
+fn check_module_cycle(c Compiler, path str) bool {
+    if c.meta.len <= 8 { return false }
+    let vc = c.meta[8]
+    let mut i = 0
+    while i < vc && i < 256
+        invariant i >= 0
+        decreases vc - i
+    {
+        if get_str(c, 332032 + i) == path {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn check_module_loaded(c Compiler, path str) bool {
+    if c.meta.len <= 7 { return false }
+    let mc = c.meta[7]
+    let mut i = 0
+    while i < mc && i < 256
+        invariant i >= 0
+        decreases mc - i
+    {
+        if get_str(c, 331776 + i) == path {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn build_cycle_msg(c Compiler, path str) str {
+    let mut out = "circular import detected: "
+    if c.meta.len <= 8 { return out }
+    let vc = c.meta[8]
+    let mut i = 0
+    while i < vc && i < 256
+        invariant i >= 0
+        decreases vc - i
+    {
+        let p = get_str(c, 332032 + i)
+        if str_len(out) <= 100000 && str_len(p) <= 100000 {
+            out = str_concat(out, str_concat(p, " -> "))
+        }
+        i = i + 1
+    }
+    if str_len(out) <= 100000 && str_len(path) <= 100000 {
+        return str_concat(out, path)
+    }
+    return out
+}
+
+fn parse_import_target(c Compiler, path str, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    return parse_module_rec(c, path, false, depth)
+}
+
+fn parse_module_rec(c Compiler, path str, is_entry bool, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    if has_err(c) { return 0 }
+    if check_module_cycle(c, path) {
+        set_err(c, 1, path, 1, 1, "", "", build_cycle_msg(c, path))
+        return 0
+    }
+    if check_module_loaded(c, path) {
+        return 0
+    }
+    if c.meta.len <= 8 || depth >= 64 || c.meta[8] >= 256 {
+        set_err(c, 1, path, 1, 1, "", "", "import depth or module table exceeded")
+        return 0
+    }
+    let mut st = c
+    let vidx = st.meta[8]
+    set_str(c, 332032 + vidx, path)
+    st.meta[8] = vidx + 1
+
+    if str_len(path) == 0 {
+        set_err(c, 1, path, 1, 1, "", "", "empty file path")
+        return 0
+    }
+    let read_res = fs_read(path)
+    match read_res {
+        ok(src) => {
+            let start_tok = st.meta[0]
+            tokenize_src(c, src, path)
+            let end_tok = st.meta[0]
+            if !has_err(c) && start_tok >= 0 && end_tok >= start_tok && end_tok <= 65536 {
+                let mut cur = start_tok
+                while cur < end_tok && tok_kind(c, cur) == 42 && !has_err(c)
+                    invariant cur >= start_tok && cur <= end_tok
+                    decreases end_tok - cur
+                {
+                    if cur + 1 >= end_tok || tok_kind(c, cur + 1) != 5 {
+                        fail_tok(c, cur + 1, "string path after 'import'")
+                        cur = end_tok
+                    } else {
+                        let imp_path = resolve_import_path(path, tok_str(c, cur + 1))
+                        parse_import_target(c, imp_path, depth + 1)
+                        cur = cur + 2
+                    }
+                }
+                while cur < end_tok && tok_kind(c, cur) != 1 && !has_err(c)
+                    invariant cur >= start_tok && cur <= end_tok
+                    decreases end_tok - cur
+                {
+                    let tk = tok_kind(c, cur)
+                    if tk == 41 {
+                        let nx = parse_struct_decl(c, cur, end_tok)
+                        if nx <= cur { cur = end_tok } else { cur = nx }
+                    } else {
+                        if tk == 40 {
+                            let nx = parse_fn_decl(c, cur, end_tok, is_entry)
+                            if nx <= cur { cur = end_tok } else { cur = nx }
+                        } else {
+                            fail_tok(c, cur, "top-level 'fn', 'struct', or 'import' declaration")
+                            cur = end_tok
+                        }
+                    }
+                }
+            }
+        }
+        err(msg) => {
+            if is_entry {
+                set_err(c, 1, path, 1, 1, "", "", safe_cat("cannot read source file: ", path))
+            } else {
+                set_err(c, 1, path, 1, 1, "", "", safe_cat("imported file not found: ", path))
+            }
+        }
+    }
+
+    if st.meta[8] > 0 {
+        st.meta[8] = st.meta[8] - 1
+    }
+    if !has_err(c) && st.meta[7] >= 0 && st.meta[7] < 256 {
+        let midx = st.meta[7]
+        set_str(c, 331776 + midx, path)
+        st.meta[7] = midx + 1
+    }
+    return 0
+}
+
+fn parse_program_file(c Compiler, entry_path str) int {
+    return parse_module_rec(c, path_normalize(entry_path), true, 0)
+}

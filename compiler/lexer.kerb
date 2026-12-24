@@ -1,0 +1,544 @@
+// Self-hosted Kerb v2.0.0 Lexer & Shared 4-Slice Compiler Arena State
+
+struct Compiler {
+    ints Slice<int>
+    strs Slice<str>
+    meta Slice<int>
+    diag Slice<str>
+}
+
+fn new_compiler() Compiler {
+    let mut meta = slice_zeros_int(32)
+    meta[9] = -1
+    meta[10] = -1
+    meta[11] = -1
+    meta[12] = -1
+    meta[18] = 5000
+    return Compiler {
+        ints: slice_zeros_int(1048576),
+        strs: slice_zeros_str(393216),
+        meta: meta,
+        diag: slice_zeros_str(16)
+    }
+}
+
+fn safe_cat(a str, b str) str {
+    if str_len(a) <= 1000000 && str_len(b) <= 1000000 {
+        return str_concat(a, b)
+    }
+    return a
+}
+
+fn safe_cat3(a str, b str, cc str) str {
+    return safe_cat(safe_cat(a, b), cc)
+}
+
+fn safe_cat4(a str, b str, cc str, d str) str {
+    return safe_cat(safe_cat3(a, b, cc), d)
+}
+
+fn has_err(c Compiler) bool {
+    if c.meta.len > 5 {
+        return c.meta[5] != 0
+    }
+    return true
+}
+
+fn get_int(c Compiler, idx int) int {
+    if idx >= 0 && idx < c.ints.len {
+        return c.ints[idx]
+    }
+    return 0
+}
+
+fn set_int(c Compiler, idx int, val int) int {
+    let mut st = c
+    if idx >= 0 && idx < st.ints.len {
+        st.ints[idx] = val
+    }
+    return 0
+}
+
+fn get_str(c Compiler, idx int) str {
+    if idx >= 0 && idx < c.strs.len {
+        return c.strs[idx]
+    }
+    return ""
+}
+
+fn set_str(c Compiler, idx int, val str) int {
+    let mut st = c
+    if idx >= 0 && idx < st.strs.len {
+        st.strs[idx] = val
+    }
+    return 0
+}
+
+fn set_err(c Compiler, stage int, file str, line int, col int, fn_name str, contract str, msg str) int {
+    let mut st = c
+    if st.meta.len > 17 && st.diag.len > 5 && st.meta[5] == 0 {
+        st.meta[5] = stage
+        st.meta[6] = line
+        st.meta[17] = col
+        st.diag[0] = file
+        st.diag[1] = fn_name
+        st.diag[2] = contract
+        st.diag[3] = msg
+    }
+    return 0
+}
+
+fn set_err_cex(c Compiler, stage int, file str, line int, col int, fn_name str, contract str, msg str, cex str, cex_json str) int {
+    let mut st = c
+    if st.meta.len > 17 && st.diag.len > 5 && st.meta[5] == 0 {
+        st.meta[5] = stage
+        st.meta[6] = line
+        st.meta[17] = col
+        st.diag[0] = file
+        st.diag[1] = fn_name
+        st.diag[2] = contract
+        st.diag[3] = msg
+        st.diag[4] = cex
+        st.diag[5] = cex_json
+    }
+    return 0
+}
+
+fn tok_kind(c Compiler, idx int) int {
+    if idx >= 0 && idx < 65536 {
+        return get_int(c, idx * 4)
+    }
+    return 1
+}
+
+fn tok_int(c Compiler, idx int) int {
+    if idx >= 0 && idx < 65536 {
+        return get_int(c, idx * 4 + 1)
+    }
+    return 0
+}
+
+fn tok_line(c Compiler, idx int) int {
+    if idx >= 0 && idx < 65536 {
+        return get_int(c, idx * 4 + 2)
+    }
+    return 0
+}
+
+fn tok_col(c Compiler, idx int) int {
+    if idx >= 0 && idx < 65536 {
+        return get_int(c, idx * 4 + 3)
+    }
+    return 0
+}
+
+fn tok_str(c Compiler, idx int) str {
+    if idx >= 0 && idx < 65536 {
+        return get_str(c, idx * 2)
+    }
+    return ""
+}
+
+fn tok_file(c Compiler, idx int) str {
+    if idx >= 0 && idx < 65536 {
+        return get_str(c, idx * 2 + 1)
+    }
+    return ""
+}
+
+fn push_tok(c Compiler, kind int, val str, ival int, file str, line int, col int) int {
+    let mut st = c
+    if st.meta.len <= 0 {
+        return -1
+    }
+    let idx = st.meta[0]
+    if idx < 0 || idx >= 65536 {
+        set_err(c, 1, file, line, col, "", "", "token arena capacity exceeded")
+        return -1
+    }
+    set_int(c, idx * 4, kind)
+    set_int(c, idx * 4 + 1, ival)
+    set_int(c, idx * 4 + 2, line)
+    set_int(c, idx * 4 + 3, col)
+    set_str(c, idx * 2, val)
+    set_str(c, idx * 2 + 1, file)
+    st.meta[0] = idx + 1
+    return idx
+}
+
+fn is_ident_start(ch int) bool {
+    return ch == 95 || (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90)
+}
+
+fn is_digit(ch int) bool {
+    return ch >= 48 && ch <= 57
+}
+
+fn is_space_ch(ch int) bool {
+    return ch == 32 || ch == 9 || ch == 13
+}
+
+fn kw_len2_3(text str, len int) int {
+    if len == 2 {
+        if text == "fn" { return 40 }
+        if text == "if" { return 45 }
+        if text == "ok" { return 57 }
+        return 2
+    }
+    if text == "let" { return 43 }
+    if text == "mut" { return 44 }
+    if text == "int" { return 59 }
+    if text == "f32" { return 60 }
+    if text == "str" { return 62 }
+    if text == "err" { return 58 }
+    return 2
+}
+
+fn kw_len4_5(text str, len int) int {
+    if len == 4 {
+        if text == "else" { return 46 }
+        if text == "true" { return 54 }
+        if text == "bool" { return 61 }
+        return 2
+    }
+    if text == "while" { return 47 }
+    if text == "false" { return 55 }
+    if text == "match" { return 56 }
+    if text == "Slice" { return 66 }
+    return 2
+}
+
+fn kw_len6_10(text str, len int) int {
+    if len == 6 {
+        if text == "struct" { return 41 }
+        if text == "import" { return 42 }
+        if text == "return" { return 50 }
+        if text == "result" { return 53 }
+        if text == "Tensor" { return 63 }
+        return 2
+    }
+    if len == 7 {
+        if text == "ensures" { return 52 }
+        if text == "Weights" { return 64 }
+        return 2
+    }
+    if len == 8 && text == "requires" { return 51 }
+    if len == 9 && text == "invariant" { return 48 }
+    if len == 9 && text == "decreases" { return 49 }
+    if len == 10 && text == "ToolResult" { return 65 }
+    return 2
+}
+
+fn keyword_kind(text str) int {
+    let n = str_len(text)
+    if n == 2 || n == 3 { return kw_len2_3(text, n) }
+    if n == 4 || n == 5 { return kw_len4_5(text, n) }
+    if n >= 6 && n <= 10 { return kw_len6_10(text, n) }
+    return 2
+}
+
+fn single_char_kind(ch int) int {
+    if ch == 40 { return 10 }
+    if ch == 41 { return 11 }
+    if ch == 123 { return 12 }
+    if ch == 125 { return 13 }
+    if ch == 91 { return 14 }
+    if ch == 93 { return 15 }
+    if ch == 44 { return 16 }
+    if ch == 58 { return 17 }
+    if ch == 60 { return 18 }
+    if ch == 62 { return 19 }
+    if ch == 61 { return 20 }
+    if ch == 43 { return 21 }
+    if ch == 45 { return 22 }
+    if ch == 42 { return 23 }
+    if ch == 47 { return 24 }
+    if ch == 37 { return 25 }
+    if ch == 33 { return 26 }
+    if ch == 46 { return 27 }
+    return 0
+}
+
+fn two_char_kind(c1 int, c2 int) int {
+    if c1 == 61 && c2 == 61 { return 30 }
+    if c1 == 33 && c2 == 61 { return 31 }
+    if c1 == 60 && c2 == 61 { return 32 }
+    if c1 == 62 && c2 == 61 { return 33 }
+    if c1 == 38 && c2 == 38 { return 34 }
+    if c1 == 124 && c2 == 124 { return 35 }
+    if c1 == 61 && c2 == 62 { return 36 }
+    return 0
+}
+
+fn parse_uint_dec(s str) int
+    ensures result >= 0
+{
+    let n = str_len(s)
+    let mut i = 0
+    let mut val = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        invariant val >= 0
+        decreases n - i
+    {
+        let ch = str_byte_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            let d = ch - 48
+            if val < 922337203685477580 || (val == 922337203685477580 && d <= 7) {
+                val = val * 10 + d
+            }
+        }
+        i = i + 1
+    }
+    return val
+}
+
+fn scan_comment_end(src str, i int, n int) int
+    requires i >= 0 && i <= n && n == str_len(src)
+    ensures  result >= i && result <= n
+{
+    let mut j = i
+    while j < n && str_byte_at(src, j) != 10
+        invariant j >= i && j <= n
+        decreases n - j
+    {
+        j = j + 1
+    }
+    return j
+}
+
+fn scan_ident_end(src str, i int, n int) int
+    requires i >= 0 && i < n && n == str_len(src)
+    ensures  result > i && result <= n
+{
+    let mut j = i + 1
+    while j < n && (is_ident_start(str_byte_at(src, j)) || is_digit(str_byte_at(src, j)))
+        invariant j >= i + 1 && j <= n
+        decreases n - j
+    {
+        j = j + 1
+    }
+    return j
+}
+
+fn scan_digits_end(src str, i int, n int) int
+    requires i >= 0 && i <= n && n == str_len(src)
+    ensures  result >= i && result <= n
+{
+    let mut j = i
+    while j < n && is_digit(str_byte_at(src, j))
+        invariant j >= i && j <= n
+        decreases n - j
+    {
+        j = j + 1
+    }
+    return j
+}
+
+fn decode_str_escapes(raw str) str {
+    let rlen = str_len(raw)
+    let mut k = 0
+    let mut decoded = ""
+    while k < rlen
+        invariant k >= 0 && k <= rlen
+        decreases rlen - k
+    {
+        let b = str_byte_at(raw, k)
+        if b == 92 {
+            if k + 1 < rlen {
+                let e = str_byte_at(raw, k + 1)
+                let mut rep = ""
+                if e == 110 { rep = "\n" }
+                if e == 116 { rep = "\t" }
+                if e == 34 { rep = "\"" }
+                if e == 92 { rep = "\\" }
+                if str_len(decoded) <= 1000000 {
+                    decoded = str_concat(decoded, rep)
+                }
+                k = k + 2
+            } else {
+                k = k + 1
+            }
+        } else {
+            let s = k
+            let mut k2 = k + 1
+            while k2 < rlen && str_byte_at(raw, k2) != 92
+                invariant k2 >= s + 1 && k2 <= rlen
+                decreases rlen - k2
+            {
+                k2 = k2 + 1
+            }
+            if str_len(decoded) <= 1000000 && k2 - s <= 1000000 {
+                decoded = str_concat(decoded, str_slice(raw, s, k2))
+            }
+            k = k2
+        }
+    }
+    return decoded
+}
+
+fn scan_str_token(c Compiler, src str, start int, n int, file str, line int, col int) int
+    requires start >= 0 && start < n && n == str_len(src) && n <= 100000000
+    requires line >= 1 && line <= n + 1 && col >= 1 && col <= n + 1
+    ensures  result > start && result <= n
+{
+    let mut j = start + 1
+    let mut ccol = col + 1
+    let mut has_esc = false
+    let mut closed = false
+    let mut escaped = false
+    while j < n && !closed && !has_err(c)
+        invariant j >= start + 1 && j <= n
+        invariant ccol >= col + 1 && ccol <= col + (j - start)
+        decreases n - j
+    {
+        let ch = str_byte_at(src, j)
+        if escaped {
+            if ch != 110 && ch != 116 && ch != 34 && ch != 92 {
+                let mut msg = "invalid escape in string literal"
+                if ch != 10 {
+                    msg = str_concat("invalid escape '\\", str_concat(str_slice(src, j, j + 1), "' in string literal"))
+                }
+                set_err(c, 1, file, line, ccol - 1, "", "", msg)
+                return n
+            }
+            escaped = false
+            j = j + 1
+            ccol = ccol + 1
+        } else {
+            if ch == 34 {
+                closed = true
+                j = j + 1
+                ccol = ccol + 1
+            } else {
+                if ch == 10 {
+                    set_err(c, 1, file, line, col, "", "", "unterminated string literal")
+                    return j
+                }
+                if ch == 92 {
+                    has_esc = true
+                    escaped = true
+                }
+                j = j + 1
+                ccol = ccol + 1
+            }
+        }
+    }
+    if !closed && !has_err(c) {
+        set_err(c, 1, file, line, col, "", "", "unterminated string literal")
+        return n
+    }
+    if has_err(c) {
+        return j
+    }
+    let mut raw = ""
+    if j - 1 >= start + 1 {
+        raw = str_slice(src, start + 1, j - 1)
+    }
+    if !has_esc {
+        push_tok(c, 5, raw, 0, file, line, col)
+        return j
+    }
+    push_tok(c, 5, decode_str_escapes(raw), 0, file, line, col)
+    return j
+}
+
+fn tokenize_step(c Compiler, src str, n int, file str, i int, line int, col int, out Slice<int>) int
+    requires out.len >= 2 && n == str_len(src) && n <= 100000000
+    requires i >= 0 && i < n
+    requires line >= 1 && line <= i + 1 && col >= 1 && col <= i + 1
+    ensures  result > i && result <= n
+{
+    let mut o = out
+    o[0] = line
+    o[1] = col
+    let ch = str_byte_at(src, i)
+    if is_space_ch(ch) {
+        o[1] = col + 1
+        return i + 1
+    }
+    if ch == 10 {
+        o[0] = line + 1
+        o[1] = 1
+        return i + 1
+    }
+    if ch == 47 && i + 1 < n && str_byte_at(src, i + 1) == 47 {
+        let end = scan_comment_end(src, i + 2, n)
+        o[1] = col + (end - i)
+        return end
+    }
+    if is_ident_start(ch) {
+        let end = scan_ident_end(src, i, n)
+        let word = str_slice(src, i, end)
+        push_tok(c, keyword_kind(word), word, 0, file, line, col)
+        o[1] = col + (end - i)
+        return end
+    }
+    if is_digit(ch) {
+        let mut end = scan_digits_end(src, i + 1, n)
+        let mut kind = 3
+        if end + 1 < n && str_byte_at(src, end) == 46 && is_digit(str_byte_at(src, end + 1)) {
+            kind = 4
+            end = scan_digits_end(src, end + 2, n)
+        }
+        let lit = str_slice(src, i, end)
+        let mut ival = 0
+        if kind == 3 {
+            ival = parse_uint_dec(lit)
+        }
+        push_tok(c, kind, lit, ival, file, line, col)
+        o[1] = col + (end - i)
+        return end
+    }
+    if ch == 34 {
+        let end = scan_str_token(c, src, i, n, file, line, col)
+        o[1] = col + (end - i)
+        return end
+    }
+    if i + 1 < n {
+        let tk2 = two_char_kind(ch, str_byte_at(src, i + 1))
+        if tk2 != 0 {
+            push_tok(c, tk2, str_slice(src, i, i + 2), 0, file, line, col)
+            o[1] = col + 2
+            return i + 2
+        }
+    }
+    let tk1 = single_char_kind(ch)
+    if tk1 != 0 {
+        push_tok(c, tk1, str_slice(src, i, i + 1), 0, file, line, col)
+        o[1] = col + 1
+        return i + 1
+    }
+    set_err(c, 1, file, line, col, "", "", str_concat("unexpected character '", str_concat(str_slice(src, i, i + 1), "'")))
+    o[1] = col + 1
+    return i + 1
+}
+
+fn tokenize_src(c Compiler, src str, file str) int {
+    let n = str_len(src)
+    if n > 100000000 {
+        set_err(c, 1, file, 1, 1, "", "", "source file exceeds 100 MB limit")
+        return 0
+    }
+    let pos = slice_zeros_int(2)
+    let mut i = 0
+    let mut line = 1
+    let mut col = 1
+    while i < n && !has_err(c)
+        invariant i >= 0 && i <= n
+        invariant line >= 1 && line <= i + 1
+        invariant col >= 1 && col <= i + 1
+        decreases n - i
+    {
+        let next_i = tokenize_step(c, src, n, file, i, line, col, pos)
+        i = next_i
+        let nl = pos[0]
+        let nc = pos[1]
+        if nl >= 1 && nl <= i + 1 { line = nl } else { line = i + 1 }
+        if nc >= 1 && nc <= i + 1 { col = nc } else { col = i + 1 }
+    }
+    if !has_err(c) {
+        push_tok(c, 1, "", 0, file, line, col)
+    }
+    return 0
+}

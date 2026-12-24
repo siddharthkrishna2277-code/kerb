@@ -52,6 +52,7 @@ BUILTIN_CALLS = {
     "tensor_print_4d": "kerb_tensor_print_4d_f32",
     "fs_read": "kerb_fs_read",
     "fs_write": "kerb_fs_write",
+    "fs_append": "kerb_fs_append",
     "exec_cmd": "kerb_exec_cmd",
     "print": "kerb_print",
     "path_safe": "kerb_path_safe",
