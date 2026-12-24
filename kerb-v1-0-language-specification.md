@@ -1,10 +1,10 @@
-# Plumb (`.plmb`) — v1.0 Language Specification
+# Kerb (`.kerb`) — v1.0 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Plumb v1.0**.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Kerb v1.0**.
 
-Plumb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/plumb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
+Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
 
 ---
 
@@ -12,7 +12,7 @@ Plumb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`pa
 
 ### 2.1 File Format & Comments
 
-* **Extension:** `.plmb` (UTF-8 encoded).
+* **Extension:** `.kerb` (UTF-8 encoded).
 * **Line Comments:** `// ...` until newline. (No block comments in v1.0 to keep lexing unambiguous.)
 * **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required.
 
@@ -95,7 +95,7 @@ ExprStmt       ::= Expr
 
 ## 4. Static Type System
 
-Plumb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
+Kerb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
 
 ### 4.1 Scalar Types
 
@@ -104,9 +104,9 @@ Plumb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
 | `int` | Signed 64-bit integer; overflow is a proof failure, never wraparound (see below) | `z3.Int` constrained to `[-2^63, 2^63 - 1]` | `int64_t` (`<stdint.h>`) |
 | `f32` | 32-bit IEEE 754 float | Opaque / Real approx. (bounds checked via int dims) | `float` |
 | `bool` | Boolean (`true` / `false`) | `z3.Bool` | `bool` (`<stdbool.h>`) |
-| `str` | Immutable UTF-8 string | Abstract `len >= 0` | `PlumbStr { const char *data; int64_t len; }` |
+| `str` | Immutable UTF-8 string | Abstract `len >= 0` | `KerbStr { const char *data; int64_t len; }` |
 
-**`int` overflow rule (normative):** Plumb `int` is exactly C99 `int64_t` — it is a bounded 64-bit type, not an unbounded integer. The Stage 3 Z3 verifier must prove, for every arithmetic operation (`+`, `-`, `*`, unary `-`, `/`, `%`, and every derived quantity such as `rows * cols * 4` or `offset + (rows * cols * 4)`), that the mathematical result stays inside `[-2^63, 2^63 - 1]`; the corner case `INT64_MIN / -1` is an overflow obligation too. If overflow cannot be proven (`sat`/`unknown`), the build aborts before code generation. Generated C99 therefore never relies on signed-overflow undefined behavior.
+**`int` overflow rule (normative):** Kerb `int` is exactly C99 `int64_t` — it is a bounded 64-bit type, not an unbounded integer. The Stage 3 Z3 verifier must prove, for every arithmetic operation (`+`, `-`, `*`, unary `-`, `/`, `%`, and every derived quantity such as `rows * cols * 4` or `offset + (rows * cols * 4)`), that the mathematical result stays inside `[-2^63, 2^63 - 1]`; the corner case `INT64_MIN / -1` is an overflow obligation too. If overflow cannot be proven (`sat`/`unknown`), the build aborts before code generation. Generated C99 therefore never relies on signed-overflow undefined behavior.
 
 ### 4.2 AI-Native & Tool Types
 
@@ -114,15 +114,15 @@ Plumb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
   * Represents a 2D numeric buffer (1D vectors are represented as `[1, N]` or `[N, 1]` in v1.0 for simplicity).
   * Carries compile-time-accessible integer properties: `.rows` and `.cols` (both implicitly guaranteed `> 0`).
   * `DType` is one of `f32` (4 bytes/elem), `i8` (1 byte/elem), or `q4` (4-bit quantized, 0.5 bytes/elem, requires even element count).
-  * C99 mapping: `PlumbTensor { int64_t id; int64_t rows; int64_t cols; }`, a handle into the fixed arena in `runtime/plumb_kernels.c`.
+  * C99 mapping: `KerbTensor { int64_t id; int64_t rows; int64_t cols; }`, a handle into the fixed arena in `runtime/kerb_kernels.c`.
 * **`Weights`**
   * Represents a read-only, memory-mapped (`mmap`) binary weight file.
   * Carries compile-time-accessible integer property: `.size` (total file size in bytes, guaranteed `>= 0`).
-  * C99 mapping: `PlumbWeights { int64_t id; int64_t size; }`.
+  * C99 mapping: `KerbWeights { int64_t id; int64_t size; }`.
 * **`ToolResult<T>`**
   * Discriminated union: either `ok(value: T)` or `err(message: str)`.
   * Must be explicitly unwrapped using `match`—unhandled errors are a compile-time error.
-  * C99 mapping: a tagged struct, e.g. `typedef struct { bool is_ok; T value; PlumbStr err; } PlumbToolResult_T;`, matched by the generated `if (res.is_ok) { ... } else { ... }`.
+  * C99 mapping: a tagged struct, e.g. `typedef struct { bool is_ok; T value; KerbStr err; } KerbToolResult_T;`, matched by the generated `if (res.is_ok) { ... } else { ... }`.
 
 ---
 
@@ -151,18 +151,18 @@ The build has three fail-closed gates; no binary survives a failure at any of th
 **Gate 1 — Source-level Z3 proof (Stage 3, before any C is generated):**
 
 * **`unsat`:** Verification passes; C99 code generation may proceed.
-* **`sat`:** Verification fails. `plumbc` prints the exact file, line number, violated contract, and Z3 counter-example model, then exits with status code `1`. No C file is generated.
-* **`unknown`:** Solver timed out. `plumbc` prints a timeout diagnostic and exits with status code `1`.
+* **`sat`:** Verification fails. `kerbc` prints the exact file, line number, violated contract, and Z3 counter-example model, then exits with status code `1`. No C file is generated.
+* **`unknown`:** Solver timed out. `kerbc` prints a timeout diagnostic and exits with status code `1`.
 
-**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile the generated C99 together with `runtime/plumb_kernels.c` using `-O3 -mavx2 -Wall -Werror`. Any diagnostic fails the build and no binary is promoted.
+**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile the generated C99 together with `runtime/kerb_kernels.c` using `-O3 -mavx2 -Wall -Werror`. Any diagnostic fails the build and no binary is promoted.
 
-**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Plumb function's real instructions, with `plumb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. If the machine code violates an `ensures`, reaches a crash/invalid path, or cannot be fully confirmed within budget, `plumbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered.
+**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. If the machine code violates an `ensures`, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered.
 
 ---
 
 ## 6. Standard Built-in Primitives (v1.0)
 
-All built-in primitives are implemented in `runtime/plumb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Plumb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
+All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Kerb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
 
 ### 6.1 Weights & Tensor Primitives
 
@@ -228,7 +228,7 @@ fn print(msg str) int
 
 ## 7. Reference Examples
 
-### 7.1 Verified AI Linear Layer (`examples/linear_layer.plmb`)
+### 7.1 Verified AI Linear Layer (`examples/linear_layer.kerb`)
 
 ```go
 fn linear_relu(
@@ -248,7 +248,7 @@ fn linear_relu(
 }
 ```
 
-### 7.2 Failing Shape Proof (`examples/broken_shape.plmb`)
+### 7.2 Failing Shape Proof (`examples/broken_shape.kerb`)
 
 ```go
 fn broken_linear(
@@ -267,10 +267,10 @@ fn broken_linear(
 }
 ```
 
-**Expected `plumbc` Output:**
+**Expected `kerbc` Output:**
 
 ```text
-[VERIFY FAILED] examples/broken_shape.plmb:12 in broken_linear
+[VERIFY FAILED] examples/broken_shape.kerb:12 in broken_linear
   Violated contract: matmul requires a.cols == b.rows
   Counter-example:
     x.cols  = 4
@@ -278,7 +278,7 @@ fn broken_linear(
 Build aborted at Stage 3 (Z3). No C generated. No binary emitted.
 ```
 
-### 7.3 Verified AI Agent File Tool (`examples/safe_file_tool.plmb`)
+### 7.3 Verified AI Agent File Tool (`examples/safe_file_tool.kerb`)
 
 ```go
 fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>
@@ -290,7 +290,7 @@ fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>
 }
 
 fn main() int {
-    let res = write_generated_code("hello.txt", "verified by plumb", 1024)
+    let res = write_generated_code("hello.txt", "verified by kerb", 1024)
     match res {
         ok(saved) => {
             print("File written successfully.")
@@ -315,7 +315,7 @@ Stage 6 exists to catch a hypothetical codegen/compiler defect: source-level Z3 
 Binary deleted. Build aborted. No binary emitted.
 ```
 
-`plumbc build` then exits with status code `1`; the `-o` output path does not exist afterwards.
+`kerbc build` then exits with status code `1`; the `-o` output path does not exist afterwards.
 
 ---
 
@@ -326,4 +326,4 @@ To keep v1.0 auditable and fast to build on 12 GB RAM, the following are deferre
 * `for` / `while` loops with explicit `invariant` blocks (v1.1)
 * User-defined `struct` types and generic functions (v1.2)
 * 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.3)
-* Self-hosted `plumbc` compiler written in Plumb (v2.0)
+* Self-hosted `kerbc` compiler written in Kerb (v2.0)

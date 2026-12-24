@@ -1,37 +1,37 @@
-# Plumb (`.plmb`) — System Architecture
+# Kerb (`.kerb`) — System Architecture
 
 ## 1. Executive Summary & Core Philosophy
 
-**Plumb** is a standalone, Go-derived, statically typed programming language engineered specifically **for AI systems**:
+**Kerb** is a standalone, Go-derived, statically typed programming language engineered specifically **for AI systems**:
 
 1. **AI Model Execution & Weights:** Native, compile-time-verified `Tensor` and `Weights` primitives for efficient inference, quantization, and layer orchestration.
 2. **AI Developer Tools & Coding Agents:** Native, contract-verified filesystem, process, and structured data primitives for building reliable agent harnesses and software-engineering tools.
 
-Plumb enforces a strict **verify-before-build** invariant: **no executable survives unless (a) all functional contracts, tensor dimensions, and memory/weight bounds are mathematically proven by Z3 at source level *before* any C code is generated, (b) the generated C99 compiles cleanly with `gcc`/`clang`, and (c) the actual x86-64 ELF binary is loaded into `angr` and symbolically confirmed to still obey those contracts with no reachable crash or invalid path. Any failure deletes the binary and aborts the build.**
+Kerb enforces a strict **verify-before-build** invariant: **no executable survives unless (a) all functional contracts, tensor dimensions, and memory/weight bounds are mathematically proven by Z3 at source level *before* any C code is generated, (b) the generated C99 compiles cleanly with `gcc`/`clang`, and (c) the actual x86-64 ELF binary is loaded into `angr` and symbolically confirmed to still obey those contracts with no reachable crash or invalid path. Any failure deletes the binary and aborts the build.**
 
 ### Core Design Pillars
 
 * **AI-Friendly Grammar:** Minimal, explicit Go-lite syntax. No inheritance, no operator overloading, no exceptions, no implicit type coercion, and no hidden heap allocations.
 * **Zero-Bug Compilation Gate:** Functions declare `requires` (preconditions) and `ensures` (postconditions). If Z3 finds *any* counter-example—or returns `unknown`—the build aborts immediately, before code generation.
-* **Machine-Code Confirmation:** Immediately after native compilation, `angr` symbolically executes the real x86-64 instructions of each compiled Plumb function and confirms the machine code still obeys `requires`/`ensures` and cannot hit crash/invalid paths.
-* **Native Hardware Speed:** Dense linear algebra (`matmul`, `dot`, `dequant`), `mmap` weight loading, and OS syscalls execute in a tiny, fixed, manually audited C/AVX2 kernel library (`plumb_kernels.c`) that the generated C99 calls directly, *only after* Z3 has proven all buffer sizes and tensor shapes.
-* **100% Open Distribution:** The distributed toolchain is permissively licensed (MIT for `z3-solver` and `plumb_kernels.c`; BSD-2-Clause for `angr`). `gcc`/`clang` are ordinary system compilers. Compiled Plumb binaries are standalone x86-64 Linux ELF executables with zero runtime dependency on Python, Z3, `angr`, or any compiler.
+* **Machine-Code Confirmation:** Immediately after native compilation, `angr` symbolically executes the real x86-64 instructions of each compiled Kerb function and confirms the machine code still obeys `requires`/`ensures` and cannot hit crash/invalid paths.
+* **Native Hardware Speed:** Dense linear algebra (`matmul`, `dot`, `dequant`), `mmap` weight loading, and OS syscalls execute in a tiny, fixed, manually audited C/AVX2 kernel library (`kerb_kernels.c`) that the generated C99 calls directly, *only after* Z3 has proven all buffer sizes and tensor shapes.
+* **100% Open Distribution:** The distributed toolchain is permissively licensed (MIT for `z3-solver` and `kerb_kernels.c`; BSD-2-Clause for `angr`). `gcc`/`clang` are ordinary system compilers. Compiled Kerb binaries are standalone x86-64 Linux ELF executables with zero runtime dependency on Python, Z3, `angr`, or any compiler.
 
 ---
 
 ## 2. Target Hardware & Toolchain Budget
 
-Plumb is engineered to build and verify smoothly on modest local hardware without multi-hour builds or 64 GB RAM requirements.
+Kerb is engineered to build and verify smoothly on modest local hardware without multi-hour builds or 64 GB RAM requirements.
 
 | Component | Specification / Tool | License | Role | Peak RAM Budget |
 | :--- | :--- | :--- | :--- | :--- |
 | **Host Hardware** | Intel Core i5-8250U (x86-64, AVX2), 12 GB RAM | — | Local development & compilation target | < 2.0 GB total |
-| **Bootstrap Compiler** | `plumbc` (Python 3) | MIT (Plumb's own code) | Frontend, type/shape checker, Z3 bridge, C99 codegen, build driver | ~50–120 MB |
+| **Bootstrap Compiler** | `kerbc` (Python 3) | MIT (Kerb's own code) | Frontend, type/shape checker, Z3 bridge, C99 codegen, build driver | ~50–120 MB |
 | **SMT Verifier** | `z3-solver` (`pip install z3-solver`) | MIT | Proves contracts, tensor shapes, weight bounds, and `int64_t` overflow safety at source level | ~100–500 MB |
-| **Native Compiler** | `gcc` / `clang` (system `cc`) | System compiler (not redistributed) | Compiles generated C99 + `plumb_kernels.c` (`-O3 -mavx2 -Wall -Werror`) into a standalone x86-64 ELF | ~50–150 MB |
+| **Native Compiler** | `gcc` / `clang` (system `cc`) | System compiler (not redistributed) | Compiles generated C99 + `kerb_kernels.c` (`-O3 -mavx2 -Wall -Werror`) into a standalone x86-64 ELF | ~50–150 MB |
 | **Binary Verifier** | `angr` (`pip install angr`) | BSD-2-Clause | Symbolically executes the compiled ELF; confirms machine code obeys contracts | ~200 MB–1.0 GB |
 
-> **Critical Constraint:** Peak RAM for compiler + Z3 + `angr` combined must stay **under 2 GB** on the 12 GB target. `angr` therefore treats every `plumb_kernels.c` call as a hooked contract (see Stage 6) instead of symbolically executing AVX2 kernel loops, which keeps binary verification fast and small.
+> **Critical Constraint:** Peak RAM for compiler + Z3 + `angr` combined must stay **under 2 GB** on the 12 GB target. `angr` therefore treats every `kerb_kernels.c` call as a hooked contract (see Stage 6) instead of symbolically executing AVX2 kernel loops, which keeps binary verification fast and small.
 
 ---
 
@@ -40,11 +40,11 @@ Plumb is engineered to build and verify smoothly on modest local hardware withou
 Compilation is strictly sequential and fail-fast. No C file is generated if Stages 1–3 fail, and no binary survives if Stage 5 or Stage 6 fails.
 
 ```text
-  [ .plmb Source ]
+  [ .kerb Source ]
          │
          ▼
   Stage 1: Frontend (lexer.py -> parser.py -> ast_nodes.py)
-         │  Parses Go-lite .plmb syntax, requires/ensures contracts,
+         │  Parses Go-lite .kerb syntax, requires/ensures contracts,
          │  and Tensor/Weights/ToolResult types into a typed AST
          ▼
   Stage 2: Type & Shape Checker (typecheck.py)
@@ -60,11 +60,11 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
          ▼
   Stage 5: Native Build (backend.py + gcc/clang)
          │  gcc/clang (-O3 -mavx2 -Wall -Werror) compiles generated C99
-         │  directly with runtime/plumb_kernels.c -> standalone x86-64 ELF
+         │  directly with runtime/kerb_kernels.c -> standalone x86-64 ELF
          ▼
   Stage 6: Machine-Code Confirmation (verify_binary.py + angr)
          │  Symbolically executes the real ELF instructions of each
-         │  Plumb function; kernel calls hooked as contracts
+         │  Kerb function; kernel calls hooked as contracts
          │  [FAIL on mismatch/crash path -> DELETE binary & ABORT]
          ▼
   [ Standalone x86-64 Linux Executable — verified twice ]
@@ -73,7 +73,7 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
 ### Stage 1: Frontend (`lexer.py`, `parser.py`, `ast_nodes.py`)
 
 * **Lexer:** Produces a flat stream of tokens with exact `(file, line, col)` source spans for precise error and counter-example reporting.
-* **Parser:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.plmb` syntax, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `ToolResult<T>`, immutable `let` bindings, `if`/`else` expressions, and `ToolResult<T>` matching.
+* **Parser:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.kerb` syntax, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `ToolResult<T>`, immutable `let` bindings, `if`/`else` expressions, and `ToolResult<T>` matching.
 * **AST:** Immutable Python `@dataclass` nodes representing the complete program.
 
 ### Stage 2: Type & Shape Checker (`typecheck.py`)
@@ -85,7 +85,7 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
 
 ### Stage 3: Source-Level Proof (`verifier.py` + `z3-solver`)
 
-Plumb uses **modular verification**: each function is verified independently against its own contract and the contracts of the functions it calls (never by blindly inlining entire call graphs). This stage completes — and can fail the build — *before* any C code exists.
+Kerb uses **modular verification**: each function is verified independently against its own contract and the contracts of the functions it calls (never by blindly inlining entire call graphs). This stage completes — and can fail the build — *before* any C code exists.
 
 For every function $f(p_1, \dots, p_n) \to \text{result}$:
 
@@ -110,7 +110,7 @@ For every function $f(p_1, \dots, p_n) \to \text{result}$:
    * Assert `Not(And(f.ensures))`.
    * Run `solver.check()` with a configurable per-function timeout (default: `5000ms`).
    * **`unsat`:** Mathematically proven.
-   * **`sat`:** Extract `solver.model()`, map Z3 variables back to Plumb parameter names, and halt the build.
+   * **`sat`:** Extract `solver.model()`, map Z3 variables back to Kerb parameter names, and halt the build.
    * **`unknown`:** Halt the build (unproven code is never compiled).
 
 ### Stage 4: C99 Code Generation (`codegen_c.py`)
@@ -118,17 +118,17 @@ For every function $f(p_1, \dots, p_n) \to \text{result}$:
 Once Stage 3 succeeds for every function:
 
 * All `requires` and `ensures` clauses are erased (zero runtime overhead).
-* Plumb AST nodes translate 1-to-1 into clean, flat, deterministic **C99**:
-  * Plumb `int` $\to$ C `int64_t` (with `<stdint.h>`); `f32` $\to$ `float`; `bool` $\to$ `bool` (`<stdbool.h>`); `str` $\to$ `PlumbStr` (`const char *data; int64_t len`).
-  * Plumb `let x = e` $\to$ a C99 block-scoped declaration `int64_t x = e;` (type per the Stage 2 checker).
-  * Plumb `if c { a } else { b }` $\to$ C99 `if (c) { ... } else { ... }`.
-  * Plumb `ToolResult<T>` $\to$ a tagged C struct, e.g. `typedef struct { bool is_ok; T value; PlumbStr err; } PlumbToolResult_T;`, matched by C99 `if (res.is_ok) { ... } else { ... }`.
-  * Plumb `Tensor<...>` $\to$ `PlumbTensor` and `Weights` $\to$ `PlumbWeights` handle structs (see Section 4).
-  * Plumb built-in AI/tool primitives $\to$ direct C99 calls into `runtime/plumb_kernels.c` (`plumb_matmul_f32(...)`, `plumb_weights_open(...)`, `plumb_fs_read(...)`, etc.). Plumb code and kernels are both C, so there is **zero FFI glue** — no translation layer, no byte-array encoding, no boundary to cross.
+* Kerb AST nodes translate 1-to-1 into clean, flat, deterministic **C99**:
+  * Kerb `int` $\to$ C `int64_t` (with `<stdint.h>`); `f32` $\to$ `float`; `bool` $\to$ `bool` (`<stdbool.h>`); `str` $\to$ `KerbStr` (`const char *data; int64_t len`).
+  * Kerb `let x = e` $\to$ a C99 block-scoped declaration `int64_t x = e;` (type per the Stage 2 checker).
+  * Kerb `if c { a } else { b }` $\to$ C99 `if (c) { ... } else { ... }`.
+  * Kerb `ToolResult<T>` $\to$ a tagged C struct, e.g. `typedef struct { bool is_ok; T value; KerbStr err; } KerbToolResult_T;`, matched by C99 `if (res.is_ok) { ... } else { ... }`.
+  * Kerb `Tensor<...>` $\to$ `KerbTensor` and `Weights` $\to$ `KerbWeights` handle structs (see Section 4).
+  * Kerb built-in AI/tool primitives $\to$ direct C99 calls into `runtime/kerb_kernels.c` (`kerb_matmul_f32(...)`, `kerb_weights_open(...)`, `kerb_fs_read(...)`, etc.). Kerb code and kernels are both C, so there is **zero FFI glue** — no translation layer, no byte-array encoding, no boundary to cross.
 
 ### Stage 5: Native Build (`backend.py` + `gcc`/`clang`)
 
-1. Invoke `gcc`/`clang` (system `cc`) on the generated C99 file together with `runtime/plumb_kernels.c`, with `-O3 -mavx2 -Wall -Werror`, producing a standalone x86-64 Linux ELF binary.
+1. Invoke `gcc`/`clang` (system `cc`) on the generated C99 file together with `runtime/kerb_kernels.c`, with `-O3 -mavx2 -Wall -Werror`, producing a standalone x86-64 Linux ELF binary.
 2. Any compiler warning is an error (`-Werror`); a failed build produces no surviving binary.
 3. The binary is written to a temporary build path first — it only becomes the requested output after Stage 6 passes.
 
@@ -137,43 +137,43 @@ Once Stage 3 succeeds for every function:
 Immediately after compilation, before the binary is handed to the user:
 
 1. Load the actual x86-64 ELF into `angr` (`pip install angr`, BSD-2-Clause).
-2. For each compiled Plumb function, symbolically execute its **real x86-64 instructions**, starting from the function's entry point with symbolic inputs constrained by its `requires` contract (argument registers/stack slots concretized per the Stage 4 calling convention).
-3. **Hook the kernels:** every call into `plumb_kernels.c` (`plumb_matmul_f32`, `plumb_weights_open`, `plumb_fs_read`, …) is replaced by a hooked contract — `angr` assumes the kernel's documented `ensures` for its return values and constrains its arguments to the proven `requires`, instead of executing AVX2 loops symbolically. Symbolic execution therefore never stalls on kernel internals.
+2. For each compiled Kerb function, symbolically execute its **real x86-64 instructions**, starting from the function's entry point with symbolic inputs constrained by its `requires` contract (argument registers/stack slots concretized per the Stage 4 calling convention).
+3. **Hook the kernels:** every call into `kerb_kernels.c` (`kerb_matmul_f32`, `kerb_weights_open`, `kerb_fs_read`, …) is replaced by a hooked contract — `angr` assumes the kernel's documented `ensures` for its return values and constrains its arguments to the proven `requires`, instead of executing AVX2 loops symbolically. Symbolic execution therefore never stalls on kernel internals.
 4. Confirm, over the explored paths, that:
    * the function's `ensures` postconditions hold on return,
    * no path reaches a crash or invalid-path sink (undefined behavior traps, out-of-contract kernel calls, unresolvable jumps, or `angr` errors), and
    * exploration terminates within the configured state/time budget with every path accounted for.
-5. **Fail-closed:** if `angr` finds any mismatch, crash/invalid path, or unconfirmed path, `plumbc` **deletes the binary and aborts the build** with a diagnostic naming the function and failing path. No binary survives a Stage 6 failure.
+5. **Fail-closed:** if `angr` finds any mismatch, crash/invalid path, or unconfirmed path, `kerbc` **deletes the binary and aborts the build** with a diagnostic naming the function and failing path. No binary survives a Stage 6 failure.
 
 ---
 
 ## 4. Dual-Layer Runtime Architecture
 
-To achieve both **source-level proof** and **machine-code confirmation** plus **real-world AI performance** on a 12 GB laptop, Plumb separates execution into two cleanly isolated planes:
+To achieve both **source-level proof** and **machine-code confirmation** plus **real-world AI performance** on a 12 GB laptop, Kerb separates execution into two cleanly isolated planes:
 
 ### Plane A: The Verified Control & Logic Plane (Generated C99 Machine Code)
 
 * **What runs here:** Model layer graphs, attention/MLP routing, token sampling logic, KV-cache index math, AI agent state machines, tool dispatchers, and prompt assembly — all emitted as plain C99 by Stage 4 and compiled natively in Stage 5.
-* **Guarantees:** Source logic proven by Z3 in Stage 3; the compiled x86-64 instructions of each Plumb function re-confirmed by `angr` in Stage 6.
+* **Guarantees:** Source logic proven by Z3 in Stage 3; the compiled x86-64 instructions of each Kerb function re-confirmed by `angr` in Stage 6.
 
-### Plane B: The Audited Compute & OS Kernel Plane (`runtime/plumb_kernels.c`)
+### Plane B: The Audited Compute & OS Kernel Plane (`runtime/kerb_kernels.c`)
 
 * **What runs here:** A fixed, minimal (~500 LOC), zero-dependency C99 + AVX2 library whose functions the generated C99 calls directly:
-  * **Weights:** `plumb_weights_open` (`mmap` read-only), `plumb_weights_slice_f32`, `plumb_weights_dequant_q4`.
-  * **Tensor Compute (AVX2/FMA):** `plumb_matmul_f32`, `plumb_dot_f32`, `plumb_add_f32`, `plumb_relu_f32`, `plumb_softmax_f32`.
-  * **AI Tool I/O:** `plumb_fs_read`, `plumb_fs_write`, `plumb_exec_cmd`.
-* **Memory Model:** Tensors and mapped weights are referenced by small handle structs (`PlumbTensor { int64_t id; int64_t rows; int64_t cols; }`, `PlumbWeights { int64_t id; int64_t size; }`) whose ids index a fixed-capacity arena table inside `plumb_kernels.c`. Generated Plumb C code manipulates handles and dimensions, never raw kernel pointers, and Z3 guarantees every dimension and byte offset is valid before any kernel is called. In Stage 6 the same kernel entry points serve as `angr` hooks.
+  * **Weights:** `kerb_weights_open` (`mmap` read-only), `kerb_weights_slice_f32`, `kerb_weights_dequant_q4`.
+  * **Tensor Compute (AVX2/FMA):** `kerb_matmul_f32`, `kerb_dot_f32`, `kerb_add_f32`, `kerb_relu_f32`, `kerb_softmax_f32`.
+  * **AI Tool I/O:** `kerb_fs_read`, `kerb_fs_write`, `kerb_exec_cmd`.
+* **Memory Model:** Tensors and mapped weights are referenced by small handle structs (`KerbTensor { int64_t id; int64_t rows; int64_t cols; }`, `KerbWeights { int64_t id; int64_t size; }`) whose ids index a fixed-capacity arena table inside `kerb_kernels.c`. Generated Kerb C code manipulates handles and dimensions, never raw kernel pointers, and Z3 guarantees every dimension and byte offset is valid before any kernel is called. In Stage 6 the same kernel entry points serve as `angr` hooks.
 
 ---
 
 ## 5. Repository Layout
 
 ```text
-plumb/
+kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
 ├── SPEC.md                   # Formal v1.0 language specification
 ├── ROADMAP.md                # Implementation roadmap
-├── plumbc.py                 # CLI driver: `plumbc build|check|run <file.plmb>`
+├── kerbc.py                 # CLI driver: `kerbc build|check|run <file.kerb>`
 ├── src/
 │   ├── __init__.py
 │   ├── ast_nodes.py          # Immutable AST dataclasses
@@ -185,31 +185,31 @@ plumb/
 │   ├── backend.py            # gcc/clang native build orchestration (Stage 5)
 │   └── verify_binary.py      # angr ELF machine-code confirmation (Stage 6)
 ├── runtime/
-│   ├── plumb_kernels.h       # Handle structs & kernel declarations
-│   └── plumb_kernels.c       # Fixed ~500 LOC AVX2 tensor math, mmap, & OS I/O
+│   ├── kerb_kernels.h       # Handle structs & kernel declarations
+│   └── kerb_kernels.c       # Fixed ~500 LOC AVX2 tensor math, mmap, & OS I/O
 ├── examples/
-│   ├── linear_layer.plmb      # Verified AI linear layer + weight slicing
-│   ├── broken_shape.plmb      # Intentional shape bug caught by Z3
-│   └── safe_file_tool.plmb    # Verified AI coding-agent file writer
+│   ├── linear_layer.kerb      # Verified AI linear layer + weight slicing
+│   ├── broken_shape.kerb      # Intentional shape bug caught by Z3
+│   └── safe_file_tool.kerb    # Verified AI coding-agent file writer
 └── tests/
     ├── test_lexer_parser.py
     ├── test_typecheck.py
     ├── test_verifier.py
     ├── test_kernels.c
-    └── test_e2e.py           # Full .plmb -> twice-verified ELF execution tests
+    └── test_e2e.py           # Full .kerb -> twice-verified ELF execution tests
 ```
 
 ---
 
 ## 6. Trusted Computing Base (TCB) & Roadmap to Self-Hosting
 
-Plumb is transparent about what is machine-checked versus what is trusted in v1.0:
+Kerb is transparent about what is machine-checked versus what is trusted in v1.0:
 
 * **Machine-Checked:**
   * All function contracts, tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, Stage 3).
-  * All compiled Plumb functions' real x86-64 machine code against the same contracts, with no reachable crash/invalid path (`angr`, Stage 6).
+  * All compiled Kerb functions' real x86-64 machine code against the same contracts, with no reachable crash/invalid path (`angr`, Stage 6).
 * **Trusted / Manually Audited in v1.0:**
-  1. `plumbc` (thin Python bootstrap compiler, strictly capped under ~1,200 LOC).
-  2. `plumb_kernels.c` (fixed ~500 LOC of C99/AVX2 math and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts.
+  1. `kerbc` (thin Python bootstrap compiler, strictly capped under ~1,200 LOC).
+  2. `kerb_kernels.c` (fixed ~500 LOC of C99/AVX2 math and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts.
   3. Z3 solver, the system C compiler/linker (`gcc`/`clang`), and `angr`'s symbolic execution engine.
-* **Future Self-Hosting (v2.0+):** Once Plumb adds verified structs, slices, and loop invariants, `plumbc` can be rewritten in Plumb itself—eliminating Python from the bootstrap chain entirely.
+* **Future Self-Hosting (v2.0+):** Once Kerb adds verified structs, slices, and loop invariants, `kerbc` can be rewritten in Kerb itself—eliminating Python from the bootstrap chain entirely.
