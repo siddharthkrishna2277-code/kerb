@@ -1,0 +1,21 @@
+fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>
+    requires max_bytes > 0
+    requires str_len(path) > 0
+    requires str_len(code) <= max_bytes
+{
+    return fs_write(path, code)
+}
+
+fn main() int {
+    let res = write_generated_code("hello.txt", "verified by kerb", 1024)
+    match res {
+        ok(saved) => {
+            print("File written successfully.")
+            return 0
+        }
+        err(msg) => {
+            print(msg)
+            return 1
+        }
+    }
+}

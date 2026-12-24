@@ -1,0 +1,14 @@
+fn broken_linear(
+    x Tensor<f32, [M, K]>,
+    w Weights,
+    offset int,
+    out_dim int
+) Tensor<f32, [M, out_dim]>
+    requires offset >= 0
+    requires out_dim > 0
+    requires offset + (out_dim * x.cols * 4) <= w.size
+{
+    // BUG: rows and cols are swapped. matmul requires x.cols == w_mat.rows.
+    let w_mat = weights_slice_f32(w, offset, out_dim, x.cols)
+    return matmul(x, w_mat)
+}

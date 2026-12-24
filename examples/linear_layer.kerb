@@ -1,0 +1,15 @@
+fn linear_relu(
+    x Tensor<f32, [M, K]>,
+    w Weights,
+    offset int,
+    out_dim int
+) Tensor<f32, [M, out_dim]>
+    requires offset >= 0
+    requires out_dim > 0
+    requires offset + (x.cols * out_dim * 4) <= w.size
+    ensures  result.rows == x.rows && result.cols == out_dim
+{
+    let w_mat = weights_slice_f32(w, offset, x.cols, out_dim)
+    let prod = matmul(x, w_mat)
+    return relu(prod)
+}
