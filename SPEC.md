@@ -14,7 +14,7 @@ Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`par
 
 * **Extension:** `.kerb` (UTF-8 encoded).
 * **Line Comments:** `// ...` until newline. (No block comments in v1.0 to keep lexing unambiguous.)
-* **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required.
+* **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required. Newlines are ignored inside `(...)` and `[...]` (e.g., multi-line parameter lists and tensor dimension lists) and between `requires`/`ensures` clauses and the following block, matching multi-line signatures such as `examples/linear_layer.kerb`.
 
 ### 2.2 Reserved Keywords
 
@@ -106,6 +106,8 @@ Kerb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
 | `bool` | Boolean (`true` / `false`) | `z3.Bool` | `bool` (`<stdbool.h>`) |
 | `str` | Immutable UTF-8 string | Abstract `len >= 0` | `KerbStr { const char *data; int64_t len; }` |
 
+**String equality:** `==` and `!=` **are** supported on `str` (both operands must have type `str`; Stage 2 enforces matching scalar types, Stage 4 compares contents byte-for-byte, and Stage 3 abstracts strings by length). Relational operators (`<`, `<=`, `>`, `>=`) are not supported on `str`.
+
 **`int` overflow rule (normative):** Kerb `int` is exactly C99 `int64_t` — it is a bounded 64-bit type, not an unbounded integer. The Stage 3 Z3 verifier must prove, for every arithmetic operation (`+`, `-`, `*`, unary `-`, `/`, `%`, and every derived quantity such as `rows * cols * 4` or `offset + (rows * cols * 4)`), that the mathematical result stays inside `[-2^63, 2^63 - 1]`; the corner case `INT64_MIN / -1` is an overflow obligation too. If overflow cannot be proven (`sat`/`unknown`), the build aborts before code generation. Generated C99 therefore never relies on signed-overflow undefined behavior.
 
 ### 4.2 AI-Native & Tool Types
@@ -115,6 +117,7 @@ Kerb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
   * Carries compile-time-accessible integer properties: `.rows` and `.cols` (both implicitly guaranteed `> 0`).
   * `DType` is one of `f32` (4 bytes/elem), `i8` (1 byte/elem), or `q4` (4-bit quantized, 0.5 bytes/elem, requires even element count).
   * C99 mapping: `KerbTensor { int64_t id; int64_t rows; int64_t cols; }`, a handle into the fixed arena in `runtime/kerb_kernels.c`.
+  * **Stage split:** Stage 2 (`typecheck.py`) validates the `DType` and that tensors are exactly 2D; Stage 3 (`verifier.py` + Z3) proves all dimension equalities and shape compatibility — e.g., `examples/broken_shape.kerb` typechecks cleanly and aborts at Stage 3.
 * **`Weights`**
   * Represents a read-only, memory-mapped (`mmap`) binary weight file.
   * Carries compile-time-accessible integer property: `.size` (total file size in bytes, guaranteed `>= 0`).
@@ -154,9 +157,9 @@ The build has three fail-closed gates; no binary survives a failure at any of th
 * **`sat`:** Verification fails. `kerbc` prints the exact file, line number, violated contract, and Z3 counter-example model, then exits with status code `1`. No C file is generated.
 * **`unknown`:** Solver timed out. `kerbc` prints a timeout diagnostic and exits with status code `1`.
 
-**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile the generated C99 together with `runtime/kerb_kernels.c` using `-O3 -mavx2 -Wall -Werror`. Any diagnostic fails the build and no binary is promoted.
+**Gate 2 — Native C99 build (Stage 5):** `gcc`/`clang` compile the generated C99 together with `runtime/kerb_kernels.c` using `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm`. Any diagnostic fails the build and no binary is promoted.
 
-**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. If the machine code violates an `ensures`, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered.
+**Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. If the machine code violates an `ensures`, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered. Two implementation rules make Stage 6 possible: Stage 4 marks every generated Kerb function (except C `main`) with `__attribute__((noinline, used))` so `-O3` inlining/`.constprop`/`.isra` clones cannot break symbol lookup; and Stage 6 sets up entry states per the System V AMD64 ABI — MEMORY-class structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`) are passed by stack contents and returned via a hidden `sret` pointer, while symbolic `KerbStr` data pointers are backed by concrete zeroed scratch memory so string arguments never fault on unconstrained pointers.
 
 ---
 
@@ -183,6 +186,7 @@ fn weights_dequant_q4(w Weights, offset int, rows int, cols int) Tensor<f32, [ro
     requires offset >= 0
     requires rows > 0 && cols > 0
     requires (rows * cols) % 2 == 0
+    requires rows * cols <= 9223372036854775807
     requires offset + ((rows * cols) / 2) <= w.size
     ensures  result.rows == rows && result.cols == cols
 
@@ -203,6 +207,11 @@ fn relu(x Tensor<f32, [M, N]>) Tensor<f32, [M, N]>
 // Row-wise Softmax activation.
 fn softmax(x Tensor<f32, [M, N]>) Tensor<f32, [M, N]>
     ensures result.rows == x.rows && result.cols == x.cols
+
+// Prints an f32 tensor row-by-row to stdout (space-separated %.7g
+// values, one row per line).
+fn tensor_print(t Tensor<f32, [M, N]>) int
+    ensures result == 0
 ```
 
 ### 6.2 AI Coding-Tool & OS Primitives

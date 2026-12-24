@@ -153,6 +153,7 @@ def _build_builtins() -> dict[str, FunctionDecl]:
                 ("requires", "offset >= 0"),
                 ("requires", "rows > 0 && cols > 0"),
                 ("requires", "(rows * cols) % 2 == 0"),
+                ("requires", "rows * cols <= 9223372036854775807"),
                 ("requires", "offset + ((rows * cols) / 2) <= w.size"),
                 ("ensures", "result.rows == rows && result.cols == cols"),
             ],
@@ -192,6 +193,12 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             [_param("x", _tensor("f32", ("M", "N"), "softmax"), "softmax")],
             _tensor("f32", ("M", "N"), "softmax"),
             [("ensures", "result.rows == x.rows && result.cols == x.cols")],
+        ),
+        _builtin(
+            "tensor_print",
+            [_param("t", _tensor("f32", ("M", "N"), "tensor_print"), "tensor_print")],
+            _scalar("int", "tensor_print"),
+            [("ensures", "result == 0")],
         ),
         _builtin(
             "str_len",

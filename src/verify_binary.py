@@ -42,6 +42,7 @@ KERNEL_HOOKS = [
     "kerb_tensor_add_f32",
     "kerb_relu_f32",
     "kerb_softmax_f32",
+    "kerb_tensor_print_f32",
     "kerb_fs_read",
     "kerb_fs_write",
     "kerb_exec_cmd",
@@ -285,6 +286,13 @@ class BinaryVerifier:
                 state.solver.add(condition)
 
         if kind == "kerb_print":
+            return claripy.BVV(0, 64)
+
+        if kind == "kerb_tensor_print_f32":
+            # KerbTensor is passed by stack contents (SysV MEMORY class);
+            # the hook reads the struct from the stack slot and returns 0.
+            stack_rsp = state.solver.eval(state.regs.rsp)
+            self.read_value(state, TENSOR_F32, stack_rsp + 8)
             return claripy.BVV(0, 64)
 
         hidden = state.solver.eval(regs[0])

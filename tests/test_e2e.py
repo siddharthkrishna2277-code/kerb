@@ -225,3 +225,145 @@ def test_confirm_binary_passes_correct_handwritten(tmp_path):
     compile_c(hand_c, binary)
     confirm_binary(binary, program)
     assert binary.is_file()
+
+
+# Phase 6: end-to-end AI model & agent tool integration
+
+
+def _load_gen_script():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "gen_dummy_weights", ROOT / "scripts" / "gen_dummy_weights.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _ldd_libraries(binary):
+    result = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _assert_only_standard_libraries(binary):
+    output = _ldd_libraries(binary)
+    assert "libc.so" in output
+    for banned in ("python", "libz3", "angr"):
+        assert banned not in output.lower()
+    for line in output.splitlines():
+        stripped = line.strip()
+        if "=>" in stripped:
+            assert any(stripped.startswith(name) for name in ("libc.so", "libm.so", "linux-vdso")), line
+
+
+def test_tiny_mlp_builds_runs_and_matches_reference(tmp_path):
+    gen = _load_gen_script()
+    gen.write_weights(tmp_path / "dummy_weights.bin")
+
+    binary = tmp_path / "tiny_mlp"
+    result = run_kerbc("build", "examples/tiny_mlp.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    run = subprocess.run(
+        [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert run.returncode == 0, run.stderr
+    rows = [[float(token) for token in line.split()] for line in run.stdout.strip().splitlines()]
+    expected = gen.reference_output()
+    assert len(rows) == len(expected)
+    for actual_row, expected_row in zip(rows, expected):
+        assert len(actual_row) == len(expected_row)
+        for actual, want in zip(actual_row, expected_row):
+            assert abs(actual - want) <= 1e-5, (actual, want)
+
+
+def test_tiny_mlp_missing_weights_fails_cleanly(tmp_path):
+    binary = tmp_path / "tiny_mlp"
+    result = run_kerbc("build", "examples/tiny_mlp.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    run = subprocess.run(
+        [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert run.returncode == 1
+    assert "cannot open file" in run.stdout
+
+
+def test_agent_patch_tool_builds_runs_and_patches(tmp_path):
+    binary = tmp_path / "agent_patch_tool"
+    result = run_kerbc("build", "examples/agent_patch_tool.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    source = "print('hello from input')\n"
+    (tmp_path / "input.txt").write_text(source, encoding="utf-8")
+    run = subprocess.run(
+        [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert run.returncode == 0, run.stderr
+    assert "agent tool ok" in run.stdout
+    assert (tmp_path / "patched.txt").read_text(encoding="utf-8") == source
+
+
+def test_agent_patch_tool_rejects_oversized_input(tmp_path):
+    binary = tmp_path / "agent_patch_tool"
+    result = run_kerbc("build", "examples/agent_patch_tool.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+
+    (tmp_path / "input.txt").write_text("x" * 121, encoding="utf-8")
+    run = subprocess.run(
+        [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert run.returncode == 1
+    assert "input too large" in run.stdout
+    assert not (tmp_path / "patched.txt").exists()
+
+
+def test_agent_patch_tool_missing_input_fails(tmp_path):
+    binary = tmp_path / "agent_patch_tool"
+    result = run_kerbc("build", "examples/agent_patch_tool.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    run = subprocess.run(
+        [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert run.returncode == 1
+    assert "cannot read file" in run.stdout
+
+
+def test_broken_shape_build_leaves_no_c_or_binary(tmp_path):
+    output = tmp_path / "broken_out"
+    result = run_kerbc("build", "examples/broken_shape.kerb", "-o", str(output))
+    assert result.returncode == 1
+    assert "[VERIFY FAILED]" in result.stderr
+    assert "matmul requires a.cols == b.rows" in result.stderr
+    assert not output.exists()
+    assert list(tmp_path.glob("*.c")) == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_tiny_mlp_build_peak_rss_under_2gb(tmp_path):
+    output = tmp_path / "tiny_mlp_rss"
+    time_bin = shutil.which("time")
+    if time_bin is None or not Path("/usr/bin/time").exists():
+        pytest.skip("/usr/bin/time not available")
+    result = subprocess.run(
+        [
+            "/usr/bin/time", "-v",
+            sys.executable, str(ROOT / "kerbc.py"), "build",
+            "examples/tiny_mlp.kerb", "-o", str(output),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.is_file()
+    match = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", result.stderr)
+    assert match is not None, result.stderr
+    peak_kb = int(match.group(1))
+    assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"

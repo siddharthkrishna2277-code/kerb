@@ -1,0 +1,42 @@
+fn write_patch(content str) ToolResult<bool>
+    requires str_len(content) <= 120
+{
+    return fs_write("patched.txt", content)
+}
+
+fn main() int {
+    let opened = fs_read("input.txt")
+    match opened {
+        ok(content) => {
+            if str_len(content) <= 120 {
+                let written = write_patch(content)
+                match written {
+                    ok(saved) => {
+                        let ran = exec_cmd("printf 'agent tool ok'")
+                        match ran {
+                            ok(out) => {
+                                print(out)
+                                return 0
+                            }
+                            err(msg) => {
+                                print(msg)
+                                return 2
+                            }
+                        }
+                    }
+                    err(msg) => {
+                        print(msg)
+                        return 3
+                    }
+                }
+            } else {
+                print("input too large")
+                return 1
+            }
+        }
+        err(msg) => {
+            print(msg)
+            return 1
+        }
+    }
+}

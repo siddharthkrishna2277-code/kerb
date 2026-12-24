@@ -11,6 +11,8 @@ from src.parser import ParseError, parse_file
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, verify
 
+VERSION = "1.0.0"
+
 _PIPELINE_ERRORS = (LexError, ParseError, TypeCheckError, VerificationError, OSError)
 
 
@@ -86,6 +88,7 @@ def cmd_run(args) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="kerbc")
+    parser.add_argument("--version", action="version", version=f"kerbc {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     check_parser = subparsers.add_parser("check", help="parse, typecheck, and Z3-verify a .kerb file")

@@ -26,7 +26,7 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
    * `python3 -c "import z3; print(z3.get_version_string())"`
    * `python3 -c "import angr; print(angr.__version__)"`
    * `cc --version` (GCC or Clang with `-mavx2` support; the i5-8250U target is AVX2-capable)
-   * A 1-line C99 "Hello World" compiles with `cc -O3 -mavx2 -Wall -Werror` into a standalone ELF, executes cleanly, and loads successfully in `angr` (`angr.Project(...)`).
+   * A 1-line C99 "Hello World" compiles with `cc -std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm` into a standalone ELF, executes cleanly, and loads successfully in `angr` (`angr.Project(...)`).
 
 ### Phase 0 Gate (Must Pass)
 
@@ -162,7 +162,7 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
    * Translate `let`, `if/else`, `match ok/err`, arithmetic, and built-in calls into C99 statements, with built-ins emitted as direct calls to `kerb_kernels.c` functions.
    * Emit a C `main` entry point that calls Kerb's `main` and returns its `int64_t` result as the process exit code.
 2. **`src/backend.py`**
-   * Compile the generated C99 together with `runtime/kerb_kernels.c` using `gcc`/`clang` with `-O3 -mavx2 -Wall -Werror` directly into a standalone x86-64 Linux ELF binary. Zero FFI glue—Kerb code and kernels are both C.
+   * Compile the generated C99 together with `runtime/kerb_kernels.c` using `gcc`/`clang` with `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm` directly into a standalone x86-64 Linux ELF binary. Zero FFI glue—Kerb code and kernels are both C.
    * Write the binary to a temporary build path; it is promoted to the requested `-o` output only after Stage 6 passes.
 3. **`src/verify_binary.py`**
    * Load the actual x86-64 ELF into `angr` (`pip install angr`, BSD-2-Clause).

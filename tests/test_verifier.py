@@ -92,6 +92,7 @@ def test_weights_dequant_q4_alignment_passes():
         "    requires offset >= 0\n"
         "    requires rows > 0 && cols > 0\n"
         "    requires (rows * cols) % 2 == 0\n"
+        "    requires rows * cols <= 9223372036854775807\n"
         "    requires offset + ((rows * cols) / 2) <= w.size\n"
         "{ return weights_dequant_q4(w, offset, rows, cols) }"
     )
@@ -186,6 +187,7 @@ def test_q4_odd_element_count_rejected():
         "fn f(w Weights, rows int, cols int) Tensor<f32, [rows, cols]>\n"
         "    requires rows > 0\n"
         "    requires cols > 0\n"
+        "    requires rows * cols <= 9223372036854775807\n"
         "    requires (rows * cols) / 2 <= w.size\n"
         "{ return weights_dequant_q4(w, 0, rows, cols) }",
         "weights_dequant_q4 requires",

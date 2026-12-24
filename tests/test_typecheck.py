@@ -27,8 +27,8 @@ def check_error(source, substring, filename="test.kerb"):
 def test_builtin_registry_has_exact_names():
     assert set(BUILTINS) == {
         "weights_open", "weights_slice_f32", "weights_dequant_q4", "matmul",
-        "tensor_add", "relu", "softmax", "str_len", "fs_read", "fs_write",
-        "exec_cmd", "print",
+        "tensor_add", "relu", "softmax", "tensor_print", "str_len", "fs_read",
+        "fs_write", "exec_cmd", "print",
     }
 
 
@@ -41,6 +41,7 @@ def test_builtin_registry_signatures_exact():
         "tensor_add": (["Tensor<f32, [M, N]>", "Tensor<f32, [M, N]>"], "Tensor<f32, [M, N]>"),
         "relu": (["Tensor<f32, [M, N]>"], "Tensor<f32, [M, N]>"),
         "softmax": (["Tensor<f32, [M, N]>"], "Tensor<f32, [M, N]>"),
+        "tensor_print": (["Tensor<f32, [M, N]>"], "int"),
         "str_len": (["str"], "int"),
         "fs_read": (["str"], "ToolResult<str>"),
         "fs_write": (["str", "str"], "ToolResult<bool>"),
@@ -62,8 +63,9 @@ def test_builtin_registry_param_names_and_contracts():
         "requires", "requires", "requires", "ensures",
     ]
     assert [c.kind for c in BUILTINS["weights_dequant_q4"].contracts] == [
-        "requires", "requires", "requires", "requires", "ensures",
+        "requires", "requires", "requires", "requires", "requires", "ensures",
     ]
+    assert [c.kind for c in BUILTINS["tensor_print"].contracts] == ["ensures"]
     assert [c.kind for c in BUILTINS["str_len"].contracts] == ["ensures"]
     assert [c.kind for c in BUILTINS["print"].contracts] == ["ensures"]
 

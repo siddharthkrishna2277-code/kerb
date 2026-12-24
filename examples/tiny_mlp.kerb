@@ -1,0 +1,23 @@
+fn main() int {
+    let opened = weights_open("dummy_weights.bin")
+    match opened {
+        ok(w) => {
+            if w.size >= 120 {
+                let x = weights_slice_f32(w, 0, 2, 3)
+                let w1 = weights_slice_f32(w, 24, 3, 4)
+                let hidden = relu(matmul(x, w1))
+                let w2 = weights_slice_f32(w, 72, 4, 3)
+                let out = softmax(matmul(hidden, w2))
+                tensor_print(out)
+                return 0
+            } else {
+                print("weights file too small")
+                return 1
+            }
+        }
+        err(msg) => {
+            print(msg)
+            return 1
+        }
+    }
+}

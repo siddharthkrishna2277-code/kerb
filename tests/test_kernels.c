@@ -147,6 +147,8 @@ static void test_tensor_math(void) {
     if (wdata != NULL) {
         CHECK(close_to(wdata[0], 35.0f));
     }
+    CHECK(kerb_tensor_print_f32(a) == 0);
+    CHECK(kerb_tensor_print_f32(product) == 0);
     CHECK(kerb_tensor_create_f32(a_values, 0, 3).id == -1);
     CHECK(kerb_tensor_create_f32(NULL, 1, 1).id == -1);
     {
@@ -155,6 +157,7 @@ static void test_tensor_math(void) {
         invalid.rows = 1;
         invalid.cols = 1;
         CHECK(kerb_tensor_data_f32(invalid) == NULL);
+        CHECK(kerb_tensor_print_f32(invalid) == 0);
     }
 }
 

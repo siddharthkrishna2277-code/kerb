@@ -59,7 +59,8 @@ KerbToolResultWeights kerb_weights_open(KerbStr path);
 KerbTensor kerb_weights_slice_f32(KerbWeights w, int64_t offset, int64_t rows, int64_t cols);
 
 /* weights_dequant_q4: requires offset >= 0, rows > 0, cols > 0,
- * (rows * cols) % 2 == 0, and offset + (rows * cols) / 2 <= w.size.
+ * (rows * cols) % 2 == 0, rows * cols <= INT64_MAX, and
+ * offset + (rows * cols) / 2 <= w.size.
  * Each byte unpacks to two f32 elements, low nibble first, converted
  * directly from the unsigned nibble value (0..15).
  * Ensures result.rows == rows && result.cols == cols (on invalid
@@ -79,6 +80,11 @@ KerbTensor kerb_relu_f32(KerbTensor x);
 
 /* softmax: row-wise. Ensures result.rows == x.rows && result.cols == x.cols. */
 KerbTensor kerb_softmax_f32(KerbTensor x);
+
+/* tensor_print: writes t row-by-row to stdout, space-separated %.7g
+ * values with a newline after each row. Ensures result == 0 (an
+ * invalid handle prints nothing and still returns 0). */
+int64_t kerb_tensor_print_f32(KerbTensor t);
 
 /* Tensor construction/inspection for embedders and tests: creates an
  * owned copy of data (result.id == -1 on invalid dims/allocation

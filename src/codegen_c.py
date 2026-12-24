@@ -33,6 +33,7 @@ BUILTIN_CALLS = {
     "tensor_add": "kerb_tensor_add_f32",
     "relu": "kerb_relu_f32",
     "softmax": "kerb_softmax_f32",
+    "tensor_print": "kerb_tensor_print_f32",
     "fs_read": "kerb_fs_read",
     "fs_write": "kerb_fs_write",
     "exec_cmd": "kerb_exec_cmd",

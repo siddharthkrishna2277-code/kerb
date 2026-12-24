@@ -389,6 +389,23 @@ KerbTensor kerb_softmax_f32(KerbTensor x) {
     return result;
 }
 
+int64_t kerb_tensor_print_f32(KerbTensor tensor) {
+    TensorEntry *entry = kerb_tensor_entry(tensor);
+    int64_t i;
+    int64_t j;
+    if (entry == NULL) {
+        return 0;
+    }
+    for (i = 0; i < tensor.rows; i++) {
+        for (j = 0; j < tensor.cols; j++) {
+            printf("%.7g%s", (double)entry->data[i * tensor.cols + j],
+                   j + 1 < tensor.cols ? " " : "\n");
+        }
+    }
+    (void)fflush(stdout);
+    return 0;
+}
+
 static char *kerb_read_all(FILE *stream, int64_t *len_out) {
     size_t capacity = 4096;
     size_t len = 0;
