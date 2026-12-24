@@ -1,0 +1,38 @@
+import "lib/math_utils.kerb"
+
+fn format_banner(prefix str, count int) str
+    requires str_len(prefix) <= 1024
+    ensures str_len(result) > str_len(prefix)
+    ensures str_len(result) <= str_len(prefix) + 20
+{
+    let num_str = int_to_str(count)
+    return str_concat(prefix, num_str)
+}
+
+fn main() int {
+    let mut arg_msg = "none"
+    if arg_count() > 1 {
+        arg_msg = arg_at(1)
+    }
+    let env_res = env_get("KERB_MODE")
+    let mut mode = "default"
+    match env_res {
+        ok(val) => {
+            mode = val
+        }
+        err(msg) => {
+            mode = "fallback"
+        }
+    }
+    let clamped = clamp_int(arg_count(), ClampRange { lo: 1, hi: 10 })
+    let total = sum_bounded(clamped, 5)
+    let header = format_banner("total=", total)
+    if str_len(arg_msg) <= 4096 && str_len(mode) <= 4096 {
+        let tail = str_concat(" arg=", str_concat(arg_msg, str_concat(" mode=", str_concat(mode, "\n"))))
+        let line = str_concat(header, tail)
+        print(line)
+    } else {
+        print(str_concat(header, "\n"))
+    }
+    return 0
+}

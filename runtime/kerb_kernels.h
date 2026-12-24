@@ -139,4 +139,12 @@ void kerb_slice_set_f32(KerbSlice s, int64_t idx, float val);
 bool kerb_slice_get_bool(KerbSlice s, int64_t idx);
 void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val);
 
+/* Everyday stdlib & CLI args (v1.4). */
+void kerb_init_args(int argc, char **argv);
+int64_t kerb_arg_count(void);
+KerbStr kerb_arg_at(int64_t i);
+KerbStr kerb_str_concat(KerbStr a, KerbStr b);
+KerbStr kerb_int_to_str(int64_t n);
+KerbToolResultStr kerb_env_get(KerbStr name);
+
 #endif

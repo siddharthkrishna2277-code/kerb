@@ -37,7 +37,7 @@ kerbc check --json <file.kerb>                   # single JSON object on stdout
 kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
 kerbc run <file.kerb>                            # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 1.3.0
+kerbc --version                                  # kerbc 1.4.0
 ```
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
@@ -49,8 +49,8 @@ Parse JSON instead of scraping stderr in automation.
 
 - `requires` = caller obligations; `ensures` may use `result`. Contracts are
   pure: arithmetic, comparisons, field access (`.rows`/`.cols`/`.size`/`.len`
-  and struct fields `s.field`), `str_len`, `path_safe`, `cmd_allowed` — no I/O
-  calls or `s[i]` indexing.
+  and struct fields `s.field`), `str_len`, `path_safe`, `cmd_allowed`,
+  `arg_count` — no I/O calls or `s[i]` indexing.
 - Prove call sites by carrying the callee's `requires` in your own
   `requires`, or by guarding with `if path_safe(root, target) { ... }` /
   `if cmd_allowed(prefix, cmd) { ... }`. Unguarded sandboxed calls fail at
@@ -100,6 +100,19 @@ Parse JSON instead of scraping stderr in automation.
 - Mutating struct fields (`x.field = val`) or slice elements (`s[i] = val`,
   `x.slice[i] = val`) requires `x`/`s` to be declared with `let mut`. Parameters
   and plain `let` bindings are immutable (fails at Stage 2).
+
+## Multi-file `import`s & everyday stdlib (v1.4)
+
+- Put `import "rel/path.kerb"` at the top of a file; paths resolve relative to
+  the importing file, diamond imports deduplicate, and circular/missing imports
+  fail at Stage 1. Only the entry file should provide `main`.
+- Guard `arg_at(i)` with `i >= 0 && i < arg_count()` (`arg_count()` is pure and
+  usable in `requires`/`ensures`/`invariant`).
+- `str_concat(a, b)` enforces `int64_t` overflow on `str_len(a) + str_len(b)` —
+  bound string lengths in `requires` or `if` guards when concatenating
+  unbounded parameters.
+- `env_get(name)` requires `str_len(name) > 0` and returns `ToolResult<str>`;
+  always `match` both `ok` and `err`.
 
 ## Fixing counter-examples (do not weaken)
 

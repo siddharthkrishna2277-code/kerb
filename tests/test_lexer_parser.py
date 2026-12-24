@@ -14,6 +14,7 @@ from src.ast_nodes import (
     FloatLit,
     Ident,
     IfStmt,
+    ImportDecl,
     IndexAssignStmt,
     IndexExpr,
     IntLit,
@@ -701,3 +702,54 @@ def test_parses_v13_examples():
         program = parse_file(EXAMPLES / name)
         assert len(program.structs) >= 1
         assert len(program.functions) >= 2
+
+
+# v1.4: multi-file imports
+
+
+def test_parse_imports_and_diamond_dedup(tmp_path):
+    shared = tmp_path / "shared.kerb"
+    shared.write_text("struct Box { v int }\nfn id_box(b Box) Box { return b }\n", encoding="utf-8")
+    mod_a = tmp_path / "a.kerb"
+    mod_a.write_text('import "shared.kerb"\nfn from_a(b Box) int { return b.v }\nfn main() int { return 99 }\n', encoding="utf-8")
+    mod_b = tmp_path / "b.kerb"
+    mod_b.write_text('import "shared.kerb"\nfn from_b(b Box) int { return b.v }\n', encoding="utf-8")
+    entry = tmp_path / "entry.kerb"
+    entry.write_text('import "a.kerb"\nimport "b.kerb"\nfn main() int { return from_a(id_box(Box { v: 1 })) }\n', encoding="utf-8")
+
+    program = parse_file(entry)
+    assert len(program.imports) == 2
+    assert isinstance(program.imports[0], ImportDecl)
+    assert [s.name for s in program.structs] == ["Box"]
+    assert [f.name for f in program.functions] == ["id_box", "from_a", "from_b", "main"]
+
+    cli_prog = parse_file(EXAMPLES / "cli_tool.kerb")
+    assert len(cli_prog.imports) == 1
+    assert any(f.name == "clamp_int" for f in cli_prog.functions)
+
+
+def test_parse_file_rejects_missing_circular_and_duplicate_imports(tmp_path):
+    missing = tmp_path / "missing_entry.kerb"
+    missing.write_text('import "nope.kerb"\nfn main() int { return 0 }\n', encoding="utf-8")
+    with pytest.raises(ParseError) as exc1:
+        parse_file(missing)
+    assert "imported file not found" in str(exc1.value)
+
+    cyc_a = tmp_path / "cyc_a.kerb"
+    cyc_b = tmp_path / "cyc_b.kerb"
+    cyc_a.write_text('import "cyc_b.kerb"\nfn fa() int { return 0 }\n', encoding="utf-8")
+    cyc_b.write_text('import "cyc_a.kerb"\nfn fb() int { return 0 }\n', encoding="utf-8")
+    with pytest.raises(ParseError) as exc2:
+        parse_file(cyc_a)
+    assert "circular import detected" in str(exc2.value)
+    assert "cyc_a.kerb" in str(exc2.value) and "cyc_b.kerb" in str(exc2.value)
+
+    dup1 = tmp_path / "dup1.kerb"
+    dup2 = tmp_path / "dup2.kerb"
+    dup_entry = tmp_path / "dup_entry.kerb"
+    dup1.write_text("fn clash() int { return 1 }\n", encoding="utf-8")
+    dup2.write_text("fn clash() int { return 2 }\n", encoding="utf-8")
+    dup_entry.write_text('import "dup1.kerb"\nimport "dup2.kerb"\nfn main() int { return 0 }\n', encoding="utf-8")
+    with pytest.raises(ParseError) as exc3:
+        parse_file(dup_entry)
+    assert "duplicate function 'clash'" in str(exc3.value)

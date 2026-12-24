@@ -30,6 +30,7 @@ def test_builtin_registry_has_exact_names():
         "tensor_add", "relu", "softmax", "tensor_print", "str_len", "fs_read",
         "fs_write", "exec_cmd", "print", "path_safe", "cmd_allowed",
         "slice_zeros_int", "slice_zeros_f32", "slice_zeros_bool",
+        "arg_count", "arg_at", "str_concat", "int_to_str", "env_get",
     }
 
 
@@ -53,6 +54,11 @@ def test_builtin_registry_signatures_exact():
         "slice_zeros_int": (["int"], "Slice<int>"),
         "slice_zeros_f32": (["int"], "Slice<f32>"),
         "slice_zeros_bool": (["int"], "Slice<bool>"),
+        "arg_count": ([], "int"),
+        "arg_at": (["int"], "str"),
+        "str_concat": (["str", "str"], "str"),
+        "int_to_str": (["int"], "str"),
+        "env_get": (["str"], "ToolResult<str>"),
     }
     for name, (param_types, return_type) in expected.items():
         decl = BUILTINS[name]
@@ -91,7 +97,7 @@ def test_builtin_registry_param_names_and_contracts():
 
     for decl in BUILTINS.values():
         for clause in decl.contracts:
-            assert set(call_names(clause.expr)) <= {"str_len"}
+            assert set(call_names(clause.expr)) <= {"str_len", "arg_count"}
 
 
 # Valid programs
@@ -590,4 +596,28 @@ def test_immutable_field_and_slice_mutation_rejected_at_stage2():
     check_error(
         "struct B { s Slice<int> }\nfn f() int { let b = B { s: slice_zeros_int(2) }\n b.s[0] = 1\n return 0 }",
         "cannot assign to slice element of immutable variable 'b'",
+    )
+
+
+# Everyday stdlib & arg_count purity (v1.4)
+
+
+def test_arg_count_pure_and_stdlib_types_enforced():
+    check(
+        "fn get_opt(i int) str requires i >= 0 && i < arg_count() {\n"
+        "    return arg_at(i)\n"
+        "}"
+    )
+    check(
+        "fn fmt(n int, tag str) str {\n"
+        "    return str_concat(tag, int_to_str(n))\n"
+        "}"
+    )
+    check_error(
+        "fn f() int requires str_len(arg_at(0)) >= 0 { return 0 }",
+        "impure call 'arg_at' in 'requires' contract",
+    )
+    check_error(
+        "fn f() int { let r = env_get(\"HOME\")\n return 0 }",
+        "unhandled ToolResult<str>",
     )

@@ -75,7 +75,7 @@ Compilation is strictly sequential and fail-fast. No C file is generated if Stag
 ### Stage 1: Frontend (`lexer.py`, `parser.py`, `ast_nodes.py`)
 
 * **Lexer:** Produces a flat stream of tokens with exact `(file, line, col)` source spans for precise error and counter-example reporting.
-* **Parser:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.kerb` syntax, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `ToolResult<T>`, `let`/`let mut` bindings, assignments, `if`/`else`, `while ... invariant ... decreases ...` loops, and `ToolResult<T>` matching.
+* **Parser & Module Loader:** Hand-written recursive-descent parser (no external parser generator dependencies). Parses Go-lite `.kerb` syntax, `import "..."` declarations, `struct` definitions, function definitions, `requires`/`ensures` clauses, symbolic tensor types (`Tensor<f32, [M, K]>`), `Weights`, `Slice<T>`, `ToolResult<T>`, `let`/`let mut` bindings, assignments, `if`/`else`, `while ... invariant ... decreases ...` loops, and `ToolResult<T>` matching. The loader resolves relative imports against each importing file's directory, deduplicates canonical paths, rejects missing or circular imports at Stage 1, and flattens imported `struct`/`fn` declarations (keeping only the entry file's `main`).
 * **AST:** Immutable Python `@dataclass` nodes representing the complete program.
 
 ### Stage 2: Type & Shape Checker (`typecheck.py`)
@@ -179,8 +179,9 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
   * **Tensor Compute (AVX2/FMA):** `kerb_matmul_f32`, `kerb_tensor_add_f32`, `kerb_relu_f32`, `kerb_softmax_f32`, `kerb_tensor_print_f32`.
   * **AI Tool I/O:** `kerb_fs_read`, `kerb_fs_write`, `kerb_exec_cmd`, `kerb_print`.
   * **Verified Slices:** `kerb_slice_zeros_{int,f32,bool}`, `kerb_slice_get_{int,f32,bool}`, `kerb_slice_set_{int,f32,bool}` over `KerbSlice { int64_t id; int64_t len; }`.
+  * **Everyday Stdlib & CLI:** `kerb_init_args` (invoked in C `main(argc, argv)`), `kerb_arg_count`, `kerb_arg_at`, `kerb_str_concat`, `kerb_int_to_str`, `kerb_env_get`.
   * **Sandbox Predicates:** `kerb_path_safe`, `kerb_cmd_allowed` — pure, contract-usable predicates (Section 6.2 of `SPEC.md`); Stage 3 models them as uninterpreted functions, Stage 6 hooks them as their definitions.
-* **Memory Model:** Tensors, mapped weights, and slices are referenced by small handle structs (`KerbTensor { int64_t id; int64_t rows; int64_t cols; }`, `KerbWeights { int64_t id; int64_t size; }`, `KerbSlice { int64_t id; int64_t len; }`) whose ids index fixed-capacity arena tables inside `kerb_kernels.c` (64 weights, 1024 tensors, and 1024 slices). Generated Kerb C code manipulates handles and dimensions, never raw kernel pointers, and Z3 guarantees every dimension, byte offset, and slice index is valid before any kernel is called. In Stage 6 the same kernel entry points serve as `angr` hooks. **Arena exhaustion is an explicit assumption:** entries are never freed during a process's lifetime, so a program that creates more handles than the arena capacities holds receives an invalid handle (`id == -1`; open-style kernels instead return an `err` result) and downstream kernels return invalid handles/zero without crashing — programs must stay within capacity.
+* **Memory Model:** Tensors, mapped weights, and slices are referenced by small handle structs (`KerbTensor { int64_t id; int64_t rows; int64_t cols; }`, `KerbWeights { int64_t id; int64_t size; }`, `KerbSlice { int64_t id; int64_t len; }`) whose ids index fixed-capacity arena tables inside `kerb_kernels.c` (64 weights, 1024 tensors, and 1024 slices). Generated string results from `kerb_str_concat` and `kerb_int_to_str` are backed by a fixed-capacity string arena (`4096` slots, zero leaks under ASan/LSan; `kerb_env_get` reads process `environ` directly via `getenv`). Generated Kerb C code manipulates handles and dimensions, never raw kernel pointers, and Z3 guarantees every dimension, byte offset, string concatenation length, and slice index is valid before any kernel is called. In Stage 6 the same kernel entry points serve as `angr` hooks. **Arena exhaustion is an explicit assumption:** entries are never freed during a process's lifetime, so a program that exceeds arena capacity receives an invalid handle (`id == -1`), an empty string fallback, or an `err` result without crashing — programs must stay within capacity.
 
 ---
 
@@ -189,8 +190,8 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v1.3 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0–v1.2.0 completed, v1.3.0)
+├── SPEC.md                   # Formal v1.4 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0–v1.3.0 completed, v1.4.0)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
 ├── SKILL.md                  # Coding-agent guide (contracts, --json, --freeze-contracts)
 ├── kerbc.py                 # CLI driver: `kerbc build|check|run [--json] [--freeze-contracts <ref.kerb>]`, `--version`
@@ -217,7 +218,9 @@ kerb/
 │   ├── multi_layer_mlp.kerb   # Verified N-layer MLP using while/invariant/decreases (v1.2)
 │   ├── retry_agent.kerb       # Verified bounded retry loop for sandboxed agent op (v1.2)
 │   ├── verified_ledger.kerb   # Verified struct Account + Slice<int> ledger loop (v1.3)
-│   └── kv_cache_step.kerb     # Verified struct KVCache + Slice<f32> write step (v1.3)
+│   ├── kv_cache_step.kerb     # Verified struct KVCache + Slice<f32> write step (v1.3)
+│   ├── lib/math_utils.kerb    # Reusable helper module imported by cli_tool.kerb (v1.4)
+│   └── cli_tool.kerb          # Multi-file CLI program using args, env_get, str_concat, int_to_str (v1.4)
 └── tests/
     ├── test_lexer_parser.py
     ├── test_typecheck.py
@@ -230,13 +233,13 @@ kerb/
 
 ## 6. Trusted Computing Base (TCB) & Roadmap to Self-Hosting
 
-Kerb is transparent about what is machine-checked versus what is trusted in v1.3:
+Kerb is transparent about what is machine-checked versus what is trusted in v1.4:
 
 * **Machine-Checked:**
-  * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), struct field invariants, tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, Stage 3).
+  * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), CLI argument bounds (`0 <= i < arg_count()`), struct field invariants, tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, Stage 3).
   * All compiled Kerb functions' real x86-64 machine code against the same contracts and loop cut-points, with no reachable crash/invalid path (`angr`, Stage 6).
-* **Trusted / Manually Audited in v1.3:**
+* **Trusted / Manually Audited in v1.4:**
   1. `kerbc` (thin Python bootstrap compiler).
-  2. `kerb_kernels.c` (compact C99/AVX2 math, slices, and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts. Its fixed-capacity arenas (64 weights / 1024 tensors / 1024 slices, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err` results rather than proof violations, and generated programs are assumed to stay within capacity.
+  2. `kerb_kernels.c` (compact C99/AVX2 math, slices, CLI/env/string stdlib, and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts. Its fixed-capacity arenas (64 weights / 1024 tensors / 1024 slices / 4096 allocated strings, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err`/empty fallbacks rather than proof violations, and generated programs are assumed to stay within capacity.
   3. Z3 solver, the system C compiler/linker (`gcc`/`clang`), and `angr`'s symbolic execution engine.
-* **Future Self-Hosting (v2.0+):** Once Kerb adds multi-file modules and stdlib basics (`v1.4`), `kerbc` can be rewritten in Kerb itself—eliminating Python from the bootstrap chain entirely.
+* **Future Self-Hosting (v2.0+):** With multi-file modules and stdlib basics in place (`v1.4`), `kerbc` can be rewritten in Kerb itself—eliminating Python from the bootstrap chain entirely.

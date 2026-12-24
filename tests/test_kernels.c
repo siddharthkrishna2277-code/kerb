@@ -261,12 +261,46 @@ static void test_slices(void) {
     CHECK(bad.id == -1 && bad.len == 0);
 }
 
+static void test_stdlib_v14(void) {
+    char arg0[] = "prog";
+    char arg1[] = "hello";
+    char *argv[] = {arg0, arg1, NULL};
+    KerbStr joined;
+    KerbStr neg;
+    KerbStr zero_s;
+    KerbToolResultStr missing_env;
+    KerbToolResultStr present_env;
+
+    kerb_init_args(2, argv);
+    CHECK(kerb_arg_count() == 2);
+    CHECK(kerb_arg_at(0).len == 4 && memcmp(kerb_arg_at(0).data, "prog", 4) == 0);
+    CHECK(kerb_arg_at(1).len == 5 && memcmp(kerb_arg_at(1).data, "hello", 5) == 0);
+    CHECK(kerb_arg_at(2).len == 0);
+
+    joined = kerb_str_concat(cstr("kerb-"), cstr("v1.4"));
+    CHECK(joined.len == 9 && memcmp(joined.data, "kerb-v1.4", 9) == 0);
+
+    neg = kerb_int_to_str(-42);
+    CHECK(neg.len == 3 && memcmp(neg.data, "-42", 3) == 0);
+    zero_s = kerb_int_to_str(0);
+    CHECK(zero_s.len == 1 && memcmp(zero_s.data, "0", 1) == 0);
+
+    setenv("KERB_TEST_VAR", "ok_env", 1);
+    present_env = kerb_env_get(cstr("KERB_TEST_VAR"));
+    CHECK(present_env.is_ok && present_env.value.len == 6 &&
+          memcmp(present_env.value.data, "ok_env", 6) == 0);
+    unsetenv("KERB_TEST_VAR");
+    missing_env = kerb_env_get(cstr("KERB_TEST_VAR"));
+    CHECK(!missing_env.is_ok && missing_env.err.len > 0);
+}
+
 int main(void) {
     test_weights();
     test_tensor_math();
     test_tools();
     test_sandbox_predicates();
     test_slices();
+    test_stdlib_v14();
     if (failures != 0) {
         fprintf(stderr, "test_kernels: %d failure(s)\n", failures);
         return 1;

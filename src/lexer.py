@@ -20,6 +20,7 @@ class LexError(Exception):
 KEYWORDS = {
     "fn": "FN",
     "struct": "STRUCT",
+    "import": "IMPORT",
     "let": "LET",
     "mut": "MUT",
     "if": "IF",

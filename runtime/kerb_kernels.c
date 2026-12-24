@@ -690,3 +690,93 @@ void kerb_slice_set_bool(KerbSlice s, int64_t idx, bool val) {
         ((bool *)g_slices[s.id].data)[idx] = val;
     }
 }
+
+static int g_argc = 0;
+static char **g_argv = NULL;
+
+void kerb_init_args(int argc, char **argv) {
+    g_argc = argc > 0 ? argc : 0;
+    g_argv = argv;
+}
+
+int64_t kerb_arg_count(void) {
+    return (int64_t)g_argc;
+}
+
+KerbStr kerb_arg_at(int64_t i) {
+    if (i >= 0 && i < (int64_t)g_argc && g_argv != NULL && g_argv[i] != NULL) {
+        KerbStr s = {g_argv[i], (int64_t)strlen(g_argv[i])};
+        return s;
+    }
+    return kerb_str_literal("");
+}
+
+#define KERB_MAX_STRINGS 4096
+static char *g_strings[KERB_MAX_STRINGS];
+static int64_t g_string_count = 0;
+
+static KerbStr kerb_intern_owned(char *buf, int64_t len) {
+    if (buf == NULL || g_string_count >= KERB_MAX_STRINGS) {
+        free(buf);
+        return kerb_str_literal("");
+    }
+    g_strings[g_string_count++] = buf;
+    KerbStr s = {buf, len};
+    return s;
+}
+
+KerbStr kerb_str_concat(KerbStr a, KerbStr b) {
+    char *buf;
+    if (a.len < 0 || b.len < 0 || (uint64_t)a.len > SIZE_MAX - (size_t)b.len - 1) {
+        return kerb_str_literal("");
+    }
+    if ((a.len > 0 && a.data == NULL) || (b.len > 0 && b.data == NULL)) {
+        return kerb_str_literal("");
+    }
+    buf = (char *)malloc((size_t)(a.len + b.len) + 1);
+    if (buf == NULL) {
+        return kerb_str_literal("");
+    }
+    if (a.len > 0) {
+        memcpy(buf, a.data, (size_t)a.len);
+    }
+    if (b.len > 0) {
+        memcpy(buf + a.len, b.data, (size_t)b.len);
+    }
+    buf[a.len + b.len] = '\0';
+    return kerb_intern_owned(buf, a.len + b.len);
+}
+
+KerbStr kerb_int_to_str(int64_t n) {
+    char *buf = (char *)malloc(32);
+    int written;
+    if (buf == NULL) {
+        return kerb_str_literal("0");
+    }
+    written = snprintf(buf, 32, "%lld", (long long)n);
+    if (written <= 0 || written >= 32) {
+        free(buf);
+        return kerb_str_literal("0");
+    }
+    return kerb_intern_owned(buf, (int64_t)written);
+}
+
+KerbToolResultStr kerb_env_get(KerbStr name) {
+    KerbToolResultStr result;
+    char *name_c = kerb_dup_cstr(name);
+    const char *val = name_c != NULL ? getenv(name_c) : NULL;
+    free(name_c);
+    if (val != NULL) {
+        result.is_ok = true;
+        result.value.data = val;
+        result.value.len = (int64_t)strlen(val);
+        result.err.data = NULL;
+        result.err.len = 0;
+        return result;
+    }
+    result.is_ok = false;
+    result.value.data = NULL;
+    result.value.len = 0;
+    result.err = kerb_str_literal("env_get: variable not set");
+    return result;
+}

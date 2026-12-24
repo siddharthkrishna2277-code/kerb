@@ -15,6 +15,7 @@ from .ast_nodes import (
     FunctionDecl,
     Ident,
     IfStmt,
+    ImportDecl,
     IndexAssignStmt,
     IndexExpr,
     IntLit,
@@ -92,6 +93,9 @@ class Parser:
 
     def parse_program(self) -> Program:
         start = self.peek().span
+        imports = []
+        while self.check("IMPORT"):
+            imports.append(self.parse_import_decl())
         structs = []
         functions = []
         while not self.check("EOF"):
@@ -99,7 +103,12 @@ class Parser:
                 structs.append(self.parse_struct_decl())
             else:
                 functions.append(self.parse_function_decl())
-        return Program(tuple(functions), start, structs=tuple(structs))
+        return Program(tuple(functions), start, structs=tuple(structs), imports=tuple(imports))
+
+    def parse_import_decl(self) -> ImportDecl:
+        import_token = self.expect("IMPORT", "'import'")
+        path_token = self.expect("STR_LIT", "module path string after 'import'")
+        return ImportDecl(path_token.value, import_token.span)
 
     def parse_struct_decl(self) -> StructDecl:
         struct_token = self.expect("STRUCT", "'struct'")
@@ -466,5 +475,60 @@ def parse(source: str, filename: str = "<input>") -> Program:
 
 
 def parse_file(path: str | Path) -> Program:
-    path = Path(path)
-    return parse(path.read_text(encoding="utf-8"), filename=str(path))
+    entry_path = Path(path)
+    visiting: list[Path] = []
+    visited: set[Path] = set()
+    structs: list[StructDecl] = []
+    functions: list[FunctionDecl] = []
+    struct_sources: dict[str, Path] = {}
+    fn_sources: dict[str, Path] = {}
+    entry_program: Program | None = None
+
+    def load(file_path: Path, import_span: Span | None, is_entry: bool) -> None:
+        nonlocal entry_program
+        canon = file_path.resolve()
+        if canon in visiting:
+            idx = visiting.index(canon)
+            cycle = " -> ".join(str(p) for p in [*visiting[idx:], canon])
+            span = import_span if import_span is not None else Span(str(file_path), 1, 1)
+            raise ParseError(span, f"circular import detected: {cycle}")
+        if canon in visited:
+            return
+        if not canon.is_file():
+            if import_span is not None:
+                raise ParseError(import_span, f"imported file not found: '{file_path}'")
+            file_path.read_text(encoding="utf-8")
+        source = canon.read_text(encoding="utf-8")
+        prog = parse(source, filename=str(file_path))
+        if is_entry:
+            entry_program = prog
+        visiting.append(canon)
+        try:
+            for imp in prog.imports:
+                load(canon.parent / imp.path, imp.span, False)
+        finally:
+            visiting.pop()
+        visited.add(canon)
+        for st in prog.structs:
+            prev = struct_sources.get(st.name)
+            if prev is not None and prev != canon:
+                raise ParseError(st.span, f"duplicate struct '{st.name}' (already defined in {prev})")
+            struct_sources[st.name] = canon
+            structs.append(st)
+        for fn in prog.functions:
+            if not is_entry and fn.name == "main":
+                continue
+            prev = fn_sources.get(fn.name)
+            if prev is not None and prev != canon:
+                raise ParseError(fn.span, f"duplicate function '{fn.name}' (already defined in {prev})")
+            fn_sources[fn.name] = canon
+            functions.append(fn)
+
+    load(entry_path, None, True)
+    assert entry_program is not None
+    return Program(
+        tuple(functions),
+        entry_program.span,
+        structs=tuple(structs),
+        imports=entry_program.imports,
+    )

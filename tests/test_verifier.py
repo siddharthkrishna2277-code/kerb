@@ -618,3 +618,83 @@ def test_struct_field_overflow_rejected():
         "int64 overflow",
     )
     assert error.function == "bad_sum"
+
+
+# Multi-file imports & everyday stdlib (v1.4)
+
+
+def test_cli_tool_and_stdlib_contracts_verified():
+    verify_file(EXAMPLES / "cli_tool.kerb")
+    check(
+        "fn join_bounded(a str, b str) str\n"
+        "    requires str_len(a) <= 100 && str_len(b) <= 100\n"
+        "    ensures str_len(result) == str_len(a) + str_len(b)\n"
+        "{\n"
+        "    return str_concat(a, b)\n"
+        "}"
+    )
+    check(
+        "fn num_banner(n int) str ensures str_len(result) > 0 {\n"
+        "    return int_to_str(n)\n"
+        "}"
+    )
+
+
+def test_unguarded_arg_at_rejected_at_stage3():
+    error = check_error(
+        "fn bad_arg(i int) str requires i >= 0 {\n"
+        "    return arg_at(i)\n"
+        "}",
+        "arg_at requires i >= 0 && i < arg_count()",
+    )
+    assert error.function == "bad_arg"
+
+
+def test_guard_on_arg_at_1_does_not_discharge_arg_at_2():
+    error = check_error(
+        SANDBOX_WRITER
+        + "fn bad_alias(root str) int\n"
+        "    requires str_len(root) > 0\n"
+        "    requires arg_count() > 2\n"
+        "{\n"
+        "    if str_len(arg_at(2)) > 0 && path_safe(root, arg_at(1)) {\n"
+        "        match write_in_sandbox(root, arg_at(2), \"x\") {\n"
+        "            ok(s) => { return 0 }\n"
+        "            err(m) => { return 1 }\n"
+        "        }\n"
+        "    } else {\n"
+        "        return 1\n"
+        "    }\n"
+        "}",
+        "write_in_sandbox requires path_safe(root, target)",
+    )
+    assert error.function == "bad_alias"
+
+
+def test_guard_on_arg_at_1_discharges_same_arg_at_1():
+    check(
+        SANDBOX_WRITER
+        + "fn ok_arg(root str) int\n"
+        "    requires str_len(root) > 0\n"
+        "    requires arg_count() > 1\n"
+        "{\n"
+        "    if str_len(arg_at(1)) > 0 && path_safe(root, arg_at(1)) {\n"
+        "        match write_in_sandbox(root, arg_at(1), \"x\") {\n"
+        "            ok(s) => { return 0 }\n"
+        "            err(m) => { return 1 }\n"
+        "        }\n"
+        "    } else {\n"
+        "        return 1\n"
+        "    }\n"
+        "}"
+    )
+
+
+def test_unbounded_str_concat_overflow_rejected():
+    error = check_error(
+        "fn bad_concat(a str, b str) str {\n"
+        "    return str_concat(a, b)\n"
+        "}",
+        "int64 overflow",
+    )
+    assert error.function == "bad_concat"

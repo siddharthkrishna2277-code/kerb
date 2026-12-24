@@ -913,3 +913,112 @@ def test_verified_ledger_build_peak_rss_under_2gb(tmp_path):
     assert match is not None, result.stderr
     peak_kb = int(match.group(1))
     assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"
+
+
+# v1.4: multi-file imports & everyday stdlib basics
+
+
+def test_cli_tool_builds_and_runs_with_args_and_env(tmp_path):
+    import os
+
+    binary = tmp_path / "cli_tool"
+    result = run_kerbc("build", "examples/cli_tool.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    env = dict(os.environ)
+    env["KERB_MODE"] = "prod"
+    run1 = subprocess.run([str(binary), "hello"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert run1.returncode == 0, run1.stderr
+    assert run1.stdout.strip() == "total=10 arg=hello mode=prod"
+
+    env.pop("KERB_MODE", None)
+    run2 = subprocess.run([str(binary)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert run2.returncode == 0, run2.stderr
+    assert run2.stdout.strip() == "total=5 arg=none mode=fallback"
+
+
+def test_import_and_arg_at_negative_stages_leave_no_c_or_binary(tmp_path):
+    import json
+
+    # Stage 1: circular import
+    a = tmp_path / "a.kerb"
+    b = tmp_path / "b.kerb"
+    a.write_text('import "b.kerb"\nfn main() int { return 0 }\n', encoding="utf-8")
+    b.write_text('import "a.kerb"\nfn helper() int { return 1 }\n', encoding="utf-8")
+    out1 = tmp_path / "circ_out"
+    r1 = run_kerbc("build", "--json", str(a), "-o", str(out1))
+    assert r1.returncode == 1
+    p1 = json.loads(r1.stdout)
+    assert p1["stage"] == 1
+    assert "circular import" in p1["error"]
+    assert not out1.exists()
+
+    # Stage 3: unguarded arg_at(i)
+    bad_arg = tmp_path / "bad_arg.kerb"
+    bad_arg.write_text(
+        "fn pick(i int) str requires i >= 0 { return arg_at(i) }\n"
+        "fn main() int { return 0 }\n",
+        encoding="utf-8",
+    )
+    out2 = tmp_path / "arg_out"
+    r2 = run_kerbc("build", "--json", str(bad_arg), "-o", str(out2))
+    assert r2.returncode == 1
+    p2 = json.loads(r2.stdout)
+    assert p2["stage"] == 3
+    assert p2["function"] == "pick"
+    assert "arg_at requires i >= 0 && i < arg_count()" in p2["violated_contract"]
+    assert p2["counter_example"] is not None
+    assert not out2.exists()
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".c"] == []
+
+
+def test_freeze_contracts_checks_imported_modules(tmp_path):
+    ref_dir = tmp_path / "ref"
+    tgt_dir = tmp_path / "tgt"
+    ref_dir.mkdir()
+    tgt_dir.mkdir()
+    (ref_dir / "lib.kerb").write_text(
+        "fn safe_inc(x int) int requires x >= 0 && x <= 100 ensures result > x { return x + 1 }\n",
+        encoding="utf-8",
+    )
+    (ref_dir / "entry.kerb").write_text(
+        'import "lib.kerb"\nfn main() int { return safe_inc(1) }\n',
+        encoding="utf-8",
+    )
+    (tgt_dir / "lib.kerb").write_text(
+        "fn safe_inc(x int) int requires x >= 0 && x <= 100 { return x + 1 }\n",
+        encoding="utf-8",
+    )
+    (tgt_dir / "entry.kerb").write_text(
+        'import "lib.kerb"\nfn main() int { return safe_inc(1) }\n',
+        encoding="utf-8",
+    )
+    res = run_kerbc("check", "--freeze-contracts", str(ref_dir / "entry.kerb"), str(tgt_dir / "entry.kerb"))
+    assert res.returncode == 1
+    assert "contract freeze violation" in res.stderr
+    assert "safe_inc" in res.stderr
+
+
+def test_cli_tool_build_peak_rss_under_2gb(tmp_path):
+    output = tmp_path / "cli_tool_rss"
+    if shutil.which("time") is None or not Path("/usr/bin/time").exists():
+        pytest.skip("/usr/bin/time not available")
+    result = subprocess.run(
+        [
+            "/usr/bin/time", "-v",
+            sys.executable, str(ROOT / "kerbc.py"), "build",
+            "examples/cli_tool.kerb", "-o", str(output),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.is_file()
+    match = re.search(r"Maximum resident set size \(kbytes\):\s+(\d+)", result.stderr)
+    assert match is not None, result.stderr
+    peak_kb = int(match.group(1))
+    assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"

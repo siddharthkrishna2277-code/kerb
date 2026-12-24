@@ -52,6 +52,11 @@ BUILTIN_CALLS = {
     "slice_zeros_int": "kerb_slice_zeros_int",
     "slice_zeros_f32": "kerb_slice_zeros_f32",
     "slice_zeros_bool": "kerb_slice_zeros_bool",
+    "arg_count": "kerb_arg_count",
+    "arg_at": "kerb_arg_at",
+    "str_concat": "kerb_str_concat",
+    "int_to_str": "kerb_int_to_str",
+    "env_get": "kerb_env_get",
 }
 
 HEADER_TOOL_RESULTS = {"KerbToolResultStr", "KerbToolResultBool", "KerbToolResultWeights"}
@@ -237,7 +242,8 @@ class CodeGen:
         mains = [f for f in self.program.functions if f.name == "main" and not f.params]
         if mains:
             lines += [
-                "int main(void) {",
+                "int main(int argc, char **argv) {",
+                "    kerb_init_args(argc, argv);",
                 "    return (int)kerb_main();",
                 "}",
             ]

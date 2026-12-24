@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.3 Implementation Roadmap
+# Kerb (`.kerb`) — v1.4 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -243,8 +243,15 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v1.3 Milestones (Deferred)
+### v1.4.0 — Multi-File `import`s & Everyday Stdlib Basics ✅
 
-* **v1.4:** Multi-file `import` modules and standard-library basics.
+* **Module Loader & `--freeze-contracts`:** Top-level `import "rel/path.kerb"` in `lexer.py`, `parser.py`, `ast_nodes.py`, and `kerbc.py` with canonical path deduplication, circular/missing import rejection at Stage 1, duplicate `fn`/`struct` rejection (single `main` in entry file), and full imported-contract checking under `--freeze-contracts`.
+* **Everyday Stdlib (`typecheck.py`, `verifier.py`, `kerb_kernels.{h,c}`, `verify_binary.py`):** `arg_count()` (pure), `arg_at(i)` (index-keyed symbolic `sym_id` + `0 <= i < arg_count()`), `str_concat(a, b)` (exact sum length + `int64_t` overflow check), `int_to_str(n)` (`str_len(result) > 0`), and `env_get(name)` (`ToolResult<str>`), backed by `kerb_init_args(argc, argv)` in C `main` and Stage 6 `angr` contract hooks.
+* **Gate Metrics:** `292 passed` in `pytest tests/`, `runtime/kerb_kernels.c` at `782` LOC, `examples/cli_tool.kerb` building in `3.02s` at `249,888 KiB` (`≈244 MB`) peak RSS.
+
+---
+
+## Post-v1.4 Milestones (Deferred)
+
 * **v1.5:** 3D/4D batched tensors (`[B, H, T, D]`) and OpenMP multi-threading in `kerb_kernels.c`.
 * **v2.0:** Self-hosted `kerbc` rewritten in Kerb.

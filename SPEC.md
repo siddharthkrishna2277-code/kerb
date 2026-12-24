@@ -1,8 +1,8 @@
-# Kerb (`.kerb`) — v1.3 Language Specification
+# Kerb (`.kerb`) — v1.4 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v1.3** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v1.4** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
 Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
 
@@ -19,7 +19,7 @@ Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`par
 ### 2.2 Reserved Keywords
 
 ```text
-fn       struct   let      mut      if       else     while
+fn       struct   import   let      mut      if       else     while
 invariant decreases return requires ensures  result
 true     false    match    ok       err
 int      f32      bool     str
@@ -50,8 +50,9 @@ Tensor   Weights  ToolResult Slice
 ## 3. Formal Grammar (EBNF)
 
 ```ebnf
-Program        ::= { StructDecl | FunctionDecl }
+Program        ::= { ImportDecl } { StructDecl | FunctionDecl }
 
+ImportDecl     ::= "import" StringLit
 StructDecl     ::= "struct" Ident "{" { FieldDecl } "}"
 FieldDecl      ::= Ident Type
 
@@ -111,6 +112,12 @@ StructLit      ::= Ident "{" [ FieldInit { "," FieldInit } [ "," ] ] "}"
 FieldInit      ::= Ident ":" Expr
 IndexExpr      ::= Expr "[" Expr "]"
 ```
+
+**Module resolution (`import`):**
+
+* `import "rel/path.kerb"` resolves relative to the importing file's directory (canonicalized via absolute path) and loads transitively.
+* Already-loaded canonical modules are deduplicated (diamond imports load once).
+* Circular imports are rejected at Stage 1 with the exact import cycle; missing files are rejected at Stage 1; duplicate top-level `fn` or `struct` names across loaded modules are rejected (only the entry file may provide `main`).
 
 ---
 
@@ -178,7 +185,7 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
 * A function may have zero or more `requires` clauses (logically conjoined with `&&`).
 * A function may have zero or more `ensures` clauses (logically conjoined with `&&`).
 * Inside `ensures`, the reserved identifier `result` refers to the function's return value.
-* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `path_safe`, `cmd_allowed`, `.rows`, `.cols`, `.size`, `.len`, and struct field access `s.field`) are permitted inside `requires`, `ensures`, `invariant`, and `decreases`. Slice indexing `s[i]` is not permitted inside contract clauses.
+* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `path_safe`, `cmd_allowed`, `arg_count`, `.rows`, `.cols`, `.size`, `.len`, and struct field access `s.field`) are permitted inside `requires`, `ensures`, `invariant`, and `decreases`. Slice indexing `s[i]` is not permitted inside contract clauses.
 
 ### 5.2 Modular Verification Obligations
 
@@ -229,7 +236,7 @@ output). `--freeze-contracts` composes with `--json`.
 
 ---
 
-## 6. Standard Built-in Primitives (v1.3)
+## 6. Standard Built-in Primitives (v1.4)
 
 All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Kerb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
 
@@ -349,6 +356,32 @@ directory boundary. `kerb_cmd_allowed` returns `true` only if
 `cmd` contains none of `;`, `|`, `` ` ``, `$(`, `&&`, or a newline.
 Stage 6 hooks both kernels as their contracts (`ensures` are definitional:
 the predicates are the contracts).
+
+### 6.3 Everyday Stdlib Primitives (v1.4)
+
+```go
+// Pure CLI argument count (process argc >= 0; usable in requires/ensures/invariant).
+fn arg_count() int
+    ensures result >= 0
+
+// Returns CLI argument i as a string (requires 0 <= i < arg_count()).
+// Modeled in Stage 3 with index-keyed symbolic identity so distinct indices do not alias.
+fn arg_at(i int) str
+    requires i >= 0 && i < arg_count()
+    ensures  str_len(result) >= 0
+
+// Concatenates two strings (enforces int64 overflow safety on str_len(a) + str_len(b)).
+fn str_concat(a str, b str) str
+    ensures str_len(result) == str_len(a) + str_len(b)
+
+// Formats a 64-bit signed integer in decimal (always non-empty).
+fn int_to_str(n int) str
+    ensures str_len(result) > 0
+
+// Reads an environment variable (requires non-empty name).
+fn env_get(name str) ToolResult<str>
+    requires str_len(name) > 0
+```
 
 ---
 
@@ -505,10 +538,9 @@ emitted.
 
 ---
 
-## 8. Explicitly Deferred Features (Post-v1.3)
+## 8. Explicitly Deferred Features (Post-v1.4)
 
-To keep v1.3 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.3:
+To keep v1.4 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.4:
 
-* Multi-file `import` modules and standard-library basics (v1.4)
 * 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.5)
 * Self-hosted `kerbc` compiler written in Kerb (v2.0)

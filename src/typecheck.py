@@ -291,6 +291,39 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             _slice("bool", "slice_zeros_bool"),
             [("requires", "n >= 0"), ("ensures", "result.len == n")],
         ),
+        _builtin(
+            "arg_count",
+            [],
+            _scalar("int", "arg_count"),
+            [("ensures", "result >= 0")],
+        ),
+        _builtin(
+            "arg_at",
+            [_param("i", _scalar("int", "arg_at"), "arg_at")],
+            _scalar("str", "arg_at"),
+            [("requires", "i >= 0 && i < arg_count()"), ("ensures", "str_len(result) >= 0")],
+        ),
+        _builtin(
+            "str_concat",
+            [
+                _param("a", _scalar("str", "str_concat"), "str_concat"),
+                _param("b", _scalar("str", "str_concat"), "str_concat"),
+            ],
+            _scalar("str", "str_concat"),
+            [("ensures", "str_len(result) == str_len(a) + str_len(b)")],
+        ),
+        _builtin(
+            "int_to_str",
+            [_param("n", _scalar("int", "int_to_str"), "int_to_str")],
+            _scalar("str", "int_to_str"),
+            [("ensures", "str_len(result) > 0")],
+        ),
+        _builtin(
+            "env_get",
+            [_param("name", _scalar("str", "env_get"), "env_get")],
+            _tool(_scalar("str", "env_get"), "env_get"),
+            [("requires", "str_len(name) > 0")],
+        ),
     ]
     return {decl.name: decl for decl in decls}
 
@@ -522,11 +555,11 @@ class TypeChecker:
 
     def check_purity(self, expr: Expr, kind: str):
         if isinstance(expr, CallExpr):
-            if expr.name not in ("str_len", "path_safe", "cmd_allowed"):
+            if expr.name not in ("str_len", "path_safe", "cmd_allowed", "arg_count"):
                 self.fail(
                     expr.span,
                     f"impure call '{expr.name}' in '{kind}' contract: only pure expressions, "
-                    "str_len, path_safe, and cmd_allowed are permitted in contracts",
+                    "str_len, path_safe, cmd_allowed, and arg_count are permitted in contracts",
                 )
             for arg in expr.args:
                 self.check_purity(arg, kind)

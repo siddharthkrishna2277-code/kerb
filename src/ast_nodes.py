@@ -266,7 +266,14 @@ class FunctionDecl:
 
 
 @dataclass(frozen=True)
+class ImportDecl:
+    path: str
+    span: Span
+
+
+@dataclass(frozen=True)
 class Program:
     functions: tuple[FunctionDecl, ...]
     span: Span
     structs: tuple[StructDecl, ...] = ()
+    imports: tuple[ImportDecl, ...] = ()

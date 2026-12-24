@@ -1,8 +1,8 @@
 # Kerb (`.kerb`)
 
-![Status: v1.3.0](https://img.shields.io/badge/Status-v1.3.0-blue)
+![Status: v1.4.0](https://img.shields.io/badge/Status-v1.4.0-blue)
 
-> **Status: v1.3.0 — user-defined `struct`s, Z3-verified `Slice<T>`, and general-purpose AI-assisted development** (`kerbc --version`)
+> **Status: v1.4.0 — multi-file `import`s & everyday stdlib basics (`arg_count`/`arg_at`, `str_concat`, `int_to_str`, `env_get`)** (`kerbc --version`)
 
 A fast, auditable, formally verified Go-lite programming language built for AI-assisted software development (any project) — with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives. Contracts are proven before codegen, and machine code is confirmed before delivery.
 
@@ -30,7 +30,7 @@ No stage may be skipped, and **no binary survives a failed gate**: Z3 fails on a
 ## Core Guarantees
 
 - **Zero broken builds** — every function contract, loop `invariant`/`decreases`, slice bounds (`0 <= idx < s.len`), struct invariant, tensor shape, and weight bound is proven by Z3 before code generation; the compiled ELF is then re-confirmed by `angr` (including inductive loop cut-points). Broken code can never produce a surviving binary.
-- **Built for any verified project + AI systems** — user-defined `struct`s, Z3-verified `Slice<T>` (`int`/`f32`/`bool`), `Tensor<DType, [D1, D2]>` with symbolic dimensions, `mmap`-backed `Weights`, `ToolResult<T>`, sandbox predicates (`path_safe`, `cmd_allowed`), and OS/file/exec primitives.
+- **Built for any verified project + AI systems** — multi-file `import` modules, CLI/env/string stdlib (`arg_count`, `arg_at`, `str_concat`, `int_to_str`, `env_get`), user-defined `struct`s, Z3-verified `Slice<T>` (`int`/`f32`/`bool`), `Tensor<DType, [D1, D2]>` with symbolic dimensions, `mmap`-backed `Weights`, `ToolResult<T>`, sandbox predicates (`path_safe`, `cmd_allowed`), and OS/file/exec primitives.
 - **100% open to distribute** — MIT (`z3-solver` bindings, `kerb_kernels.c`) + BSD-2-Clause (`angr`); output binaries are standalone x86-64 Linux ELFs with zero runtime dependencies and no commercial restrictions.
 - **Runs on modest hardware** — Linux x86-64, Intel Core i5-8250U, 12 GB RAM; peak compiler + Z3 + `angr` memory stays under 2 GB.
 
@@ -49,13 +49,13 @@ Coding agents: see [SKILL.md](SKILL.md) for contract-writing rules, the
 `--json` schema, `--freeze-contracts`, and how to fix counter-examples
 without weakening contracts.
 
-## Verified metrics (v1.3.0)
+## Verified metrics (v1.4.0)
 
-- **280 tests passing** (`pytest tests/`), including C kernel tests under
+- **292 tests passing** (`pytest tests/`), including C kernel tests under
   ASan+UBSan and full-pipeline end-to-end tests.
-- **`runtime/kerb_kernels.c`: 692 LOC** — the entire audited kernel plane.
-- **`kerbc build examples/verified_ledger.kerb`: 2.70 s wall, 236,068 KiB
-  (≈231 MB) peak RSS** — well under the 2.0 GB budget.
+- **`runtime/kerb_kernels.c`: 782 LOC** — the entire audited kernel plane.
+- **`kerbc build examples/cli_tool.kerb`: 3.02 s wall, 249,888 KiB
+  (≈244 MB) peak RSS** — well under the 2.0 GB budget.
 - **Binaries link only `libc`/`libm`** (plus vdso/ld) — zero Python, Z3, or
   `angr` at runtime.
 
@@ -67,18 +67,19 @@ without weakening contracts.
   functions* in Z3, so guarded/required call sites are proven; their string
   semantics themselves live in Plane B.
 - **Plane B (trusted, manually audited):** `runtime/kerb_kernels.c` — AVX2
-  tensor math, `mmap` weights, verified `KerbSlice` storage, OS I/O, and the
-  byte-exact `kerb_path_safe` / `kerb_cmd_allowed` implementations, behind
-  fixed-capacity handle arenas (64 weights / 1024 tensors / 1024 slices;
-  exhaustion yields invalid handles/`err`, never crashes). Stage 6 trusts it by
-  hooking its calls as contracts.
+  tensor math, `mmap` weights, verified `KerbSlice` storage, CLI/env/string
+  stdlib, OS I/O, and the byte-exact `kerb_path_safe` / `kerb_cmd_allowed`
+  implementations, behind fixed-capacity handle arenas (64 weights / 1024
+  tensors / 1024 slices / 4096 allocated strings; exhaustion yields invalid
+  handles/`err`/empty fallbacks, never crashes). Stage 6 trusts it by hooking
+  its calls as contracts.
 
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design: 6-stage pipeline, dual-plane runtime, repository layout, and trusted computing base |
-| [SPEC.md](SPEC.md) | v1.3 language specification: grammar, structs, slices, mutability, loop contracts, and built-ins |
+| [SPEC.md](SPEC.md) | v1.4 language specification: grammar, imports, stdlib, structs, slices, mutability, and contracts |
 | [ROADMAP.md](ROADMAP.md) | Phased implementation plan (Phase 0–6) with deliverables and hard gates |
 | [SKILL.md](SKILL.md) | Coding-agent guide: contracts, `--json`, `--freeze-contracts`, counter-example fixes |
 

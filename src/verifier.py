@@ -187,8 +187,18 @@ class Verifier:
         self.current_function = ""
         self.literal_ids: dict[str, z3.ArithRef] = {}
         self.str_id_counter = 0
+        self.argc_var: z3.ArithRef | None = None
         self.path_safe_fn = z3.Function("path_safe", z3.IntSort(), z3.IntSort(), z3.BoolSort())
         self.cmd_allowed_fn = z3.Function("cmd_allowed", z3.IntSort(), z3.IntSort(), z3.BoolSort())
+        self.arg_at_len_fn = z3.Function("arg_at_len", z3.IntSort(), z3.IntSort())
+        self.arg_at_id_fn = z3.Function("arg_at_id", z3.IntSort(), z3.IntSort())
+
+    def _get_argc(self) -> z3.ArithRef:
+        if self.argc_var is None:
+            self.argc_var = self.fresh_int("__argc")
+            self.solver.add(self.argc_var >= 0)
+            self.register_display(self.argc_var, "arg_count()")
+        return self.argc_var
 
     def fresh_str_id(self, prefix: str) -> z3.ArithRef:
         self.str_id_counter += 1
@@ -472,6 +482,7 @@ class Verifier:
         self.result_sym = None
         self.literal_ids = {}
         self.str_id_counter = 0
+        self.argc_var = None
 
         param_syms = self.make_param_syms(function)
         self.env[0].update(param_syms)
@@ -1057,6 +1068,8 @@ class Verifier:
             arg = self.eval_expr(expr.args[0])
             assert isinstance(arg, SymStr)
             return SymInt(arg.length)
+        if expr.name == "arg_count":
+            return SymInt(self._get_argc())
 
         decl = self.functions[expr.name]
         arg_syms = [self.eval_expr(arg) for arg in expr.args]
@@ -1078,6 +1091,27 @@ class Verifier:
             if expr.name == "slice_zeros_f32":
                 return SymSlice("f32", n_sym.value, z3.K(z3.IntSort(), z3.RealVal("0.0")))
             return SymSlice("bool", n_sym.value, z3.K(z3.IntSort(), z3.BoolVal(False)))
+
+        if expr.name == "str_concat":
+            a_sym, b_sym = arg_syms[0], arg_syms[1]
+            assert isinstance(a_sym, SymStr) and isinstance(b_sym, SymStr)
+            total_len = a_sym.length + b_sym.length
+            if self.check_obligations:
+                self.check_overflow(expr.span, expr, total_len)
+            return SymStr(total_len, self.fresh_str_id("str_concat"))
+
+        if expr.name == "int_to_str":
+            self.fresh_counter += 1
+            length = self.fresh_int(f"int_to_str#{self.fresh_counter}.len")
+            self.solver.add(length > 0, length <= 20)
+            return SymStr(length, self.fresh_str_id("int_to_str"))
+
+        if expr.name == "arg_at":
+            idx_sym = arg_syms[0]
+            assert isinstance(idx_sym, SymInt)
+            raw_len = self.arg_at_len_fn(idx_sym.value)
+            length = z3.If(raw_len < 0, z3.IntVal(0), z3.If(raw_len > INT64_MAX, z3.IntVal(INT64_MAX), raw_len))
+            return SymStr(length, self.arg_at_id_fn(idx_sym.value))
 
         result_sym = self.next_fresh_sym(decl.return_type, expr.name)
         ensures = [c for c in decl.contracts if c.kind == "ensures"]

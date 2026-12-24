@@ -73,6 +73,12 @@ KERNEL_HOOKS = [
     "kerb_slice_set_f32",
     "kerb_slice_get_bool",
     "kerb_slice_set_bool",
+    "kerb_init_args",
+    "kerb_arg_count",
+    "kerb_arg_at",
+    "kerb_str_concat",
+    "kerb_int_to_str",
+    "kerb_env_get",
 ]
 
 
@@ -222,6 +228,7 @@ class BinaryVerifier:
         self.literal_addrs: dict[str, int] = {}
         self.hook_counter = 0
         self.scratch_counter = 0
+        self.argc_bv = None
         self.loop_infos: dict[int, LoopInfo] = {}
         self.current_base_env: dict[str, BinSym] = {}
         self.functions: dict[str, FunctionDecl] = {f.name: f for f in program.functions}
@@ -859,6 +866,18 @@ class BinaryVerifier:
 
         raise AssertionError(f"unknown cutpoint phase {phase}")
 
+    def _argc_bv(self, state):
+        if self.argc_bv is None:
+            if state is not None:
+                var = state.solver.BVS("bin_argc", 64)
+                state.solver.add(var.SGE(0))
+            else:
+                var = claripy.BVS("bin_argc", 64)
+            self.argc_bv = var
+        elif state is not None:
+            state.solver.add(self.argc_bv.SGE(0))
+        return self.argc_bv
+
     def hook_fresh_id(self, state, prefix: str, maximum: int):
         var = self.fresh_bv(state, prefix)
         state.solver.add(var.ULE(maximum))
@@ -872,8 +891,30 @@ class BinaryVerifier:
             for condition in conditions:
                 state.solver.add(condition)
 
-        if kind == "kerb_print":
+        if kind in ("kerb_print", "kerb_init_args"):
             return claripy.BVV(0, 64)
+
+        if kind == "kerb_arg_count":
+            return self._argc_bv(state)
+
+        if kind == "kerb_arg_at":
+            argc = self._argc_bv(state)
+            assume(regs[0].SGE(0), regs[0].SLT(argc))
+            state.regs.rdx = self._fresh_nonneg(state, "arg_len")
+            return claripy.BVV(self.scratch_addr(state), 64)
+
+        if kind == "kerb_str_concat":
+            assume(regs[1].SGE(0), regs[3].SGE(0))
+            total = regs[1] + regs[3]
+            assume(total.SGE(0))
+            state.regs.rdx = total
+            return claripy.BVV(self.scratch_addr(state), 64)
+
+        if kind == "kerb_int_to_str":
+            length = self.fresh_bv(state, "itos_len")
+            assume(length.SGT(0), length.SLE(20))
+            state.regs.rdx = length
+            return claripy.BVV(self.scratch_addr(state), 64)
 
         if kind in ("kerb_path_safe", "kerb_cmd_allowed"):
             pred = "path_safe" if kind == "kerb_path_safe" else "cmd_allowed"
@@ -950,7 +991,7 @@ class BinaryVerifier:
             x = self.read_value(state, TENSOR_F32, stack_rsp + 8)
             result = BinTensor(self.hook_fresh_id(state, "act_id", 1023), x.rows, x.cols)
             return self._write_memory_return(state, TENSOR_F32, result, hidden)
-        if kind in ("kerb_fs_read", "kerb_exec_cmd"):
+        if kind in ("kerb_fs_read", "kerb_exec_cmd", "kerb_env_get"):
             assume(regs[2].SGT(0))
             sym = BinToolResult(
                 self.fresh_bv(state, "tool_isok", 8),
@@ -1047,6 +1088,8 @@ class BinaryVerifier:
             if expr.name == "str_len":
                 arg = self.eval_binary_expr(expr.args[0], env, result_sym, function, state)
                 return BinInt(arg.length)
+            if expr.name == "arg_count":
+                return BinInt(self._argc_bv(state))
             if expr.name in ("path_safe", "cmd_allowed"):
                 args = [self.eval_binary_expr(arg, env, result_sym, function, state) for arg in expr.args]
                 return BinBool(
@@ -1137,6 +1180,7 @@ class BinaryVerifier:
                 if not self.project.is_hooked(other_sym.rebased_addr):
                     self.project.hook(other_sym.rebased_addr, self.make_user_hook(other))
         self.scratch_counter = 0
+        self.argc_bv = None
         self.predicate_cache = {}
         self.literal_addrs = {}
         self.loop_infos = self.collect_loop_infos(function)
