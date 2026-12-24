@@ -1,0 +1,649 @@
+from dataclasses import dataclass
+from pathlib import Path
+
+import z3
+
+from .ast_nodes import (
+    BinaryOp,
+    BoolLit,
+    CallExpr,
+    ContractClause,
+    Expr,
+    ExprStmt,
+    FieldAccess,
+    FloatLit,
+    FunctionDecl,
+    Ident,
+    IfStmt,
+    IntLit,
+    LetStmt,
+    MatchStmt,
+    Program,
+    ReturnStmt,
+    ScalarType,
+    Span,
+    Stmt,
+    StrLit,
+    TensorType,
+    ToolResultType,
+    Type,
+    UnaryOp,
+    WeightsType,
+)
+from .parser import parse_file
+from .typecheck import BUILTINS, typecheck
+
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+
+
+class VerificationError(Exception):
+    def __init__(self, span: Span, function: str, description: str, counterexample=None, timed_out=False):
+        self.span = span
+        self.function = function
+        self.description = description
+        self.counterexample = counterexample or {}
+        self.timed_out = timed_out
+        lines = [
+            f"[VERIFY FAILED] {span.file}:{span.line} in {function}",
+            f"  Violated contract: {description}",
+        ]
+        if timed_out:
+            lines.append("  Solver returned unknown (timeout). Unproven code is never compiled.")
+        else:
+            lines.append("  Counter-example:")
+            for name, value in self.counterexample.items():
+                lines.append(f"    {name} = {value}")
+        lines.append("Build aborted at Stage 3 (Z3). No C generated. No binary emitted.")
+        super().__init__("\n".join(lines))
+
+
+def expr_to_string(expr: Expr) -> str:
+    if isinstance(expr, IntLit):
+        return str(expr.value)
+    if isinstance(expr, FloatLit):
+        return repr(expr.value)
+    if isinstance(expr, BoolLit):
+        return "true" if expr.value else "false"
+    if isinstance(expr, StrLit):
+        return repr(expr.value)
+    if isinstance(expr, Ident):
+        return expr.name
+    if isinstance(expr, UnaryOp):
+        return f"{expr.op}{expr_to_string(expr.operand)}"
+    if isinstance(expr, BinaryOp):
+        return f"{expr_to_string(expr.left)} {expr.op} {expr_to_string(expr.right)}"
+    if isinstance(expr, CallExpr):
+        return f"{expr.name}({', '.join(expr_to_string(arg) for arg in expr.args)})"
+    if isinstance(expr, FieldAccess):
+        return f"{expr_to_string(expr.obj)}.{expr.field}"
+    raise AssertionError(f"unknown expression {expr!r}")
+
+
+@dataclass(frozen=True)
+class SymInt:
+    value: z3.ArithRef
+
+
+@dataclass(frozen=True)
+class SymBool:
+    value: z3.BoolRef
+
+
+@dataclass(frozen=True)
+class SymFloat:
+    value: z3.ArithRef
+
+
+@dataclass(frozen=True)
+class SymStr:
+    length: z3.ArithRef
+
+
+@dataclass(frozen=True)
+class SymWeights:
+    size: z3.ArithRef
+
+
+@dataclass(frozen=True)
+class SymTensor:
+    rows: z3.ArithRef
+    cols: z3.ArithRef
+
+
+@dataclass(frozen=True)
+class SymToolResult:
+    ok: "Sym"
+    err: SymStr
+
+
+Sym = SymInt | SymBool | SymFloat | SymStr | SymWeights | SymTensor | SymToolResult
+
+
+def _abs_expr(value):
+    return z3.If(value >= 0, value, -value)
+
+
+def trunc_div(dividend, divisor):
+    quotient = _abs_expr(dividend) / _abs_expr(divisor)
+    return z3.If((dividend < 0) != (divisor < 0), -quotient, quotient)
+
+
+class Verifier:
+    def __init__(self, program: Program, timeout_ms: int = 5000):
+        self.program = program
+        self.timeout_ms = timeout_ms
+        self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
+        for function in program.functions:
+            self.functions[function.name] = function
+        self.solver: z3.Solver | None = None
+        self.env: list[dict[str, Sym]] = []
+        self.display_vars: list[tuple[z3.ExprRef, str]] = []
+        self._display_seen: set[int] = set()
+        self.fresh_counter = 0
+        self.check_obligations = True
+        self.result_sym: Sym | None = None
+        self.current_function = ""
+
+    # Counter-example display names
+
+    def register_display(self, var, name: str):
+        if id(var) in self._display_seen:
+            return
+        self._display_seen.add(id(var))
+        self.display_vars.append((var, name))
+
+    def extract_counterexample(self) -> dict:
+        model = self.solver.model()
+        counterexample = {}
+        for var, name in self.display_vars:
+            value = model.eval(var, model_completion=True)
+            if z3.is_int_value(value):
+                counterexample[name] = value.as_long()
+            elif z3.is_bool(value):
+                counterexample[name] = bool(z3.is_true(value))
+            elif z3.is_real_value(value):
+                counterexample[name] = str(value)
+            else:
+                counterexample[name] = str(value)
+        return counterexample
+
+    # Obligations
+
+    def prove_unsat(self, condition, span: Span, description: str):
+        self.solver.push()
+        self.solver.add(condition)
+        result = self.solver.check()
+        if result == z3.sat:
+            counterexample = self.extract_counterexample()
+            self.solver.pop()
+            raise VerificationError(span, self.current_function, description, counterexample)
+        self.solver.pop()
+        if result == z3.unknown:
+            raise VerificationError(
+                span,
+                self.current_function,
+                f"{description} (solver unknown after {self.timeout_ms}ms timeout)",
+                timed_out=True,
+            )
+
+    def check_overflow(self, span: Span, expr: Expr, result_expr, extra_condition=None):
+        if not self.check_obligations:
+            return
+        out_of_range = z3.Or(result_expr < INT64_MIN, result_expr > INT64_MAX)
+        condition = out_of_range if extra_condition is None else z3.Or(out_of_range, extra_condition)
+        self.prove_unsat(condition, span, f"int64 overflow in {expr_to_string(expr)}")
+
+    # Fresh symbolic values
+
+    def fresh_int(self, prefix: str) -> z3.ArithRef:
+        var = z3.Int(prefix)
+        self.solver.add(var >= INT64_MIN, var <= INT64_MAX)
+        return var
+
+    def fresh_sym(self, type_: Type, prefix: str, register: bool = False) -> Sym:
+        if isinstance(type_, ScalarType):
+            if type_.name == "int":
+                var = self.fresh_int(prefix)
+                if register:
+                    self.register_display(var, prefix)
+                return SymInt(var)
+            if type_.name == "bool":
+                var = z3.Bool(prefix)
+                if register:
+                    self.register_display(var, prefix)
+                return SymBool(var)
+            if type_.name == "f32":
+                var = z3.Real(prefix)
+                if register:
+                    self.register_display(var, prefix)
+                return SymFloat(var)
+            if type_.name == "str":
+                length = self.fresh_int(f"{prefix}.length")
+                self.solver.add(length >= 0)
+                if register:
+                    self.register_display(length, f"{prefix}.length")
+                return SymStr(length)
+        if isinstance(type_, WeightsType):
+            size = self.fresh_int(f"{prefix}.size")
+            self.solver.add(size >= 0)
+            if register:
+                self.register_display(size, f"{prefix}.size")
+            return SymWeights(size)
+        if isinstance(type_, TensorType):
+            rows = self.fresh_int(f"{prefix}.rows")
+            cols = self.fresh_int(f"{prefix}.cols")
+            self.solver.add(rows > 0, cols > 0)
+            if register:
+                self.register_display(rows, f"{prefix}.rows")
+                self.register_display(cols, f"{prefix}.cols")
+            return SymTensor(rows, cols)
+        if isinstance(type_, ToolResultType):
+            ok = self.fresh_sym(type_.inner, f"{prefix}.ok", register)
+            err_length = self.fresh_int(f"{prefix}.err.length")
+            self.solver.add(err_length >= 0)
+            if register:
+                self.register_display(err_length, f"{prefix}.err.length")
+            return SymToolResult(ok, SymStr(err_length))
+        raise AssertionError(f"unknown type {type_!r}")
+
+    def next_fresh_sym(self, type_: Type, callee: str) -> Sym:
+        self.fresh_counter += 1
+        return self.fresh_sym(type_, f"{callee}#{self.fresh_counter}")
+
+    # Environment
+
+    def lookup(self, name: str) -> Sym:
+        for scope in reversed(self.env):
+            if name in scope:
+                return scope[name]
+        raise AssertionError(f"unbound identifier {name} in verifier (typecheck should have rejected)")
+
+    # Contract translation (obligations suppressed: contracts are specs)
+
+    def translate_contracts(self, decl: FunctionDecl, clauses, param_syms: dict[str, Sym], result_sym):
+        outer_obligations = self.check_obligations
+        self.check_obligations = False
+        outer_result = self.result_sym
+        self.env.append(dict(param_syms))
+        self.result_sym = result_sym
+        try:
+            translated = [self.eval_expr(clause.expr) for clause in clauses]
+        finally:
+            self.env.pop()
+            self.result_sym = outer_result
+            self.check_obligations = outer_obligations
+        return [sym.value for sym in translated]
+
+    # Function verification
+
+    def verify_program(self):
+        for function in self.program.functions:
+            self.verify_function(function)
+
+    def verify_function(self, function: FunctionDecl):
+        self.current_function = function.name
+        self.solver = z3.Solver()
+        self.solver.set("timeout", self.timeout_ms)
+        self.env = [{}]
+        self.display_vars = []
+        self._display_seen = set()
+        self.fresh_counter = 0
+        self.check_obligations = True
+        self.result_sym = None
+
+        param_syms = self.make_param_syms(function)
+        self.env[0].update(param_syms)
+
+        requires = [c for c in function.contracts if c.kind == "requires"]
+        for condition in self.translate_contracts(function, requires, param_syms, None):
+            self.solver.add(condition)
+
+        self.check_block(function.body, top_level=True)
+
+    def make_param_syms(self, function: FunctionDecl) -> dict[str, Sym]:
+        syms: dict[str, Sym] = {}
+        int_vars: dict[str, z3.ArithRef] = {}
+
+        for param in function.params:
+            type_ = param.type
+            if isinstance(type_, ScalarType) and type_.name == "int":
+                var = self.fresh_int(param.name)
+                self.register_display(var, param.name)
+                int_vars[param.name] = var
+                syms[param.name] = SymInt(var)
+            elif isinstance(type_, ScalarType) and type_.name == "bool":
+                var = z3.Bool(param.name)
+                self.register_display(var, param.name)
+                syms[param.name] = SymBool(var)
+            elif isinstance(type_, ScalarType) and type_.name == "f32":
+                var = z3.Real(param.name)
+                self.register_display(var, param.name)
+                syms[param.name] = SymFloat(var)
+            elif isinstance(type_, ScalarType) and type_.name == "str":
+                length = self.fresh_int(f"{param.name}.length")
+                self.solver.add(length >= 0)
+                self.register_display(length, f"{param.name}.length")
+                syms[param.name] = SymStr(length)
+            elif isinstance(type_, WeightsType):
+                size = self.fresh_int(f"{param.name}.size")
+                self.solver.add(size >= 0)
+                self.register_display(size, f"{param.name}.size")
+                syms[param.name] = SymWeights(size)
+
+        dim_vars: dict[str, z3.ArithRef] = dict(int_vars)
+
+        def dim_expr(dim, display: str):
+            if isinstance(dim, IntLit):
+                return z3.IntVal(dim.value)
+            if dim.name in dim_vars:
+                var = dim_vars[dim.name]
+                self.register_display(var, display)
+                return var
+            var = z3.Int(f"dim:{dim.name}")
+            self.solver.add(var > 0, var <= INT64_MAX)
+            dim_vars[dim.name] = var
+            self.register_display(var, display)
+            return var
+
+        for param in function.params:
+            if isinstance(param.type, TensorType):
+                rows = dim_expr(param.type.dims[0], f"{param.name}.rows")
+                cols = dim_expr(param.type.dims[1], f"{param.name}.cols")
+                syms[param.name] = SymTensor(rows, cols)
+            elif isinstance(param.type, ToolResultType):
+                syms[param.name] = self.fresh_sym(param.type, param.name, register=True)
+
+        def collect_vars(sym: Sym):
+            if isinstance(sym, SymTensor):
+                return [sym.rows, sym.cols]
+            if isinstance(sym, SymStr):
+                return [sym.length]
+            if isinstance(sym, SymWeights):
+                return [sym.size]
+            if isinstance(sym, SymToolResult):
+                return collect_vars(sym.ok) + collect_vars(sym.err)
+            return [sym.value]
+
+        display_by_id = {id(var): (var, name) for var, name in self.display_vars}
+        ordered = []
+        seen = set()
+        for param in function.params:
+            for var in collect_vars(syms[param.name]):
+                if id(var) in display_by_id and id(var) not in seen:
+                    seen.add(id(var))
+                    ordered.append(display_by_id[id(var)])
+        self.display_vars = ordered + [
+            entry for entry in self.display_vars if id(entry[0]) not in seen
+        ]
+        return syms
+
+    # Statements
+
+    def check_block(self, statements, top_level: bool = False):
+        if not top_level:
+            self.env.append({})
+        try:
+            for stmt in statements:
+                self.check_stmt(stmt)
+                if self.stmt_returns(stmt):
+                    break
+        finally:
+            if not top_level:
+                self.env.pop()
+
+    def stmt_returns(self, stmt: Stmt) -> bool:
+        if isinstance(stmt, ReturnStmt):
+            return True
+        if isinstance(stmt, IfStmt):
+            if not any(self.stmt_returns(s) for s in stmt.then_body):
+                return False
+            if isinstance(stmt.else_body, IfStmt):
+                return self.stmt_returns(stmt.else_body)
+            if stmt.else_body is None:
+                return False
+            return any(self.stmt_returns(s) for s in stmt.else_body)
+        if isinstance(stmt, MatchStmt):
+            return any(self.stmt_returns(s) for s in stmt.ok_body) and any(
+                self.stmt_returns(s) for s in stmt.err_body
+            )
+        return False
+
+    def check_stmt(self, stmt: Stmt):
+        if isinstance(stmt, LetStmt):
+            self.env[-1][stmt.name] = self.eval_expr(stmt.value)
+        elif isinstance(stmt, ReturnStmt):
+            self.check_return(stmt)
+        elif isinstance(stmt, ExprStmt):
+            self.eval_expr(stmt.expr)
+        elif isinstance(stmt, IfStmt):
+            self.check_if(stmt)
+        elif isinstance(stmt, MatchStmt):
+            self.check_match(stmt)
+        else:
+            raise AssertionError(f"unknown statement {stmt!r}")
+
+    def check_if(self, stmt: IfStmt):
+        cond = self.eval_expr(stmt.cond)
+        assert isinstance(cond, SymBool)
+        self.solver.push()
+        self.solver.add(cond.value)
+        try:
+            self.check_block(stmt.then_body)
+        finally:
+            self.solver.pop()
+        if isinstance(stmt.else_body, IfStmt):
+            self.solver.push()
+            self.solver.add(z3.Not(cond.value))
+            try:
+                self.check_stmt(stmt.else_body)
+            finally:
+                self.solver.pop()
+        elif stmt.else_body is not None:
+            self.solver.push()
+            self.solver.add(z3.Not(cond.value))
+            try:
+                self.check_block(stmt.else_body)
+            finally:
+                self.solver.pop()
+
+    def check_match(self, stmt: MatchStmt):
+        scrutinee = self.eval_expr(stmt.expr)
+        assert isinstance(scrutinee, SymToolResult)
+
+        self.solver.push()
+        self.env.append({stmt.ok_param: scrutinee.ok})
+        try:
+            for inner in stmt.ok_body:
+                self.check_stmt(inner)
+                if self.stmt_returns(inner):
+                    break
+        finally:
+            self.env.pop()
+            self.solver.pop()
+
+        self.solver.push()
+        self.env.append({stmt.err_param: scrutinee.err})
+        try:
+            for inner in stmt.err_body:
+                self.check_stmt(inner)
+                if self.stmt_returns(inner):
+                    break
+        finally:
+            self.env.pop()
+            self.solver.pop()
+
+    def check_return(self, stmt: ReturnStmt):
+        function = self.functions[self.current_function]
+        result_sym = self.eval_expr(stmt.expr)
+        ensures = [c for c in function.contracts if c.kind == "ensures"]
+        if ensures:
+            # Rebuild param syms view from the base environment.
+            param_syms = {
+                param.name: self.env[0][param.name] for param in function.params
+            }
+            translated = self.translate_contracts(function, ensures, param_syms, result_sym)
+            description = f"{function.name} ensures " + " && ".join(
+                expr_to_string(clause.expr) for clause in ensures
+            )
+            self.prove_unsat(z3.Not(z3.And(translated)), stmt.span, description)
+
+    # Expressions
+
+    def eval_expr(self, expr: Expr) -> Sym:
+        if isinstance(expr, IntLit):
+            return SymInt(z3.IntVal(expr.value))
+        if isinstance(expr, FloatLit):
+            return SymFloat(z3.RealVal(str(expr.value)))
+        if isinstance(expr, BoolLit):
+            return SymBool(z3.BoolVal(expr.value))
+        if isinstance(expr, StrLit):
+            return SymStr(z3.IntVal(len(expr.value)))
+        if isinstance(expr, Ident):
+            if expr.name == "result":
+                assert self.result_sym is not None
+                return self.result_sym
+            return self.lookup(expr.name)
+        if isinstance(expr, UnaryOp):
+            return self.eval_unary(expr)
+        if isinstance(expr, BinaryOp):
+            return self.eval_binary(expr)
+        if isinstance(expr, FieldAccess):
+            obj = self.eval_expr(expr.obj)
+            if isinstance(obj, SymTensor):
+                return SymInt(obj.rows if expr.field == "rows" else obj.cols)
+            if isinstance(obj, SymWeights):
+                return SymInt(obj.size)
+            raise AssertionError(f"field access on {obj!r}")
+        if isinstance(expr, CallExpr):
+            return self.eval_call(expr)
+        raise AssertionError(f"unknown expression {expr!r}")
+
+    def eval_unary(self, expr: UnaryOp) -> Sym:
+        operand = self.eval_expr(expr.operand)
+        if expr.op == "!":
+            assert isinstance(operand, SymBool)
+            return SymBool(z3.Not(operand.value))
+        if isinstance(operand, SymInt):
+            result = -operand.value
+            self.check_overflow(expr.span, expr, result)
+            return SymInt(result)
+        assert isinstance(operand, SymFloat)
+        return SymFloat(-operand.value)
+
+    def eval_binary(self, expr: BinaryOp) -> Sym:
+        left = self.eval_expr(expr.left)
+        right = self.eval_expr(expr.right)
+        op = expr.op
+
+        if op == "&&":
+            assert isinstance(left, SymBool) and isinstance(right, SymBool)
+            return SymBool(z3.And(left.value, right.value))
+        if op == "||":
+            assert isinstance(left, SymBool) and isinstance(right, SymBool)
+            return SymBool(z3.Or(left.value, right.value))
+
+        if op in ("==", "!="):
+            return SymBool(self.eval_equality(left, right, op))
+
+        if op in ("<", "<=", ">", ">="):
+            lv, rv = self.scalar_value(left), self.scalar_value(right)
+            if op == "<":
+                return SymBool(lv < rv)
+            if op == "<=":
+                return SymBool(lv <= rv)
+            if op == ">":
+                return SymBool(lv > rv)
+            return SymBool(lv >= rv)
+
+        if isinstance(left, SymFloat):
+            assert isinstance(right, SymFloat)
+            if op == "+":
+                return SymFloat(left.value + right.value)
+            if op == "-":
+                return SymFloat(left.value - right.value)
+            if op == "*":
+                return SymFloat(left.value * right.value)
+            if op == "/":
+                return SymFloat(left.value / right.value)
+            raise AssertionError(op)
+
+        assert isinstance(left, SymInt) and isinstance(right, SymInt)
+        lv, rv = left.value, right.value
+        if op == "+":
+            result = lv + rv
+            self.check_overflow(expr.span, expr, result)
+            return SymInt(result)
+        if op == "-":
+            result = lv - rv
+            self.check_overflow(expr.span, expr, result)
+            return SymInt(result)
+        if op == "*":
+            result = lv * rv
+            self.check_overflow(expr.span, expr, result)
+            return SymInt(result)
+        if op == "/":
+            if self.check_obligations:
+                self.prove_unsat(rv == 0, expr.span, f"division by zero in {expr_to_string(expr)}")
+            result = trunc_div(lv, rv)
+            self.check_overflow(
+                expr.span, expr, result, extra_condition=z3.And(lv == INT64_MIN, rv == -1)
+            )
+            return SymInt(result)
+        if op == "%":
+            if self.check_obligations:
+                self.prove_unsat(rv == 0, expr.span, f"division by zero in {expr_to_string(expr)}")
+            result = lv - trunc_div(lv, rv) * rv
+            if self.check_obligations:
+                self.prove_unsat(
+                    z3.And(lv == INT64_MIN, rv == -1),
+                    expr.span,
+                    f"int64 overflow in {expr_to_string(expr)}",
+                )
+            return SymInt(result)
+        raise AssertionError(op)
+
+    def scalar_value(self, sym: Sym):
+        if isinstance(sym, SymStr):
+            return sym.length
+        return sym.value
+
+    def eval_equality(self, left: Sym, right: Sym, op: str):
+        lv = left.length if isinstance(left, SymStr) else left.value
+        rv = right.length if isinstance(right, SymStr) else right.value
+        return lv == rv if op == "==" else lv != rv
+
+    def eval_call(self, expr: CallExpr) -> Sym:
+        if expr.name == "str_len":
+            arg = self.eval_expr(expr.args[0])
+            assert isinstance(arg, SymStr)
+            return SymInt(arg.length)
+
+        decl = self.functions[expr.name]
+        arg_syms = [self.eval_expr(arg) for arg in expr.args]
+        param_syms = {param.name: sym for param, sym in zip(decl.params, arg_syms)}
+
+        requires = [c for c in decl.contracts if c.kind == "requires"]
+        if requires:
+            translated = self.translate_contracts(decl, requires, param_syms, None)
+            description = f"{expr.name} requires " + " && ".join(
+                expr_to_string(clause.expr) for clause in requires
+            )
+            self.prove_unsat(z3.Not(z3.And(translated)), expr.span, description)
+
+        result_sym = self.next_fresh_sym(decl.return_type, expr.name)
+        ensures = [c for c in decl.contracts if c.kind == "ensures"]
+        if ensures:
+            for condition in self.translate_contracts(decl, ensures, param_syms, result_sym):
+                self.solver.add(condition)
+        return result_sym
+
+
+def verify(program: Program, timeout_ms: int = 5000) -> None:
+    Verifier(program, timeout_ms=timeout_ms).verify_program()
+
+
+def verify_file(path: str | Path, timeout_ms: int = 5000) -> None:
+    program = parse_file(path)
+    typecheck(program)
+    verify(program, timeout_ms=timeout_ms)
