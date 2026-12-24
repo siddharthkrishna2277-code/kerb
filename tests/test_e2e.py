@@ -1,0 +1,227 @@
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from src.backend import CFLAGS, compile_c
+from src.codegen_c import generate_c
+from src.parser import parse, parse_file
+from src.typecheck import typecheck
+from src.verifier import verify
+from src.verify_binary import BinaryVerificationError, confirm_binary
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / "runtime"
+CC = shutil.which("cc")
+pytestmark = pytest.mark.skipif(CC is None, reason="cc is required for e2e tests")
+
+
+def run_kerbc(*args, cwd=None):
+    return subprocess.run(
+        [sys.executable, str(ROOT / "kerbc.py"), *args],
+        cwd=cwd or ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
+
+def generated_program(example=None, source=None, filename="prog.kerb"):
+    program = parse_file(ROOT / "examples" / example) if example else parse(source, filename=filename)
+    typecheck(program)
+    verify(program)
+    return program
+
+
+def compile_generated(tmp_path, program, stem="generated", extra_sources=()):
+    c_path = tmp_path / f"{stem}.c"
+    c_path.write_text(generate_c(program), encoding="utf-8")
+    output = tmp_path / stem
+    if extra_sources:
+        cmd = [
+            CC, "-std=c99", "-O3", "-mavx2", "-mfma", "-Wall", "-Werror",
+            f"-I{RUNTIME}", str(c_path),
+            *[str(s) for s in extra_sources],
+            str(RUNTIME / "kerb_kernels.c"), "-lm", "-o", str(output),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        assert result.returncode == 0, result.stderr
+        assert result.stderr == ""
+    else:
+        compile_c(c_path, output)
+    return output
+
+
+# kerbc check / build / run
+
+
+def test_kerbc_check_examples():
+    for name in ("linear_layer.kerb", "safe_file_tool.kerb"):
+        result = run_kerbc("check", f"examples/{name}")
+        assert result.returncode == 0, result.stderr
+        assert f"[VERIFIED] examples/{name}" in result.stdout
+    result = run_kerbc("check", "examples/broken_shape.kerb")
+    assert result.returncode == 1
+    assert "[VERIFY FAILED]" in result.stderr
+    assert "matmul requires a.cols == b.rows" in result.stderr
+
+
+def test_kerbc_build_safe_file_tool_and_run_binary(tmp_path):
+    output = tmp_path / "safe_file_tool"
+    result = run_kerbc("build", "examples/safe_file_tool.kerb", "-o", str(output))
+    assert result.returncode == 0, result.stderr
+    assert "[VERIFIED]" in result.stdout
+    assert output.is_file()
+    assert output.read_bytes()[:4] == b"\x7fELF"
+
+    ldd = subprocess.run(["ldd", str(output)], capture_output=True, text=True, timeout=60)
+    assert ldd.returncode == 0
+    assert "libc.so" in ldd.stdout
+    assert "python" not in ldd.stdout.lower()
+    assert "libz3" not in ldd.stdout.lower()
+
+    run = subprocess.run([str(output)], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "verified by kerb"
+
+
+def test_kerbc_build_creates_output_parent(tmp_path):
+    output = tmp_path / "nested" / "dir" / "safe_file_tool"
+    result = run_kerbc("build", "examples/safe_file_tool.kerb", "-o", str(output))
+    assert result.returncode == 0, result.stderr
+    assert output.is_file()
+
+
+def test_kerbc_run_safe_file_tool(tmp_path):
+    result = run_kerbc("run", str(ROOT / "examples" / "safe_file_tool.kerb"), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "File written successfully." in result.stdout
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "verified by kerb"
+
+
+def test_kerbc_run_returns_program_exit_code(tmp_path):
+    source = tmp_path / "prog.kerb"
+    source.write_text(
+        'fn main() int { print("yes")\n return 3 }', encoding="utf-8"
+    )
+    result = run_kerbc("run", str(source), cwd=tmp_path)
+    assert result.returncode == 3
+    assert result.stdout == "yes"
+
+
+def test_kerbc_build_broken_shape_fails_and_leaves_no_binary(tmp_path):
+    output = tmp_path / "broken"
+    result = run_kerbc("build", "examples/broken_shape.kerb", "-o", str(output))
+    assert result.returncode == 1
+    combined = result.stdout + result.stderr
+    assert "[VERIFY FAILED]" in combined
+    assert "matmul requires a.cols == b.rows" in combined
+    xcols = int(re.search(r"x\.cols = (-?\d+)", combined).group(1))
+    out_dim = int(re.search(r"out_dim = (-?\d+)", combined).group(1))
+    assert xcols != out_dim
+    assert not output.exists()
+
+
+def test_kerbc_build_linear_layer_without_main_fails_cleanly(tmp_path):
+    # linear_layer.kerb is a library function with no main, so linking an
+    # executable must fail closed with no surviving binary.
+    output = tmp_path / "linear"
+    result = run_kerbc("build", "examples/linear_layer.kerb", "-o", str(output))
+    assert result.returncode == 1
+    assert "main" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not output.exists()
+
+
+def test_kerbc_build_missing_file_fails_cleanly(tmp_path):
+    output = tmp_path / "missing_bin"
+    result = run_kerbc("build", str(tmp_path / "nope.kerb"), "-o", str(output))
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    assert not output.exists()
+
+
+# Backend
+
+
+def test_backend_flags_exact():
+    assert CFLAGS == ["-std=c99", "-O3", "-mavx2", "-mfma", "-Wall", "-Werror"]
+
+
+def test_backend_rejects_uncompilable_c(tmp_path):
+    bad = tmp_path / "bad.c"
+    bad.write_text("int main(void) { return ; }\n", encoding="utf-8")
+    output = tmp_path / "bad_bin"
+    with pytest.raises(Exception) as excinfo:
+        compile_c(bad, output)
+    assert "native build failed" in str(excinfo.value)
+    assert not output.exists()
+
+
+# Stage 6: angr binary verification
+
+
+def test_confirm_binary_passes_on_safe_file_tool(tmp_path):
+    program = generated_program(example="safe_file_tool.kerb")
+    binary = compile_generated(tmp_path, program, stem="safe_stage6")
+    confirm_binary(binary, program)
+    assert binary.is_file()
+
+
+def test_confirm_binary_passes_on_linear_layer(tmp_path):
+    program = generated_program(example="linear_layer.kerb")
+    driver = tmp_path / "linear_main.c"
+    driver.write_text(
+        '#include "kerb_kernels.h"\n'
+        "int main(void) { float d[4] = {1.0f, 2.0f, 3.0f, 4.0f}; "
+        "KerbTensor t = kerb_tensor_create_f32(d, 2, 2); (void)t; return 0; }\n",
+        encoding="utf-8",
+    )
+    binary = compile_generated(tmp_path, program, stem="linear_stage6", extra_sources=[driver])
+    confirm_binary(binary, program)
+    assert binary.is_file()
+
+
+def _hand_program():
+    return generated_program(
+        source=(
+            "fn f(x int) int requires x >= 0 requires x <= 100 "
+            "ensures result == x + 1 { return x + 1 }"
+        ),
+        filename="hand.kerb",
+    )
+
+
+def test_confirm_binary_rejects_ensures_violation_and_deletes(tmp_path):
+    program = _hand_program()
+    hand_c = tmp_path / "hand_bad.c"
+    hand_c.write_text(
+        "#include <stdint.h>\n"
+        "int64_t f(int64_t x) { return x; }\n"
+        "int main(void) { return (int)f(0); }\n",
+        encoding="utf-8",
+    )
+    binary = tmp_path / "hand_bad_bin"
+    compile_c(hand_c, binary)
+    with pytest.raises(BinaryVerificationError) as excinfo:
+        confirm_binary(binary, program)
+    assert "ensures violated" in str(excinfo.value)
+    assert not binary.exists()
+
+
+def test_confirm_binary_passes_correct_handwritten(tmp_path):
+    program = _hand_program()
+    hand_c = tmp_path / "hand_good.c"
+    hand_c.write_text(
+        "#include <stdint.h>\n"
+        "int64_t f(int64_t x) { return x + 1; }\n"
+        "int main(void) { return (int)f(0); }\n",
+        encoding="utf-8",
+    )
+    binary = tmp_path / "hand_good_bin"
+    compile_c(hand_c, binary)
+    confirm_binary(binary, program)
+    assert binary.is_file()

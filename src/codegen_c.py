@@ -205,7 +205,10 @@ class CodeGen:
         params = ", ".join(
             f"{self.c_type(param.type)} {param.name}" for param in function.params
         ) or "void"
-        return f"{self.c_type(function.return_type)} {self.c_function_name(function.name)}({params})"
+        return (
+            f"__attribute__((noinline, used)) {self.c_type(function.return_type)} "
+            f"{self.c_function_name(function.name)}({params})"
+        )
 
     def gen_function(self, function: FunctionDecl) -> str:
         lines = [f"{self.signature(function)} {{"]
