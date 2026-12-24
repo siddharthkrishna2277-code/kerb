@@ -27,7 +27,7 @@ Kerb is engineered to build and verify smoothly on modest local hardware without
 | :--- | :--- | :--- | :--- | :--- |
 | **Host Hardware** | Intel Core i5-8250U (x86-64, AVX2), 12 GB RAM | — | Local development & compilation target | < 2.0 GB total |
 | **Native Compiler (`kerbc`)** | Self-hosted `compiler/*.kerb` (`build/kerbc-stage2`, MIT) + Python bootstrap `kerbc.py` | MIT (Kerb's own code) | Multi-file parser, type/shape checker, SMT-LIB2 emitter, C99 codegen, build driver | ~50–120 MB |
-| **SMT Verifier** | Native `z3` CLI (plus `z3-solver` for Python bootstrap) | MIT | Proves contracts, tensor shapes, weight bounds, and `int64_t` overflow safety at source level | ~100–500 MB |
+| **SMT Verifier** | Native `z3` CLI + optional `cvc5` CLI (`--dual-solver`, plus `z3-solver` for Python bootstrap) | MIT / GPL-3.0 (`cvc5`) | Proves contracts, tensor shapes, weight bounds, and `int64_t` overflow safety at source level (`z3` + `cvc5` consensus in `--dual-solver`) | ~100–500 MB |
 | **Native Compiler** | `gcc` / `clang` (system `cc`) | System compiler (not redistributed) | Compiles `kerb_kernels.c` (`-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c`) + generated C99 (`-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`) and links with `-fopenmp -lm` into a standalone x86-64 ELF | ~50–150 MB |
 | **Binary Verifier** | External `angr` (`src/verify_binary.py`, `pip install angr`) | BSD-2-Clause | Symbolically executes the compiled ELF; confirms machine code obeys contracts | ~200 MB–1.0 GB |
 
@@ -195,7 +195,7 @@ kerb/
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
 ├── SKILL.md                  # Coding-agent guide (contracts, --json, --freeze-contracts)
 ├── kerbc.py                  # Python bootstrap CLI driver (v2.0.0)
-├── compiler/                 # Self-hosted Kerb v2.0.0 compiler written in Kerb
+├── compiler/                 # Self-hosted Kerb v2.1.0 compiler written in Kerb
 │   ├── lexer.kerb            # Verified tokenizer & 4-slice Compiler arena state
 │   ├── parser.kerb           # Recursive-descent parser & multi-file DFS import loader
 │   ├── typecheck.kerb        # Static type, mutability, struct/slice/tensor, & purity checker
@@ -236,31 +236,30 @@ kerb/
     ├── test_verifier.py
     ├── test_kernels.c
     ├── test_e2e.py           # Full .kerb -> twice-verified ELF execution tests
-    └── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0)
+    ├── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0/v2.1)
+    └── test_soundness_fuzz.py # 42-mutation soundness fuzzing suite across Stages 1/3/6 (v2.1)
 ```
 
 ---
 
 ## 6. Trusted Computing Base (TCB) & Self-Hosting Architecture
 
-Kerb is transparent about what is machine-checked versus what is trusted in v2.0:
+Kerb is transparent about what is machine-checked versus what is trusted in v2.1:
 
 * **Machine-Checked:**
-  * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), string byte/slice bounds (`0 <= i < str_len(s)` and `0 <= start <= end <= str_len(s)`), CLI argument bounds (`0 <= i < arg_count()`), struct field invariants, 2D/3D/4D tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, Stage 3) — including the self-hosted `compiler/*.kerb` compiler itself.
+  * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), string byte/slice bounds (`0 <= i < str_len(s)` and `0 <= start <= end <= str_len(s)`), CLI argument bounds (`0 <= i < arg_count()`), struct field invariants, 2D/3D/4D tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, or dual-solver `z3` + `cvc5` consensus under `--dual-solver` in Stage 3) — including the self-hosted `compiler/*.kerb` compiler itself.
   * All compiled Kerb functions' real x86-64 machine code against the same contracts and loop cut-points, with no reachable crash/invalid path (`angr`, Stage 6) — including `build/kerbc-stage1` and `build/kerbc-stage2`.
-* **Trusted / Manually Audited in v2.0:**
+* **Trusted / Manually Audited in v2.1:**
   1. `compiler/*.kerb` (verified through Stages 1–6 via fixed-point bootstrap) and the thin Python bootstrap/Stage 6 driver (`src/verify_binary.py`, `kerbc.py`).
   2. `kerb_kernels.c` (compact C99/AVX2/OpenMP math, slices including `Slice<str>`, CLI/env/string stdlib & scanning, and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts. Its fixed-capacity arenas (`64` weights / `1024` tensors / `65536` slices / `1048576` allocated strings, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err`/empty fallbacks rather than proof violations, and generated programs are assumed to stay within capacity.
-  3. Native `z3` solver, the system C compiler/linker (`gcc`/`clang` + OpenMP `libgomp`), and `angr`'s symbolic execution engine.
-* **Fixed-Point Self-Hosting Bootstrap (`v2.0.0`):** `compiler/*.kerb` implements Stages 1–5 natively in verified Kerb (emitting batched SMT-LIB2 to the native `z3` CLI for Stage 3, streaming deterministic C99 for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
+  3. Native `z3` solver (and optional `cvc5` solver under `--dual-solver`), the system C compiler/linker (`gcc`/`clang` + OpenMP `libgomp`), and `angr`'s symbolic execution engine.
+* **Fixed-Point Self-Hosting Bootstrap & Dual-Solver (`v2.0`–`v2.1`):** `compiler/*.kerb` implements Stages 1–5 natively in verified Kerb (emitting portable `(set-logic ALL)` SMT-LIB2 to the native `z3` CLI — and independently to `cvc5` under `--dual-solver` — for Stage 3, streaming deterministic C99 for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
 
 ---
 
-## 7. Planned Architecture Extensions (`v2.1`–`v2.5`, Post-`v2.0`)
+## 7. Planned Architecture Extensions (`v2.2`–`v2.5`, Post-`v2.1`)
 
-The following architectural seams are planned on top of `v2.0.0` (documentation lock-in; implementation begins in `v2.1.0+`):
-
-* **Dual-Solver Stage 3 Cross-Checking & Soundness Fuzzing (`v2.1.0`):** Because Stage 3 (`compiler/verifier.kerb`) emits standard SMT-LIB2 obligations externally, `--dual-solver` sends the exact same `.smt2` query stream to both `z3` and `cvc5`, rejecting whenever either solver reports `sat` or `unknown`. Release verification will pair this with `tests/test_soundness_fuzz.py`, injecting off-by-one errors, flipped comparisons, weakened guards, and mutated ELF bytes to enforce 0% false accepts.
+The following architectural seams are planned on top of `v2.1.0` (documentation lock-in; implementation begins in `v2.2.0+`):
 * **Proven-Unchecked Slice Lowering (`v2.2.0`):** Once Stage 3 proves `0 <= idx < s.len` across Plane A call sites (and Stage 6 confirms the emitted machine code), Stage 4 can lower hot-loop `Slice<T>` indexing directly to unchecked inline backing-buffer accesses in Plane A C99 while retaining bounds-checked Plane B fallbacks outside verified loops.
 * **`spec fn` Equivalence Seam (`v2.3.0`):** Pure `spec fn` declarations lower exclusively to SMT-LIB2 axioms/definitions in Stage 3 (`ensures result == ref_spec(...)`) without emitting runtime C99 symbols when referenced only in contracts, keeping shipped binaries small while giving auditors a concise reference model.
 * **Verified Package Manager Seam (`v2.4.0`):** `kerbc pkg install` reads `kerb.toml` and a Git-tag/SHA-256 lockfile, resolving package module graphs into Stage 1 and verifying every dependency through Stages 1–6 (`z3` + `angr`) before permitting downstream compilation or linking.

@@ -1,10 +1,10 @@
-# Kerb (`.kerb`) — v2.0 Language Specification
+# Kerb (`.kerb`) — v2.1 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.0** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.1** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
-Kerb is self-hosted in `compiler/*.kerb` (`lexer.kerb`, `parser.kerb`, `typecheck.kerb`, `verifier.kerb`, `codegen_c.kerb`, `kerbc_main.kerb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.kerb` sources → Stage 3 emits SMT-LIB2 obligations to the native `z3` CLI (proving all contracts before any C exists) → Stage 4 streams deterministic C99 → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF. No binary survives a failed gate at any stage.
+Kerb is self-hosted in `compiler/*.kerb` (`lexer.kerb`, `parser.kerb`, `typecheck.kerb`, `verifier.kerb`, `codegen_c.kerb`, `kerbc_main.kerb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.kerb` sources → Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations to native `z3` (and independently to `cvc5` when `--dual-solver` is enabled, proving all contracts before any C exists) → Stage 4 streams deterministic C99 → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF. No binary survives a failed gate at any stage.
 
 ---
 
@@ -597,13 +597,11 @@ emitted.
 
 ---
 
-## 8. Self-Hosting Status (`v2.0.0`) & Post-`v2.0` Planned Features
+## 8. Self-Hosting & Dual-Solver Status (`v2.0`–`v2.1`) & Post-`v2.1` Planned Features
 
-With `v2.0.0`, Kerb achieves a fixed-point self-hosting bootstrap (`compiler/*.kerb`): native `kerbc` compiles itself (Stages 1–6) and emits byte-for-byte identical C99 across bootstrap generations while emitting SMT-LIB2 to the native `z3` CLI for Stage 3 and invoking external `verify_binary.py` (`angr`) for Stage 6.
+With `v2.0.0`, Kerb achieved a fixed-point self-hosting bootstrap (`compiler/*.kerb`). With `v2.1.0`, Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations with `--dual-solver` (`z3` + `cvc5` fail-closed consensus) backed by `tests/test_soundness_fuzz.py` (42 mutations, 0% false accepts).
 
-### Post-`v2.0` Planned Extensions (`v2.1`–`v2.5`)
-
-- **Dual-solver Stage 3 cross-checking (`v2.1.0`):** Optional `--dual-solver` execution checking every Stage 3 SMT-LIB2 obligation independently under both `z3` and `cvc5`, backed by an automated soundness-mutation suite (`tests/test_soundness_fuzz.py`) enforcing 0% false accepts.
+### Post-`v2.1` Planned Extensions (`v2.2`–`v2.5`)
 - **Proven-unchecked bounds semantics (`v2.2.0`):** Preserve mandatory compile-time Z3 verification (`0 <= idx && idx < s.len`) on every `Slice<T>` access while allowing Stage 4 to emit zero-overhead unchecked inline accesses once bounds are statically proven.
 - **`spec fn` pure reference functions (`v2.3.0`):** Side-effect-free `spec fn` declarations usable in contract clauses (`ensures result == ref_spec(...)`) to prove equivalence between optimized implementations and concise audit specifications.
 - **Verified `kerb.toml` package imports (`v2.4.0`):** Package-qualified `import` resolution driven by a `kerb.toml` manifest and Git-tag/SHA-256 lockfile where `kerbc pkg install` runs full Z3 + `angr` verification on every dependency prior to linking.

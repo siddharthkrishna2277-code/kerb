@@ -35,16 +35,18 @@ cannot prove them, nothing is compiled.
 ```sh
 kerbc check <file.kerb>                          # Stages 1-3, [VERIFIED] on success
 kerbc check --json <file.kerb>                   # single JSON object on stdout
+kerbc check --dual-solver <file.kerb>            # fail-closed z3 + cvc5 consensus
+kerbc build --dual-solver <file.kerb> -o <out>   # Stages 1-6 with dual SMT consensus
 kerbc build --json <file.kerb> -o <out>          # Stages 1-6, JSON diagnostics
 kerbc run <file.kerb>                            # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.kerb> <file.kerb>
-kerbc --version                                  # kerbc 2.0.0
+kerbc --version                                  # kerbc 2.1.0
 ```
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
 `status` (`verified`/`failed`), `stage` (1–6), `file`, `line`, `function`,
-`violated_contract`, `counter_example` (or `null`), `binary_path`, `error`.
-Parse JSON instead of scraping stderr in automation.
+`violated_contract`, `counter_example` (or `null`), `binary_path`, `error`,
+`solvers` (`["z3"]` or `["z3", "cvc5"]`). Parse JSON instead of scraping stderr in automation.
 
 ## Writing contracts
 
@@ -146,11 +148,14 @@ Parse JSON instead of scraping stderr in automation.
 - `fs_append(path, content)` appends `content` to `path` (`requires str_len(path) > 0`)
   and returns `ToolResult<bool>`.
 
-## Self-hosted compiler & bootstrap (`v2.0`)
+## Self-hosted compiler, dual-solver & bootstrap (`v2.0`–`v2.1`)
 
 - Self-hosted `kerbc` (`compiler/*.kerb`) runs natively without Python in Stages
-  1–5 (`z3` CLI via SMT-LIB2 for Stage 3, `cc` for Stage 5) and invokes
-  `python -m src.verify_binary` (`angr`) externally for Stage 6.
+  1–5 (`z3` CLI via portable SMT-LIB2, plus independent `cvc5` consensus under
+  `--dual-solver`, and `cc` for Stage 5) and invokes `python -m src.verify_binary`
+  (`angr`) externally for Stage 6.
+- Optional `--dual-solver` fails closed if `cvc5` is missing or if `z3` and
+  `cvc5` disagree on any obligation.
 - Optional `--emit-c <path>` (or `KERB_EMIT_C=<path>`) saves Stage 4 generated
   C99 alongside `check`/`build` for auditability and fixed-point bootstrap checks.
 

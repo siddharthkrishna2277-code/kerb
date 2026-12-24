@@ -1,12 +1,12 @@
 # Kerb (`.kerb`)
 
-![Status: v2.0.0](https://img.shields.io/badge/Status-v2.0.0-blue)
+![Status: v2.1.0](https://img.shields.io/badge/Status-v2.1.0-blue)
 
-> **Status: v2.0.0 — self-hosted `kerbc` written in Kerb with fixed-point C99 bootstrap (`kerbc --version`)**
+> **Status: v2.1.0 — dual-solver Stage 3 consensus (`z3` + `cvc5`) & 42-mutation soundness suite on top of self-hosted `kerbc` (`kerbc --version`)**
 
 A fast, auditable, formally verified Go-lite programming language built for AI-assisted software development (any project) — with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives. Contracts are proven before codegen, and machine code is confirmed before delivery.
 
-> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3** (with `--dual-solver` `Z3 + CVC5` planned in `v2.1.0`) and **`angr`**, delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops, and follows an active [roadmap](ROADMAP.md) toward zero-cost proven bounds elimination (`v2.2`), `spec fn` equivalence proofs (`v2.3`), verified `kerb.toml` packages (`v2.4`), and cross-platform + hardware-gated GPU backends (`v2.5`).
+> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3 + CVC5** (`--dual-solver` consensus) and **`angr`**, delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 / 42** false accepts on soundness mutation fuzzing, and follows an active [roadmap](ROADMAP.md) toward zero-cost proven bounds elimination (`v2.2`), `spec fn` equivalence proofs (`v2.3`), verified `kerb.toml` packages (`v2.4`), and cross-platform + hardware-gated GPU backends (`v2.5`).
 
 ## Overview
 
@@ -16,8 +16,8 @@ Kerb (`.kerb`) is a standalone, statically typed language engineered so AI codin
 Self-hosted kerbc (`compiler/*.kerb`: lexer → parser → type/shape checker)
         │   (with `kerbc.py` Python bootstrap for initial stage1 build)
         ▼
-Native z3 CLI (`.smt2` obligations via Stage 3) — source-level proof of
-        │   requires/ensures, loops, slices, structs, tensors, and int64 overflow
+Native z3 / cvc5 CLIs (`.smt2` obligations via Stage 3; `--dual-solver` requires both `unsat`)
+        │   source-level proof of requires/ensures, loops, slices, structs, tensors, and int64 overflow
         │   BEFORE any C code is generated
         ▼
 Flat, deterministic C99 (`compiler/codegen_c.kerb`, -O1 -fno-unroll-loops)
@@ -40,6 +40,7 @@ No stage may be skipped, and **no binary survives a failed gate**: Z3 fails on a
 
 ```sh
 kerbc check examples/linear_layer.kerb                          # Stages 1-3 → [VERIFIED]
+kerbc check --dual-solver examples/linear_layer.kerb            # dual SMT consensus (z3 + cvc5)
 kerbc check --json examples/broken_shape.kerb                   # machine-readable diagnostics
 kerbc build examples/safe_file_tool.kerb -o build/safe_file_tool  # Stages 1-6 (Z3 + native + angr)
 ./build/safe_file_tool                                          # writes hello.txt, exits 0
@@ -51,16 +52,18 @@ Coding agents: see [SKILL.md](SKILL.md) for contract-writing rules, the
 `--json` schema, `--freeze-contracts`, and how to fix counter-examples
 without weakening contracts.
 
-## Verified metrics (v2.0.0)
+## Verified metrics (v2.1.0)
 
-- **323 tests passing** (`pytest tests/`), including `tests/test_self_host.py`
-  fixed-point bootstrap & 12-example parity tests and ASan+UBSan C kernel tests.
+- **328 tests passing** (`pytest tests/`), including `tests/test_soundness_fuzz.py`
+  (**0 / 42** false accepts across 36 Stage 3 mutations in single + `--dual-solver`
+  modes, 3 `--freeze-contracts` mutations, and 3 Stage 6 ELF mutations),
+  `tests/test_self_host.py`, and ASan+UBSan C kernel tests.
 - **Fixed-point self-hosting (`stage1` vs `stage2` C99 `sha256sum` match):**
-  `58c4a2d42c8165e0629bb10f6650b4b9c062e32d33ab63cfa6c8915e8e35cf3e` (`8:03.99` wall, `1,381,352 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build).
-- **`compiler/*.kerb`: 7,152 LOC** (`lexer.kerb` 544, `parser.kerb` 1263, `typecheck.kerb` 1824, `verifier.kerb` 2039, `codegen_c.kerb` 948, `kerbc_main.kerb` 534).
+  `882f3d221212900efd47f99cab30ccdbb9e9d3c878a613531bbf1ce392ae78ec` (`4:54.71` wall, `1,005,552 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build).
+- **`compiler/*.kerb`: 7,369 LOC** (`lexer.kerb` 544, `parser.kerb` 1263, `typecheck.kerb` 1824, `verifier.kerb` 2226, `codegen_c.kerb` 948, `kerbc_main.kerb` 564).
 - **`runtime/kerb_kernels.c`: 1052 LOC** — the entire audited kernel plane.
-- **`./build/kerbc-stage2 build examples/multi_head_attention.kerb`: 2.80 s wall, 186,636 KiB
-  (≈182 MB) peak RSS** — well under the 2.0 GB budget.
+- **`./build/kerbc-stage2 build --dual-solver examples/multi_head_attention.kerb`:
+  3.58 s wall, 186,796 KiB (≈182 MB) peak RSS** — well under the 2.0 GB budget.
 - **`build/kerbc-stage2` and output binaries link only `libc`/`libm`/`libgomp.so.1`** (plus vdso/ld) — zero
   Python, `libz3`, or `angr` linked at runtime.
 
@@ -87,8 +90,8 @@ without weakening contracts.
 | Document | Contents |
 | :--- | :--- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design: 6-stage pipeline, self-hosted `compiler/*.kerb`, dual-plane runtime, repository layout, and trusted computing base |
-| [SPEC.md](SPEC.md) | v2.0 language specification: grammar, imports, stdlib, compiler primitives, structs, slices, 2D/3D/4D tensors, and contracts |
-| [ROADMAP.md](ROADMAP.md) | Phased implementation plan (Phase 0–6 & v1.1–v2.0) with deliverables and hard gates |
+| [SPEC.md](SPEC.md) | v2.1 language specification: grammar, imports, stdlib, compiler primitives, structs, slices, 2D/3D/4D tensors, and contracts |
+| [ROADMAP.md](ROADMAP.md) | Phased implementation plan (Phase 0–6 & v1.1–v2.5) with deliverables and hard gates |
 | [SKILL.md](SKILL.md) | Coding-agent guide: contracts, `--json`, `--freeze-contracts`, counter-example fixes |
 
 ## License

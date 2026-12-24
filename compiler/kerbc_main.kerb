@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.0.0 CLI Driver (Stages 1-6)
+// Self-hosted Kerb v2.1.0 CLI Driver (Stages 1-6)
 
 import "verifier.kerb"
 import "codegen_c.kerb"
@@ -43,7 +43,21 @@ fn json_escape(s str) str {
     return safe_cat(out, "\"")
 }
 
-fn emit_json_diag(status str, stage int, file str, has_line bool, line int, fn_name str, violated str, cex_json str, bin_path str, err_msg str) int {
+fn json_opt_str(prefix str, val str) str {
+    if str_len(val) > 0 {
+        return safe_cat(prefix, json_escape(val))
+    }
+    return safe_cat(prefix, "null")
+}
+
+fn json_opt_raw(prefix str, val str) str {
+    if str_len(val) > 0 && val != "{}" {
+        return safe_cat(prefix, val)
+    }
+    return safe_cat(prefix, "null")
+}
+
+fn emit_json_diag(status str, stage int, file str, has_line bool, line int, fn_name str, violated str, cex_json str, bin_path str, err_msg str, dual_solver bool) int {
     let mut j = safe_cat4("{\"status\": ", json_escape(status), ", \"stage\": ", int_to_str(stage))
     j = safe_cat3(j, ", \"file\": ", json_escape(file))
     if has_line {
@@ -51,38 +65,22 @@ fn emit_json_diag(status str, stage int, file str, has_line bool, line int, fn_n
     } else {
         j = safe_cat(j, ", \"line\": null")
     }
-    if str_len(fn_name) > 0 {
-        j = safe_cat3(j, ", \"function\": ", json_escape(fn_name))
+    j = safe_cat(j, json_opt_str(", \"function\": ", fn_name))
+    j = safe_cat(j, json_opt_str(", \"violated_contract\": ", violated))
+    j = safe_cat(j, json_opt_raw(", \"counter_example\": ", cex_json))
+    j = safe_cat(j, json_opt_str(", \"binary_path\": ", bin_path))
+    j = safe_cat(j, json_opt_str(", \"error\": ", err_msg))
+    if dual_solver {
+        j = safe_cat(j, ", \"solvers\": [\"z3\", \"cvc5\"]}\n")
     } else {
-        j = safe_cat(j, ", \"function\": null")
+        j = safe_cat(j, ", \"solvers\": [\"z3\"]}\n")
     }
-    if str_len(violated) > 0 {
-        j = safe_cat3(j, ", \"violated_contract\": ", json_escape(violated))
-    } else {
-        j = safe_cat(j, ", \"violated_contract\": null")
-    }
-    if str_len(cex_json) > 0 && cex_json != "{}" {
-        j = safe_cat3(j, ", \"counter_example\": ", cex_json)
-    } else {
-        j = safe_cat(j, ", \"counter_example\": null")
-    }
-    if str_len(bin_path) > 0 {
-        j = safe_cat3(j, ", \"binary_path\": ", json_escape(bin_path))
-    } else {
-        j = safe_cat(j, ", \"binary_path\": null")
-    }
-    if str_len(err_msg) > 0 {
-        j = safe_cat3(j, ", \"error\": ", json_escape(err_msg))
-    } else {
-        j = safe_cat(j, ", \"error\": null")
-    }
-    j = safe_cat(j, "}\n")
     print(j)
     return 0
 }
 
 fn format_err_text(c Compiler) str {
-    if c.meta.len <= 17 || c.diag.len <= 5 { return "error" }
+    if c.meta.len <= 27 || c.diag.len <= 5 { return "error" }
     let stage = c.meta[5]
     let efile = c.diag[0]
     let eline = c.meta[6]
@@ -100,7 +98,11 @@ fn format_err_text(c Compiler) str {
         if str_len(ecex) > 0 {
             s = safe_cat3(s, "\n  Counter-example:\n", ecex)
         }
-        s = safe_cat(s, "\nBuild aborted at Stage 3 (Z3). No C generated. No binary emitted.")
+        if c.meta[27] != 0 {
+            s = safe_cat(s, "\nBuild aborted at Stage 3 (z3 + cvc5). No C generated. No binary emitted.")
+        } else {
+            s = safe_cat(s, "\nBuild aborted at Stage 3 (Z3). No C generated. No binary emitted.")
+        }
         return s
     }
     return emsg
@@ -108,10 +110,11 @@ fn format_err_text(c Compiler) str {
 
 fn report_failure(c Compiler, entry_file str, json_mode bool) int {
     let txt = format_err_text(c)
-    if c.meta.len <= 6 || c.diag.len <= 5 { return 1 }
+    if c.meta.len <= 27 || c.diag.len <= 5 { return 1 }
     if json_mode {
         let stage = c.meta[5]
         let has_line = stage == 1 || stage == 2 || stage == 3
+        let dual = c.meta[27] != 0
         let mut fn_ctx = ""
         let mut viol = ""
         let mut cex = ""
@@ -122,7 +125,7 @@ fn report_failure(c Compiler, entry_file str, json_mode bool) int {
         if stage == 3 {
             cex = c.diag[5]
         }
-        emit_json_diag("failed", stage, entry_file, has_line, c.meta[6], fn_ctx, viol, cex, "", txt)
+        emit_json_diag("failed", stage, entry_file, has_line, c.meta[6], fn_ctx, viol, cex, "", txt, dual)
     } else {
         print(safe_cat(txt, "\n"))
     }
@@ -166,18 +169,42 @@ fn resolve_tool_bin(env_name str, rel_path str, fallback str) str {
     return fallback
 }
 
-fn setup_compiler_tools(c Compiler, json_mode bool) int {
+fn resolve_cvc5_bin(kh str) str {
+    let ev = env_get("KERB_CVC5")
+    match ev {
+        ok(v) => {
+            if str_len(v) > 0 { return v }
+        }
+        err(e) => {}
+    }
+    let venv_p = safe_cat(kh, "/.venv/bin/cvc5")
+    if file_readable(venv_p) { return venv_p }
+    let cr = exec_cmd("command -v cvc5 2>/dev/null")
+    match cr {
+        ok(p) => {
+            let tp = trim_end(p)
+            if str_len(tp) > 0 { return tp }
+        }
+        err(e) => {}
+    }
+    return ""
+}
+
+fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool) int {
     let kh = resolve_kerb_home()
     let z3 = resolve_tool_bin("KERB_Z3", safe_cat(kh, "/.venv/bin/z3"), "z3")
     let py = resolve_tool_bin("KERB_PYTHON", safe_cat(kh, "/.venv/bin/python"), "python3")
+    let c5 = resolve_cvc5_bin(kh)
     let mut st = c
-    if st.meta.len > 15 {
+    if st.meta.len > 27 {
         if json_mode { st.meta[15] = 1 } else { st.meta[15] = 0 }
+        if dual_solver { st.meta[27] = 1 } else { st.meta[27] = 0 }
     }
-    if st.diag.len > 10 {
+    if st.diag.len > 11 {
         st.diag[8] = z3
         st.diag[9] = py
         st.diag[10] = kh
+        st.diag[11] = c5
     }
     return 0
 }
@@ -282,9 +309,9 @@ fn check_freeze_against(prog Compiler, ref_path str) int {
     return 0
 }
 
-fn load_and_verify(entry_path str, freeze_ref str, json_mode bool) Compiler {
+fn load_and_verify(entry_path str, freeze_ref str, json_mode bool, dual_solver bool) Compiler {
     let c = new_compiler()
-    setup_compiler_tools(c, json_mode)
+    setup_compiler_tools(c, json_mode, dual_solver)
     parse_program_file(c, entry_path)
     if has_err(c) { return c }
     typecheck_program(c)
@@ -394,8 +421,8 @@ fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
     return bin_p
 }
 
-fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode)
+fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver)
     if has_err(c) {
         return report_failure(c, entry_path, json_mode)
     }
@@ -403,15 +430,15 @@ fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool
         generate_c_to_file(c, emit_c_path)
     }
     if json_mode {
-        emit_json_diag("verified", 3, entry_path, false, 0, "", "", "", "", "")
+        emit_json_diag("verified", 3, entry_path, false, 0, "", "", "", "", "", dual_solver)
     } else {
         print(safe_cat3("[VERIFIED] ", entry_path, "\n"))
     }
     return 0
 }
 
-fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode)
+fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver)
     if has_err(c) {
         remove_file_if_any(out_path)
         return report_failure(c, entry_path, json_mode)
@@ -443,15 +470,15 @@ fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, 
         return report_failure(c, entry_path, json_mode)
     }
     if json_mode {
-        emit_json_diag("verified", 6, entry_path, false, 0, "", "", "", out_path, "")
+        emit_json_diag("verified", 6, entry_path, false, 0, "", "", "", out_path, "", dual_solver)
     } else {
         print(safe_cat3("[VERIFIED] ", out_path, "\n"))
     }
     return 0
 }
 
-fn run_cmd_run(entry_path str, emit_c_path str) int {
-    let c = load_and_verify(entry_path, "", false)
+fn run_cmd_run(entry_path str, emit_c_path str, dual_solver bool) int {
+    let c = load_and_verify(entry_path, "", false, dual_solver)
     if has_err(c) {
         return report_failure(c, entry_path, false)
     }
@@ -474,7 +501,7 @@ fn run_cmd_run(entry_path str, emit_c_path str) int {
 fn main() int {
     let ac = arg_count()
     if ac <= 1 {
-        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--freeze-contracts REF] [--emit-c PATH]\n")
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF] [--emit-c PATH]\n")
         return 2
     }
     let mut subcmd = ""
@@ -488,6 +515,7 @@ fn main() int {
         err(e) => {}
     }
     let mut json_mode = false
+    let mut dual_solver = false
     let mut i = 1
     while i < ac
         invariant i >= 1 && i <= ac && ac == arg_count()
@@ -495,11 +523,13 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.0.0\n")
+            print("kerbc 2.1.0\n")
             return 0
         }
         if a == "--json" {
             json_mode = true
+        } else if a == "--dual-solver" {
+            dual_solver = true
         } else if (a == "-o" || a == "--output") && i + 1 < ac {
             out_arg = arg_at(i + 1)
             i = i + 1
@@ -517,18 +547,18 @@ fn main() int {
         i = i + 1
     }
     if (subcmd != "check" && subcmd != "build" && subcmd != "run") || str_len(file_arg) == 0 {
-        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--freeze-contracts REF]\n")
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF]\n")
         return 2
     }
     if subcmd == "check" {
-        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode)
+        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode, dual_solver)
     }
     if subcmd == "build" {
         if str_len(out_arg) == 0 {
             print("kerbc build: error: the following arguments are required: -o/--output\n")
             return 2
         }
-        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode)
+        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver)
     }
-    return run_cmd_run(file_arg, emit_c_arg)
+    return run_cmd_run(file_arg, emit_c_arg, dual_solver)
 }

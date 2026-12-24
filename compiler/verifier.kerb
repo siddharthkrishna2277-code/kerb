@@ -1793,19 +1793,33 @@ fn trim_cr(s str) str {
     return s
 }
 
-fn run_cex_query(c Compiler, v VState, fnd int, oi int) int {
-    let bp = vget_str(v, 8201)
-    let dp = vget_str(v, 8200)
-    let rpath = vget_str(v, 8202)
-    let opath = vget_str(v, 8203)
-    if str_len(bp) == 0 || str_len(dp) == 0 || str_len(opath) == 0 { return 0 }
-    if oi < 0 || oi >= 1024 { return 0 }
-    let body_r = fs_read(bp)
-    let decls_r = fs_read(dp)
-    let mut decls_s = ""
-    match decls_r { ok(s) => { decls_s = s } err(e) => { return 0 } }
-    let mut body_s = ""
-    match body_r { ok(s) => { body_s = s } err(e) => { return 0 } }
+fn extract_cex_val(out_s str, on int, vp int) str
+    requires on == str_len(out_s) && on <= 10000000 && vp >= 0 && vp < on
+{
+    if str_slice(out_s, vp, vp + 1) == "(" && vp + 2 < on && str_slice(out_s, vp, vp + 2) == "(-" {
+        let mut q = vp + 2
+        while q < on && str_byte_at(out_s, q) == 32
+            invariant q >= vp + 2 && q <= on
+            decreases on - q
+        { q = q + 1 }
+        let q0 = q
+        while q < on && str_byte_at(out_s, q) != 41
+            invariant q >= q0 && q <= on
+            decreases on - q
+        { q = q + 1 }
+        return safe_cat("-", str_slice(out_s, q0, q))
+    }
+    let mut q = vp
+    while q < on && str_byte_at(out_s, q) != 41 && str_byte_at(out_s, q) != 10
+        invariant q >= vp && q <= on
+        decreases on - q
+    { q = q + 1 }
+    return str_slice(out_s, vp, q)
+}
+
+fn build_cex_query_str(v VState, oi int, decls_s str, body_s str) str
+    requires oi >= 0 && oi < 1024
+{
     let marker = safe_cat3("(echo \"OBL_", int_to_str(oi), "\")")
     let pos = find_substr(body_s, marker)
     let mut prefix = body_s
@@ -1824,52 +1838,28 @@ fn run_cex_query(c Compiler, v VState, fnd int, oi int) int {
         }
         gvals = safe_cat(gvals, "))\n")
     }
-    let query = safe_cat4(decls_s, prefix, safe_cat3("(assert (not ", vget_str(v, 13620 + oi), "))\n(check-sat)\n"), gvals)
-    write_file_str(rpath, query)
-    if c.diag.len <= 8 { return 0 }
-    let z3bin = c.diag[8]
-    let cmd = safe_cat4(z3bin, " -smt2 ", rpath, safe_cat(" > ", opath))
-    if str_len(cmd) > 0 { exec_cmd_status(cmd) }
-    let mut out_s = ""
-    let rr = fs_read(opath)
-    match rr { ok(s) => { out_s = s } err(e) => { return 0 } }
+    return safe_cat4(decls_s, prefix, safe_cat3("(assert (not ", vget_str(v, 13620 + oi), "))\n(check-sat)\n"), gvals)
+}
+
+fn collect_cex_diag(c Compiler, v VState, out_s str) int {
+    let dcnt = vget_int(v, 11)
     let mut cex_txt = ""
     let mut cex_json = "{"
     let mut jfirst = true
+    let on = str_len(out_s)
     let mut di = 0
     while di < dcnt && di < 256
-        invariant di >= 0
+        invariant di >= 0 && on == str_len(out_s)
         decreases dcnt - di
     {
         let smt_n = vget_str(v, 16456 + di)
         let disp_n = vget_str(v, 16712 + di)
         let key = safe_cat3("(", smt_n, " ")
         let kp = find_substr(out_s, key)
-        let on = str_len(out_s)
         if kp >= 0 && kp <= on && str_len(key) <= 1000 && on <= 10000000 {
             let vp = kp + str_len(key)
             if vp < on {
-                let mut val_s = ""
-                if str_slice(out_s, vp, vp + 1) == "(" && vp + 2 < on && str_slice(out_s, vp, vp + 2) == "(-" {
-                    let mut q = vp + 2
-                    while q < on && str_byte_at(out_s, q) == 32
-                        invariant q >= vp + 2 && q <= on
-                        decreases on - q
-                    { q = q + 1 }
-                    let q0 = q
-                    while q < on && str_byte_at(out_s, q) != 41
-                        invariant q >= q0 && q <= on
-                        decreases on - q
-                    { q = q + 1 }
-                    val_s = safe_cat("-", str_slice(out_s, q0, q))
-                } else {
-                    let mut q = vp
-                    while q < on && str_byte_at(out_s, q) != 41 && str_byte_at(out_s, q) != 10
-                        invariant q >= vp && q <= on
-                        decreases on - q
-                    { q = q + 1 }
-                    val_s = str_slice(out_s, vp, q)
-                }
+                let val_s = extract_cex_val(out_s, on, vp)
                 if str_len(val_s) > 0 {
                     cex_txt = safe_cat4(cex_txt, "    ", disp_n, safe_cat3(" = ", val_s, "\n"))
                     if !jfirst { cex_json = safe_cat(cex_json, ", ") }
@@ -1889,78 +1879,277 @@ fn run_cex_query(c Compiler, v VState, fnd int, oi int) int {
     return 0
 }
 
-fn check_z3_results(c Compiler, v VState, fnd int, out_s str) int {
-    let oc = vget_int(v, 4)
+fn run_cex_query(c Compiler, v VState, fnd int, oi int, use_cvc5 bool) int {
+    let bp = vget_str(v, 8201)
+    let dp = vget_str(v, 8200)
+    let rpath = vget_str(v, 8202)
+    let opath = vget_str(v, 8203)
+    if str_len(bp) == 0 || str_len(dp) == 0 || str_len(opath) == 0 { return 0 }
+    if oi < 0 || oi >= 1024 { return 0 }
+    let body_r = fs_read(bp)
+    let decls_r = fs_read(dp)
+    let mut decls_s = ""
+    match decls_r { ok(s) => { decls_s = s } err(e) => { return 0 } }
+    let mut body_s = ""
+    match body_r { ok(s) => { body_s = s } err(e) => { return 0 } }
+    let query = build_cex_query_str(v, oi, decls_s, body_s)
+    write_file_str(rpath, query)
+    if c.diag.len <= 11 { return 0 }
+    let mut cmd = ""
+    if use_cvc5 && str_len(c.diag[11]) > 0 {
+        cmd = safe_cat4(c.diag[11], " --produce-models --tlimit=5000 --lang=smt2 ", rpath, safe_cat(" > ", opath))
+    } else {
+        cmd = safe_cat4(c.diag[8], " -T:5 -smt2 ", rpath, safe_cat(" > ", opath))
+    }
+    if str_len(cmd) > 0 { exec_cmd_status(cmd) }
+    let rr = fs_read(opath)
+    match rr {
+        ok(s) => { collect_cex_diag(c, v, s) }
+        err(e) => {}
+    }
+    return 0
+}
+
+fn parse_obl_index(raw str) int {
+    let mut s = raw
+    let sn = str_len(s)
+    if sn >= 2 && str_byte_at(s, 0) == 34 && str_byte_at(s, sn - 1) == 34 {
+        s = str_slice(s, 1, sn - 1)
+    }
+    if str_len(s) > 4 && str_slice(s, 0, 4) == "OBL_" {
+        let num_s = str_slice(s, 4, str_len(s))
+        let mut iv = 0
+        let mut k = 0
+        let nsl = str_len(num_s)
+        while k < nsl
+            invariant k >= 0 && k <= nsl && iv >= 0
+            decreases nsl - k
+        {
+            let d = str_byte_at(num_s, k) - 48
+            if d >= 0 && d <= 9 && iv < 100000 { iv = iv * 10 + d }
+            k = k + 1
+        }
+        return iv
+    }
+    return -1
+}
+
+fn process_solver_line(line str, oc int, mst Slice<str>, cur_obl int) int
+    requires oc >= 0 && oc <= 1024 && mst.len >= 1024
+{
+    if str_len(line) == 0 { return cur_obl }
+    let oid = parse_obl_index(line)
+    if oid >= 0 { return oid }
+    let mut out = mst
+    if cur_obl >= 0 && cur_obl < oc && cur_obl < 1024 && str_len(out[cur_obl]) == 0 {
+        out[cur_obl] = line
+    }
+    return cur_obl
+}
+
+fn find_line_end(out_s str, on int, p int) int
+    requires on == str_len(out_s) && p >= 0 && p <= on
+    ensures result >= p && result <= on
+{
+    let mut nl = p
+    while nl < on && str_byte_at(out_s, nl) != 10
+        invariant nl >= p && nl <= on
+        decreases on - nl
+    { nl = nl + 1 }
+    return nl
+}
+
+fn parse_solver_results(out_s str, oc int, out_st Slice<str>) int
+    requires oc >= 0 && oc <= 1024 && out_st.len >= 1024
+{
+    let mut mst = out_st
+    let mut zi = 0
+    while zi < oc && zi < 1024
+        invariant zi >= 0 && zi <= oc && mst.len >= 1024
+        decreases oc - zi
+    {
+        mst[zi] = ""
+        zi = zi + 1
+    }
     let on = str_len(out_s)
     let mut p = 0
     let mut cur_obl = -1
-    while p < on && !has_err(c)
-        invariant p >= 0 && p <= on
+    while p < on
+        invariant p >= 0 && p <= on && mst.len >= 1024
         decreases on - p
     {
-        let mut nl = p
-        while nl < on && str_byte_at(out_s, nl) != 10
-            invariant nl >= p && nl <= on
-            decreases on - nl
-        { nl = nl + 1 }
-        let line = trim_cr(str_slice(out_s, p, nl))
-        if str_len(line) > 4 && str_slice(line, 0, 4) == "OBL_" {
-            let num_s = str_slice(line, 4, str_len(line))
-            let mut iv = 0
-            let mut k = 0
-            let nsl = str_len(num_s)
-            while k < nsl
-                invariant k >= 0 && k <= nsl && iv >= 0
-                decreases nsl - k
-            {
-                let d = str_byte_at(num_s, k) - 48
-                if d >= 0 && d <= 9 && iv < 100000 { iv = iv * 10 + d }
-                k = k + 1
-            }
-            cur_obl = iv
-        } else {
-            if cur_obl >= 0 && cur_obl < oc && cur_obl < 1024 && line != "unsat" {
-                let desc = vget_str(v, 12596 + cur_obl)
-                let ofile = vget_str(v, 11572 + cur_obl)
-                let oline = vget_int(v, 22650 + cur_obl)
-                if line == "sat" {
-                    run_cex_query(c, v, fnd, cur_obl)
-                    set_err(c, 3, ofile, oline, 1, node_s(c, fnd), desc, desc)
-                } else {
-                    set_err(c, 3, ofile, oline, 1, node_s(c, fnd), desc, safe_cat(desc, " (solver unknown after timeout)"))
-                }
-                return 0
-            }
-        }
+        let nl = find_line_end(out_s, on, p)
+        cur_obl = process_solver_line(trim_cr(str_slice(out_s, p, nl)), oc, mst, cur_obl)
         if nl < on { p = nl + 1 } else { p = on }
     }
     return 0
 }
 
-fn verify_function_z3(c Compiler, fnd int) int {
+fn report_obl_failure(c Compiler, v VState, fnd int, oi int, dual bool, zs str, cs str) int
+    requires oi >= 0 && oi < 1024
+{
     let fname = node_s(c, fnd)
-    let v = new_vstate()
-    let mut tid = 1
-    if c.meta.len > 13 && c.meta[13] >= 0 && c.meta[13] < 10000000 { tid = c.meta[13] + 1 }
-    let mut st = c
-    if st.meta.len > 13 { st.meta[13] = tid }
-    let base = safe_cat("/tmp/kerb_v_", int_to_str(tid))
-    vset_str(v, 8200, safe_cat(base, "_decls.smt2"))
-    vset_str(v, 8201, safe_cat(base, "_body.smt2"))
-    vset_str(v, 8202, safe_cat(base, "_run.smt2"))
-    vset_str(v, 8203, safe_cat(base, "_out.txt"))
-    vset_str(v, 8205, fname)
+    let desc = vget_str(v, 12596 + oi)
+    let ofile = vget_str(v, 11572 + oi)
+    let oline = vget_int(v, 22650 + oi)
+    if !dual {
+        if zs == "sat" {
+            run_cex_query(c, v, fnd, oi, false)
+            set_err(c, 3, ofile, oline, 1, fname, desc, desc)
+        } else {
+            set_err(c, 3, ofile, oline, 1, fname, desc, safe_cat(desc, " (solver unknown after timeout)"))
+        }
+        return 0
+    }
+    if zs == "sat" {
+        run_cex_query(c, v, fnd, oi, false)
+    } else if cs == "sat" {
+        run_cex_query(c, v, fnd, oi, true)
+    }
+    if zs == "sat" && cs == "sat" {
+        set_err(c, 3, ofile, oline, 1, fname, desc, desc)
+    } else if zs != cs {
+        let note = safe_cat4(desc, " (dual-solver disagreement: z3=", zs, safe_cat3(", cvc5=", cs, ")"))
+        set_err(c, 3, ofile, oline, 1, fname, note, note)
+    } else {
+        let note = safe_cat4(desc, " (dual-solver failure: z3=", zs, safe_cat3(", cvc5=", cs, ")"))
+        set_err(c, 3, ofile, oline, 1, fname, note, note)
+    }
+    return 0
+}
 
+fn eval_obl_loop(c Compiler, v VState, fnd int, oc int, z3_st Slice<str>, cvc5_st Slice<str>, dual bool) int
+    requires oc >= 0 && oc <= 1024 && z3_st.len >= 1024 && cvc5_st.len >= 1024
+{
+    let mut oi = 0
+    while oi < oc && oi < 1024 && !has_err(c)
+        invariant oi >= 0 && oi <= oc && z3_st.len >= 1024 && cvc5_st.len >= 1024
+        decreases oc - oi
+    {
+        let zs = z3_st[oi]
+        let mut cs = "unsat"
+        if dual { cs = cvc5_st[oi] }
+        if zs != "unsat" || (dual && cs != "unsat") {
+            report_obl_failure(c, v, fnd, oi, dual, zs, cs)
+        }
+        oi = oi + 1
+    }
+    return 0
+}
+
+fn exec_z3_and_parse(c Compiler, fnd int, z3bin str, tsec int, rpath str, opath str, oc int, z3_st Slice<str>) int
+    requires oc >= 0 && oc <= 1024 && z3_st.len >= 1024
+{
+    let fname = node_s(c, fnd)
+    if str_len(opath) == 0 { return 1 }
+    let cmd = safe_cat4(safe_cat4(z3bin, " -T:", int_to_str(tsec), " -smt2 "), rpath, " > ", opath)
+    let mut rc = -1
+    if str_len(cmd) > 0 { rc = exec_cmd_status(cmd) }
+    let out_r = fs_read(opath)
+    let mut otxt = ""
+    match out_r {
+        ok(s) => { otxt = s }
+        err(e) => {
+            set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to read z3 solver output")
+            return 1
+        }
+    }
+    parse_solver_results(otxt, oc, z3_st)
+    if rc != 0 && rc != 1 { return rc }
+    return 0
+}
+
+fn exec_cvc5_and_parse(c Compiler, fnd int, c5bin str, tms int, rpath str, opath2 str, oc int, cvc5_st Slice<str>) int
+    requires oc >= 0 && oc <= 1024 && cvc5_st.len >= 1024
+{
+    let fname = node_s(c, fnd)
+    if str_len(opath2) == 0 { return 1 }
+    let cmd2 = safe_cat4(safe_cat4(c5bin, " --incremental --tlimit=", int_to_str(tms), " --lang=smt2 "), rpath, " > ", safe_cat4(opath2, " 2>> ", opath2, ""))
+    let mut rc2 = -1
+    if str_len(cmd2) > 0 { rc2 = exec_cmd_status(cmd2) }
+    let out_r2 = fs_read(opath2)
+    let mut otxt2 = ""
+    match out_r2 {
+        ok(s) => { otxt2 = s }
+        err(e) => {
+            set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to read cvc5 solver output")
+            return 1
+        }
+    }
+    parse_solver_results(otxt2, oc, cvc5_st)
+    if rc2 != 0 && rc2 != 1 { return rc2 }
+    return 0
+}
+
+fn prepare_run_smt2(dp str, bp str, rpath str) bool {
+    if str_len(dp) == 0 || str_len(bp) == 0 || str_len(rpath) == 0 { return false }
+    let decl_r = fs_read(dp)
+    let body_r = fs_read(bp)
+    let mut dtxt = ""
+    let mut btxt = ""
+    match decl_r { ok(s) => { dtxt = s } err(e) => { return false } }
+    match body_r { ok(s) => { btxt = s } err(e) => { return false } }
+    write_file_str(rpath, dtxt)
+    let ar = fs_append(rpath, btxt)
+    match ar { ok(b) => {} err(e) => {} }
+    return true
+}
+
+fn maybe_exec_cvc5(c Compiler, fnd int, tms int, rpath str, opath2 str, oc int, cvc5_st Slice<str>) int
+    requires oc >= 0 && oc <= 1024 && cvc5_st.len >= 1024
+{
+    if !(c.meta.len > 27 && c.meta[27] != 0) || has_err(c) { return 0 }
+    if c.diag.len <= 11 { return 0 }
+    return exec_cvc5_and_parse(c, fnd, c.diag[11], tms, rpath, opath2, oc, cvc5_st)
+}
+
+fn finish_solver_status(c Compiler, fnd int, dual bool, rc int, rc2 int, rm_v str) int {
+    let fname = node_s(c, fnd)
+    if !has_err(c) {
+        if rc != 0 {
+            set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", safe_cat("z3 exited with status ", int_to_str(rc)))
+        } else if dual && rc2 != 0 {
+            set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", safe_cat("cvc5 exited with status ", int_to_str(rc2)))
+        }
+    }
+    if str_len(rm_v) > 0 { exec_cmd_status(rm_v) }
+    return 0
+}
+
+fn run_solver_phase(c Compiler, v VState, fnd int, base str, z3_st Slice<str>, cvc5_st Slice<str>) int {
+    let oc = vget_int(v, 4)
+    if oc <= 0 || oc > 1024 || z3_st.len < 1024 || cvc5_st.len < 1024 || c.diag.len <= 11 {
+        return 0
+    }
+    let fname = node_s(c, fnd)
+    let z3bin = c.diag[8]
+    if str_len(z3bin) == 0 {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "z3 binary path not configured")
+        return 0
+    }
+    let dp = vget_str(v, 8200)
+    let bp = vget_str(v, 8201)
+    let rpath = vget_str(v, 8202)
+    let opath = vget_str(v, 8203)
+    let opath2 = safe_cat(base, "_cvc5.txt")
+    if str_len(opath) == 0 || str_len(opath2) == 0 { return 0 }
+    if !prepare_run_smt2(dp, bp, rpath) { return 0 }
     let mut tms = 5000
-    if c.meta.len > 18 && c.meta[18] > 0 { tms = c.meta[18] }
-    let hdr_decls = "(declare-fun path_safe (Int Int) Bool)\n(declare-fun cmd_allowed (Int Int) Bool)\n(declare-fun arg_at_len (Int) Int)\n(declare-fun arg_at_id (Int) Int)\n(declare-fun str_byte_at (Int Int) Int)\n"
-    let hdr_defs = ")\n(define-fun KMIN () Int (- 9223372036854775808))\n(define-fun KMAX () Int 9223372036854775807)\n(define-fun kerb_abs ((x Int)) Int (ite (>= x 0) x (- x)))\n(define-fun kerb_tdiv ((a Int) (b Int)) Int (ite (xor (< a 0) (< b 0)) (- (div (kerb_abs a) (kerb_abs b))) (div (kerb_abs a) (kerb_abs b))))\n"
-    let hdr = safe_cat4("(set-option :timeout ", int_to_str(tms), hdr_defs, hdr_decls)
-    write_file_str(vget_str(v, 8200), hdr)
-    write_file_str(vget_str(v, 8201), "")
+    if c.meta.len > 18 && c.meta[18] > 0 && c.meta[18] <= 600000 { tms = c.meta[18] }
+    let mut tsec = (tms + 999) / 1000
+    if tsec < 1 { tsec = 1 }
+    let rc = exec_z3_and_parse(c, fnd, z3bin, tsec, rpath, opath, oc, z3_st)
+    let rc2 = maybe_exec_cvc5(c, fnd, tms, rpath, opath2, oc, cvc5_st)
+    let dual = c.meta.len > 27 && c.meta[27] != 0
+    if !has_err(c) {
+        eval_obl_loop(c, v, fnd, oc, z3_st, cvc5_st, dual)
+    }
+    let rm_v = safe_cat4(safe_cat4("rm -f ", dp, " ", bp), " ", rpath, safe_cat4(" ", opath, " ", opath2))
+    finish_solver_status(c, fnd, dual, rc, rc2, rm_v)
+    return 0
+}
 
-    init_param_syms(c, v, fnd)
-
+fn assume_fn_requires(c Compiler, v VState, fnd int) int {
     let mut cc = node_c(c, fnd)
     let mut csteps = 0
     while cc >= 0 && csteps < 64
@@ -1975,63 +2164,61 @@ fn verify_function_z3(c Compiler, fnd int) int {
         cc = ls_next(c, cc)
         csteps = csteps + 1
     }
+    return 0
+}
 
+fn verify_function_z3(c Compiler, fnd int, z3_st Slice<str>, cvc5_st Slice<str>) int
+    requires z3_st.len >= 1024 && cvc5_st.len >= 1024
+{
+    let fname = node_s(c, fnd)
+    let v = new_vstate()
+    let mut tid = 1
+    if c.meta.len > 13 && c.meta[13] >= 0 && c.meta[13] < 10000000 { tid = c.meta[13] + 1 }
+    let mut st = c
+    if st.meta.len > 13 { st.meta[13] = tid }
+    let base = safe_cat("/tmp/kerb_v_", int_to_str(tid))
+    vset_str(v, 8200, safe_cat(base, "_decls.smt2"))
+    vset_str(v, 8201, safe_cat(base, "_body.smt2"))
+    vset_str(v, 8202, safe_cat(base, "_run.smt2"))
+    vset_str(v, 8203, safe_cat(base, "_out.txt"))
+    vset_str(v, 8205, fname)
+
+    let hdr_decls = "(declare-fun path_safe (Int Int) Bool)\n(declare-fun cmd_allowed (Int Int) Bool)\n(declare-fun arg_at_len (Int) Int)\n(declare-fun arg_at_id (Int) Int)\n(declare-fun str_byte_at (Int Int) Int)\n"
+    let hdr_defs = "(set-logic ALL)\n(define-fun KMIN () Int (- 9223372036854775808))\n(define-fun KMAX () Int 9223372036854775807)\n(define-fun kerb_abs ((x Int)) Int (ite (>= x 0) x (- x)))\n(define-fun kerb_tdiv ((a Int) (b Int)) Int (ite (xor (< a 0) (< b 0)) (- (div (kerb_abs a) (kerb_abs b))) (div (kerb_abs a) (kerb_abs b))))\n"
+    write_file_str(vget_str(v, 8200), safe_cat(hdr_defs, hdr_decls))
+    write_file_str(vget_str(v, 8201), "")
+
+    init_param_syms(c, v, fnd)
+    assume_fn_requires(c, v, fnd)
     check_verif_block(c, v, node_d(c, fnd), true, 0)
-
-    let oc = vget_int(v, 4)
-    if oc == 0 || c.diag.len <= 8 { return 0 }
-    if c.diag.len <= 8 { return 0 }
-    let z3bin = c.diag[8]
-    if str_len(z3bin) == 0 {
-        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "z3 binary path not configured")
-        return 0
-    }
-    let dp = vget_str(v, 8200)
-    let bp = vget_str(v, 8201)
-    let rpath = vget_str(v, 8202)
-    let opath = vget_str(v, 8203)
-    if str_len(dp) == 0 || str_len(bp) == 0 || str_len(opath) == 0 { return 0 }
-    let decl_r = fs_read(dp)
-    let body_r = fs_read(bp)
-    let mut dtxt = ""
-    let mut btxt = ""
-    match decl_r { ok(s) => { dtxt = s } err(e) => { return 0 } }
-    match body_r { ok(s) => { btxt = s } err(e) => { return 0 } }
-    write_file_str(rpath, dtxt)
-    if str_len(rpath) > 0 {
-        let ar = fs_append(rpath, btxt)
-        match ar { ok(b) => {} err(e) => {} }
-    }
-    let cmd = safe_cat4(z3bin, " -smt2 ", rpath, safe_cat(" > ", opath))
-    let mut rc = -1
-    if str_len(cmd) > 0 { rc = exec_cmd_status(cmd) }
-    let out_r = fs_read(opath)
-    let mut otxt = ""
-    match out_r {
-        ok(s) => { otxt = s }
-        err(e) => {
-            set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to read z3 solver output")
-            return 0
-        }
-    }
-    check_z3_results(c, v, fnd, otxt)
-    if !has_err(c) && rc != 0 && rc != 1 {
-        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", safe_cat("z3 exited with status ", int_to_str(rc)))
-    }
-    let rm_v = safe_cat4("rm -f ", base, "_decls.smt2 ", safe_cat4(base, "_body.smt2 ", base, safe_cat4("_run.smt2 ", base, "_out.txt", "")))
-    if str_len(rm_v) > 0 { exec_cmd_status(rm_v) }
+    run_solver_phase(c, v, fnd, base, z3_st, cvc5_st)
     return 0
 }
 
 fn verify_program(c Compiler) int {
     if c.meta.len <= 9 { return 0 }
+    if c.meta.len > 27 && c.meta[27] != 0 {
+        let mut c5 = ""
+        if c.diag.len > 11 { c5 = c.diag[11] }
+        let mut ok_c5 = false
+        if str_len(c5) > 0 {
+            let pcmd = safe_cat(c5, " --version > /dev/null 2>&1")
+            if str_len(pcmd) > 0 && exec_cmd_status(pcmd) == 0 { ok_c5 = true }
+        }
+        if !ok_c5 {
+            set_err(c, 3, "<program>", 1, 1, "<dual-solver>", "dual-solver requires cvc5", "dual-solver requires cvc5, but cvc5 binary was not found or failed to execute")
+            return 0
+        }
+    }
+    let z3_st = slice_zeros_str(1024)
+    let cvc5_st = slice_zeros_str(1024)
     let mut cell = c.meta[9]
     let mut steps = 0
     while cell >= 0 && steps < 512 && !has_err(c)
-        invariant steps >= 0 && steps <= 512 && c.meta.len > 9
+        invariant steps >= 0 && steps <= 512 && c.meta.len > 9 && z3_st.len >= 1024 && cvc5_st.len >= 1024
         decreases 512 - steps
     {
-        verify_function_z3(c, ls_val(c, cell))
+        verify_function_z3(c, ls_val(c, cell), z3_st, cvc5_st)
         cell = ls_next(c, cell)
         steps = steps + 1
     }

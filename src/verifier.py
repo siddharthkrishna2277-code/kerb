@@ -1,3 +1,7 @@
+import os
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,7 +51,16 @@ INT64_MAX = 2**63 - 1
 
 
 class VerificationError(Exception):
-    def __init__(self, span: Span, function: str, description: str, counterexample=None, timed_out=False):
+    def __init__(
+        self,
+        span: Span,
+        function: str,
+        description: str,
+        counterexample=None,
+        timed_out=False,
+        solver_label: str = "Z3",
+        extra_note: str | None = None,
+    ):
         self.span = span
         self.function = function
         self.description = description
@@ -57,13 +70,15 @@ class VerificationError(Exception):
             f"[VERIFY FAILED] {span.file}:{span.line} in {function}",
             f"  Violated contract: {description}",
         ]
+        if extra_note:
+            lines.append(f"  {extra_note}")
         if timed_out:
             lines.append("  Solver returned unknown (timeout). Unproven code is never compiled.")
         else:
             lines.append("  Counter-example:")
             for name, value in self.counterexample.items():
                 lines.append(f"    {name} = {value}")
-        lines.append("Build aborted at Stage 3 (Z3). No C generated. No binary emitted.")
+        lines.append(f"Build aborted at Stage 3 ({solver_label}). No C generated. No binary emitted.")
         super().__init__("\n".join(lines))
 
 
@@ -191,9 +206,11 @@ def trunc_div(dividend, divisor):
 
 
 class Verifier:
-    def __init__(self, program: Program, timeout_ms: int = 5000):
+    def __init__(self, program: Program, timeout_ms: int = 5000, dual_solver: bool = False):
         self.program = program
         self.timeout_ms = timeout_ms
+        self.dual_solver = dual_solver
+        self.cvc5_bin: str | None = None
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         for function in program.functions:
             self.functions[function.name] = function
@@ -262,24 +279,95 @@ class Verifier:
                 counterexample[name] = str(value)
         return counterexample
 
+    def _resolve_cvc5_bin(self) -> str:
+        env_bin = os.environ.get("KERB_CVC5", "").strip()
+        if env_bin:
+            found = shutil.which(env_bin) or (env_bin if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK) else None)
+            if not found:
+                span = self.program.functions[0].span if self.program.functions else Span("<program>", 1, 1)
+                raise VerificationError(
+                    span,
+                    "<dual-solver>",
+                    f"dual-solver requires cvc5, but KERB_CVC5='{env_bin}' was not found or is not executable",
+                    timed_out=True,
+                    solver_label="z3 + cvc5",
+                )
+            return found
+        venv_cvc5 = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "cvc5"
+        if venv_cvc5.is_file() and os.access(venv_cvc5, os.X_OK):
+            return str(venv_cvc5)
+        sys_cvc5 = shutil.which("cvc5")
+        if sys_cvc5:
+            return sys_cvc5
+        span = self.program.functions[0].span if self.program.functions else Span("<program>", 1, 1)
+        raise VerificationError(
+            span,
+            "<dual-solver>",
+            "dual-solver requires cvc5, but cvc5 binary was not found on PATH",
+            timed_out=True,
+            solver_label="z3 + cvc5",
+        )
+
+    def _run_cvc5_smt2(self, smt2: str) -> str:
+        assert self.cvc5_bin is not None
+        with tempfile.NamedTemporaryFile("w", suffix=".smt2", encoding="utf-8") as tmp:
+            tmp.write(smt2)
+            tmp.flush()
+            proc = subprocess.run(
+                [self.cvc5_bin, f"--tlimit={self.timeout_ms}", "--lang=smt2", tmp.name],
+                capture_output=True,
+                text=True,
+                timeout=max(10, self.timeout_ms // 1000 + 10),
+            )
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        status = lines[-1] if lines else ""
+        if status in ("unsat", "sat", "unknown"):
+            return status
+        err_text = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        return f"error: {err_text}"
+
     # Obligations
 
     def prove_unsat(self, condition, span: Span, description: str):
         self.solver.push()
         self.solver.add(condition)
-        result = self.solver.check()
-        if result == z3.sat:
-            counterexample = self.extract_counterexample()
+        smt2 = "(set-logic ALL)\n" + self.solver.to_smt2() if self.dual_solver else ""
+        z3_result = self.solver.check()
+        if not self.dual_solver:
+            if z3_result == z3.sat:
+                counterexample = self.extract_counterexample()
+                self.solver.pop()
+                raise VerificationError(span, self.current_function, description, counterexample)
             self.solver.pop()
-            raise VerificationError(span, self.current_function, description, counterexample)
+            if z3_result == z3.unknown:
+                raise VerificationError(
+                    span,
+                    self.current_function,
+                    f"{description} (solver unknown after {self.timeout_ms}ms timeout)",
+                    timed_out=True,
+                )
+            return
+
+        cvc5_status = self._run_cvc5_smt2(smt2)
+        z3_str = str(z3_result)
+        if z3_result == z3.unsat and cvc5_status == "unsat":
+            self.solver.pop()
+            return
+        counterexample = self.extract_counterexample() if z3_result == z3.sat else {}
         self.solver.pop()
-        if result == z3.unknown:
-            raise VerificationError(
-                span,
-                self.current_function,
-                f"{description} (solver unknown after {self.timeout_ms}ms timeout)",
-                timed_out=True,
-            )
+        if z3_str != cvc5_status:
+            note = f"Dual-solver disagreement: z3 returned {z3_str}, cvc5 returned {cvc5_status}."
+        else:
+            note = f"Dual-solver consensus failure: z3={z3_str}, cvc5={cvc5_status}."
+        raise VerificationError(
+            span,
+            self.current_function,
+            description if z3_result == z3.sat and cvc5_status == "sat" else f"{description} ({note})",
+            counterexample=counterexample,
+            timed_out=(z3_result != z3.sat),
+            solver_label="z3 + cvc5",
+            extra_note=note,
+        )
 
     def check_overflow(self, span: Span, expr: Expr, result_expr, extra_condition=None):
         if not self.check_obligations:
@@ -508,6 +596,21 @@ class Verifier:
     # Function verification
 
     def verify_program(self):
+        if self.dual_solver:
+            self.cvc5_bin = self._resolve_cvc5_bin()
+            try:
+                probe = subprocess.run([self.cvc5_bin, "--version"], capture_output=True, text=True, timeout=10)
+                if probe.returncode != 0:
+                    raise OSError(probe.stderr.strip() or f"exit {probe.returncode}")
+            except OSError as exc:
+                span = self.program.functions[0].span if self.program.functions else Span("<program>", 1, 1)
+                raise VerificationError(
+                    span,
+                    "<dual-solver>",
+                    f"dual-solver failed to execute cvc5 ({exc})",
+                    timed_out=True,
+                    solver_label="z3 + cvc5",
+                ) from exc
         for function in self.program.functions:
             self.verify_function(function)
 
@@ -1239,11 +1342,11 @@ class Verifier:
         return result_sym
 
 
-def verify(program: Program, timeout_ms: int = 5000) -> None:
-    Verifier(program, timeout_ms=timeout_ms).verify_program()
+def verify(program: Program, timeout_ms: int = 5000, dual_solver: bool = False) -> None:
+    Verifier(program, timeout_ms=timeout_ms, dual_solver=dual_solver).verify_program()
 
 
-def verify_file(path: str | Path, timeout_ms: int = 5000) -> None:
+def verify_file(path: str | Path, timeout_ms: int = 5000, dual_solver: bool = False) -> None:
     program = parse_file(path)
     typecheck(program)
-    verify(program, timeout_ms=timeout_ms)
+    verify(program, timeout_ms=timeout_ms, dual_solver=dual_solver)

@@ -94,7 +94,7 @@ def test_stage2_runtime_dependencies_and_version(tmp_path):
         timeout=30,
     )
     assert ver.returncode == 0, ver.stderr
-    assert ver.stdout.strip() == "kerbc 2.0.0"
+    assert ver.stdout.strip() == "kerbc 2.1.0"
 
     ldd = subprocess.run(["ldd", str(stage2)], capture_output=True, text=True, timeout=30)
     assert ldd.returncode == 0, ldd.stderr
@@ -470,3 +470,87 @@ def test_stage2_negative_parity_json_freeze_and_stage6_reject(tmp_path):
     )
     assert r_s6.returncode == 1
     assert not bad_elf.exists()
+
+
+def test_stage2_dual_solver_parity_and_fail_closed(tmp_path):
+    _, stage2 = _ensure_stage_binaries(tmp_path)
+
+    # 1. Valid complex 4D attention program passes under --dual-solver --json
+    ok = subprocess.run(
+        [str(stage2), "check", "--dual-solver", "--json", "examples/multi_head_attention.kerb"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert ok.returncode == 0, ok.stderr
+    p_ok = json.loads(ok.stdout)
+    assert p_ok["status"] == "verified"
+    assert p_ok["stage"] == 3
+    assert p_ok["solvers"] == ["z3", "cvc5"]
+
+    # 2. Broken shape fails Stage 3 under --dual-solver --json with solvers listed
+    bad_bin = tmp_path / "broken_dual_bin"
+    bad = subprocess.run(
+        [str(stage2), "build", "--dual-solver", "--json", "examples/broken_shape.kerb", "-o", str(bad_bin)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert bad.returncode == 1
+    p_bad = json.loads(bad.stdout)
+    assert p_bad["status"] == "failed"
+    assert p_bad["stage"] == 3
+    assert p_bad["solvers"] == ["z3", "cvc5"]
+    assert not bad_bin.exists()
+
+    # 3. Missing cvc5 fails closed cleanly (never silently falls back to z3)
+    env_missing = dict(os.environ)
+    env_missing["KERB_CVC5"] = str(tmp_path / "missing_cvc5")
+    missing_bin = tmp_path / "missing_cvc5_bin"
+    miss = subprocess.run(
+        [str(stage2), "build", "--dual-solver", "--json", "examples/linear_layer.kerb", "-o", str(missing_bin)],
+        cwd=ROOT,
+        env=env_missing,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert miss.returncode == 1
+    p_miss = json.loads(miss.stdout)
+    assert p_miss["status"] == "failed"
+    assert p_miss["stage"] == 3
+    assert p_miss["solvers"] == ["z3", "cvc5"]
+    assert "cvc5" in p_miss["error"]
+    assert not missing_bin.exists()
+
+    # 4. Disagreement between z3 and cvc5 fails closed (one says unsat, other says sat)
+    fake_cvc5 = tmp_path / "fake_cvc5.sh"
+    fake_cvc5.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [ "$1" = "--version" ]; then echo "cvc5 fake"; exit 0; fi\n'
+        'echo "\\"OBL_0\\""\n'
+        'echo "sat"\n',
+        encoding="utf-8",
+    )
+    fake_cvc5.chmod(0o755)
+    env_disagree = dict(os.environ)
+    env_disagree["KERB_CVC5"] = str(fake_cvc5)
+    dis_bin = tmp_path / "disagree_bin"
+    dis = subprocess.run(
+        [str(stage2), "build", "--dual-solver", "--json", "examples/linear_layer.kerb", "-o", str(dis_bin)],
+        cwd=ROOT,
+        env=env_disagree,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert dis.returncode == 1
+    p_dis = json.loads(dis.stdout)
+    assert p_dis["status"] == "failed"
+    assert p_dis["stage"] == 3
+    assert p_dis["solvers"] == ["z3", "cvc5"]
+    assert "disagreement" in p_dis["error"]
+    assert not dis_bin.exists()
+

@@ -1,0 +1,491 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from src.backend import compile_c
+from src.codegen_c import generate_c
+from src.parser import parse
+from src.typecheck import typecheck
+from src.verifier import VerificationError, verify
+from src.verify_binary import BinaryVerificationError, confirm_binary
+
+ROOT = Path(__file__).resolve().parent.parent
+STAGE2_BIN = ROOT / "build" / "kerbc-stage2"
+
+# 36 distinct broken Stage 3 mutations covering every verified bug class in Kerb.
+STAGE3_MUTATIONS: list[tuple[str, str]] = [
+    # --- 1..6: Slice<T> out-of-bounds reads/writes ---
+    (
+        "slice_neg_read",
+        "fn f(s Slice<int>) int requires s.len > 0 { return s[-1] }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "slice_eq_len_read",
+        "fn f(s Slice<int>) int requires s.len > 0 { return s[s.len] }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "slice_neg_write",
+        "fn f(s Slice<f32>) int requires s.len > 0 { let mut m = s\n m[-1] = 1.0\n return 0 }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "slice_eq_len_write",
+        'fn f(s Slice<str>) int requires s.len > 0 { let mut m = s\n m[s.len] = "x"\n return 0 }\nfn main() int { return 0 }\n',
+    ),
+    (
+        "slice_loop_off_by_one",
+        "fn f(s Slice<int>) int requires s.len > 0 && s.len <= 100 {\n"
+        "    let mut i = 0\n"
+        "    while i <= s.len invariant i >= 0 && i <= s.len + 1 decreases s.len + 1 - i {\n"
+        "        let v = s[i]\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "slice_zeros_oob",
+        "fn f(n int) int requires n >= 1 && n <= 10 { let s = slice_zeros_bool(n)\n if s[n] { return 1 } else { return 0 } }\nfn main() int { return 0 }\n",
+    ),
+    # --- 7..11: str_byte_at & str_slice out-of-bounds ---
+    (
+        "str_byte_neg",
+        "fn f(s str) int requires str_len(s) > 0 { return str_byte_at(s, -1) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "str_byte_eq_len",
+        "fn f(s str) int requires str_len(s) > 0 { return str_byte_at(s, str_len(s)) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "str_byte_loop_obo",
+        "fn f(s str) int requires str_len(s) <= 100 {\n"
+        "    let mut i = 0\n"
+        "    let n = str_len(s)\n"
+        "    let mut c = 0\n"
+        "    while i <= n invariant i >= 0 && i <= n + 1 && c >= 0 && c <= 255 decreases n + 1 - i {\n"
+        "        c = str_byte_at(s, i)\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return c\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "str_slice_start_gt_end",
+        "fn f(s str) str requires str_len(s) >= 2 { return str_slice(s, 2, 1) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "str_slice_end_gt_len",
+        "fn f(s str) str requires str_len(s) >= 1 && str_len(s) < 100 { return str_slice(s, 0, str_len(s) + 1) }\nfn main() int { return 0 }\n",
+    ),
+    # --- 12..17: 2D/4D tensor dimensions, head counts, weight byte bounds ---
+    (
+        "tensor_2d_matmul_cols_ne_rows",
+        "fn f(a Tensor<f32, [M, K]>, b Tensor<f32, [P, N]>) Tensor<f32, [M, N]> { return matmul(a, b) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "tensor_2d_add_shape_mismatch",
+        "fn f(a Tensor<f32, [M, K]>, b Tensor<f32, [M, N]>) Tensor<f32, [M, K]> { return tensor_add(a, b) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "tensor_4d_head_mismatch",
+        "fn f(q Tensor<f32, [B, H1, T, D]>, k Tensor<f32, [B, H2, D, S]>) Tensor<f32, [B, H1, T, S]>\n"
+        "    requires q.dim0 == k.dim0 && q.cols == k.rows\n"
+        "{ return matmul_batched_4d(q, k) }\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "tensor_4d_batch_mismatch",
+        "fn f(q Tensor<f32, [B1, H, T, D]>, k Tensor<f32, [B2, H, D, S]>) Tensor<f32, [B1, H, T, S]> { return matmul_batched_4d(q, k) }\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "weights_slice_2d_oob",
+        "fn f(w Weights) Tensor<f32, [2, 4]> requires w.size >= 31 { return weights_slice_f32(w, 0, 2, 4) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "weights_slice_4d_oob",
+        "fn f(w Weights) Tensor<f32, [2, 2, 2, 2]> requires w.size >= 60 { return weights_slice_f32_4d(w, 0, 2, 2, 2, 2) }\nfn main() int { return 0 }\n",
+    ),
+    # --- 18..23: int64_t arithmetic overflow and div/mod by zero ---
+    (
+        "i64_add_overflow",
+        "fn f(a int, b int) int requires a >= 0 && b >= 0 { return a + b }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "i64_mul_overflow",
+        "fn f(r int, c int) int requires r > 0 && c > 0 { return r * c * 4 }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "i64_div_min_neg1",
+        "fn f(a int, b int) int requires b != 0 { return a / b }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "i64_sub_underflow",
+        "fn f(a int, b int) int { return a - b }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "div_by_zero_unguarded",
+        "fn f(a int, b int) int requires a >= -100 && a <= 100 && b >= 0 && b <= 100 { return a / b }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "mod_by_zero_unguarded",
+        "fn f(a int, b int) int requires a >= 0 && a <= 100 && b >= 0 && b <= 100 { return a % b }\nfn main() int { return 0 }\n",
+    ),
+    # --- 24..29: while loop base case, inductive step, termination, post/return ---
+    (
+        "loop_bad_base_case",
+        "fn f(n int) int requires n > 0 && n <= 10 {\n"
+        "    let mut i = 1\n"
+        "    while i < n invariant i == 0 decreases n - i { i = i + 1 }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "loop_bad_inductive_step",
+        "fn f(n int) int requires n > 0 && n <= 10 {\n"
+        "    let mut i = 0\n"
+        "    while i < n invariant i >= 0 && i < n decreases n - i { i = i + 1 }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "loop_non_decreasing",
+        "fn f(n int) int requires n > 0 && n <= 10 {\n"
+        "    let mut i = 0\n"
+        "    while i < n invariant i >= 0 && i <= n decreases n - i { i = i }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "loop_negative_decreases",
+        "fn f(n int) int requires n >= 0 && n <= 10 {\n"
+        "    let mut i = 0\n"
+        "    while i <= n invariant i >= 0 && i <= n + 1 decreases n - i { i = i + 1 }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "loop_post_unsatisfied_ensures",
+        "fn f(n int) int requires n >= 0 && n <= 10 ensures result == n + 1 {\n"
+        "    let mut i = 0\n"
+        "    while i < n invariant i >= 0 && i <= n decreases n - i { i = i + 1 }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "loop_early_return_violates_ensures",
+        "fn f(n int) int requires n > 0 && n <= 10 ensures result > 5 {\n"
+        "    let mut i = 0\n"
+        "    while i < n invariant i >= 0 && i <= n decreases n - i {\n"
+        "        if i == 0 { return 1 }\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return n + 6\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    # --- 30..36: path_safe/cmd_allowed, aliasing, arg_at, struct invariants ---
+    (
+        "unguarded_path_safe",
+        'fn req_ps(r str, t str) bool requires path_safe(r, t) { return true }\n'
+        'fn f() bool { return req_ps("ws", "ws/ok.txt") }\n'
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "unguarded_cmd_allowed",
+        'fn req_ca(p str, c str) bool requires cmd_allowed(p, c) { return true }\n'
+        'fn f() bool { return req_ca("echo ", "echo hi") }\n'
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "same_len_path_safe_literal_alias",
+        'fn req_ps(r str, t str) bool requires path_safe(r, t) { return true }\n'
+        'fn f() bool { if path_safe("ws", "safe.txt") { return req_ps("ws", "../a.txt") }\n return false }\n'
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "same_len_path_safe_param_alias",
+        "fn req_ps(r str, t str) bool requires path_safe(r, t) { return true }\n"
+        "fn f(r str, a str, b str) bool requires path_safe(r, a) && str_len(a) == str_len(b) { return req_ps(r, b) }\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "slice_str_no_alias",
+        'fn req_ps(r str, t str) bool requires path_safe(r, t) { return true }\n'
+        "fn f() bool {\n"
+        "    let mut s = slice_zeros_str(2)\n"
+        '    s[0] = "safe.txt"\n'
+        '    s[1] = "../a.txt"\n'
+        '    if path_safe("ws", s[0]) { return req_ps("ws", s[1]) }\n'
+        "    return false\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "arg_at_unguarded",
+        "fn f(i int) str requires i >= 0 { return arg_at(i) }\nfn main() int { return 0 }\n",
+    ),
+    (
+        "struct_ensures_violated",
+        "struct Acc { bal int }\n"
+        "fn f(a Acc, d int) Acc\n"
+        "    requires a.bal >= 0 && a.bal <= 100 && d >= 1 && d <= 100\n"
+        "    ensures result.bal == a.bal + d\n"
+        "{ return Acc { bal: a.bal - d } }\n"
+        "fn main() int { return 0 }\n",
+    ),
+]
+
+
+def _compiler_cmd() -> list[str]:
+    if STAGE2_BIN.is_file():
+        return [str(STAGE2_BIN)]
+    return [sys.executable, str(ROOT / "kerbc.py")]
+
+
+def test_stage3_mutation_suite_zero_false_accepts(tmp_path):
+    assert len(STAGE3_MUTATIONS) >= 30
+    compiler = _compiler_cmd()
+    false_accepts_python_single: list[str] = []
+    false_accepts_python_dual: list[str] = []
+    false_accepts_cli_single: list[str] = []
+    false_accepts_cli_dual: list[str] = []
+
+    for name, source in STAGE3_MUTATIONS:
+        prog = parse(source, filename=f"{name}.kerb")
+        typecheck(prog)
+
+        # Python Stage 3 (default Z3)
+        try:
+            verify(prog, dual_solver=False)
+            false_accepts_python_single.append(name)
+        except VerificationError:
+            pass
+
+        # Python Stage 3 (--dual-solver Z3 + CVC5)
+        try:
+            verify(prog, dual_solver=True)
+            false_accepts_python_dual.append(name)
+        except VerificationError:
+            pass
+
+        src_file = tmp_path / f"{name}.kerb"
+        src_file.write_text(source, encoding="utf-8")
+
+        # Native kerbc build (default Z3) -> must abort at Stage 3 with no binary
+        out_single = tmp_path / f"{name}_single_bin"
+        r1 = subprocess.run(
+            [*compiler, "build", "--json", str(src_file), "-o", str(out_single)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r1.returncode == 0 or out_single.exists():
+            false_accepts_cli_single.append(name)
+        else:
+            p1 = json.loads(r1.stdout)
+            assert p1["stage"] == 3, f"{name} single unexpected stage: {p1}"
+            assert p1["solvers"] == ["z3"]
+
+        # Native kerbc build (--dual-solver Z3 + CVC5) -> must abort at Stage 3 with no binary
+        out_dual = tmp_path / f"{name}_dual_bin"
+        r2 = subprocess.run(
+            [*compiler, "build", "--dual-solver", "--json", str(src_file), "-o", str(out_dual)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r2.returncode == 0 or out_dual.exists():
+            false_accepts_cli_dual.append(name)
+        else:
+            p2 = json.loads(r2.stdout)
+            assert p2["stage"] == 3, f"{name} dual unexpected stage: {p2}"
+            assert p2["solvers"] == ["z3", "cvc5"]
+
+    assert false_accepts_python_single == []
+    assert false_accepts_python_dual == []
+    assert false_accepts_cli_single == []
+    assert false_accepts_cli_dual == []
+
+
+def test_freeze_contracts_mutation_suite_zero_false_accepts(tmp_path):
+    compiler = _compiler_cmd()
+    ref = tmp_path / "ref.kerb"
+    ref.write_text(
+        "fn guard_add(x int, y int) int\n"
+        "    requires x >= 0 && x <= 100 && y >= 0 && y <= 100\n"
+        "    ensures result == x + y\n"
+        "{ return x + y }\n"
+        "fn main() int { return guard_add(1, 2) }\n",
+        encoding="utf-8",
+    )
+
+    mutations = {
+        "removed_requires": (
+            "fn guard_add(x int, y int) int\n"
+            "    ensures result == x + y\n"
+            "{ return 0 }\n"
+            "fn main() int { return 0 }\n"
+        ),
+        "weakened_ensures": (
+            "fn guard_add(x int, y int) int\n"
+            "    requires x >= 0 && x <= 100 && y >= 0 && y <= 100\n"
+            "    ensures result >= x\n"
+            "{ return x + y }\n"
+            "fn main() int { return 0 }\n"
+        ),
+        "dropped_function": "fn main() int { return 0 }\n",
+    }
+
+    for mut_name, body in mutations.items():
+        mut_path = tmp_path / f"{mut_name}.kerb"
+        mut_path.write_text(body, encoding="utf-8")
+        out_bin = tmp_path / f"{mut_name}_bin"
+        res = subprocess.run(
+            [*compiler, "build", "--dual-solver", "--json", "--freeze-contracts", str(ref), str(mut_path), "-o", str(out_bin)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res.returncode == 1, f"{mut_name} unexpectedly passed freeze check"
+        payload = json.loads(res.stdout)
+        assert payload["stage"] == 1
+        assert not out_bin.exists()
+
+
+def test_stage6_elf_mutation_suite_rejects_and_deletes(tmp_path):
+    # 1. Wrong implementation violating scalar contract
+    spec1 = parse(
+        "fn inc(x int) int requires x >= 0 && x <= 100 ensures result == x + 1 { return x + 1 }\n"
+        "fn main() int { return 0 }\n",
+        filename="mut_s6_scalar.kerb",
+    )
+    typecheck(spec1)
+    bad1_c = tmp_path / "mut_s6_scalar.c"
+    bad1_c.write_text(
+        "#include <stdint.h>\n"
+        "int64_t inc(int64_t x) { return x; }\n"
+        "int main(void) { return (int)inc(0); }\n",
+        encoding="utf-8",
+    )
+    bad1_elf = tmp_path / "mut_s6_scalar_elf"
+    compile_c(bad1_c, bad1_elf)
+    with pytest.raises(BinaryVerificationError):
+        confirm_binary(bad1_elf, spec1)
+    assert not bad1_elf.exists()
+
+    # 2. Broken loop implementation violating loop ensures
+    spec2 = parse(
+        "fn count_up(n int) int requires n >= 0 && n <= 16 ensures result == n {\n"
+        "    let mut i = 0\n"
+        "    while i < n invariant i >= 0 && i <= n decreases n - i { i = i + 1 }\n"
+        "    return i\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+        filename="mut_s6_loop.kerb",
+    )
+    typecheck(spec2)
+    bad2_c = tmp_path / "mut_s6_loop.c"
+    bad2_c.write_text(
+        "#include <stdint.h>\n"
+        "int64_t count_up(int64_t n) { int64_t i = 0; while (i < n) { i += 1; } return i - 1; }\n"
+        "int main(void) { return (int)count_up(0); }\n",
+        encoding="utf-8",
+    )
+    bad2_elf = tmp_path / "mut_s6_loop_elf"
+    compile_c(bad2_c, bad2_elf)
+    with pytest.raises(BinaryVerificationError):
+        confirm_binary(bad2_elf, spec2)
+    assert not bad2_elf.exists()
+
+    # 3. Direct ELF machine-code byte mutation inside verified function body -> Stage 6 rejects and deletes
+    good_src = (
+        "fn double_safe(x int) int requires x >= 0 && x <= 100 ensures result == x + x {\n"
+        "    return x + x\n"
+        "}\n"
+        "fn main() int { return 0 }\n"
+    )
+    good_prog = parse(good_src, filename="mut_elf_bytes.kerb")
+    typecheck(good_prog)
+    verify(good_prog)
+    good_c = tmp_path / "good_bytes.c"
+    good_c.write_text(generate_c(good_prog), encoding="utf-8")
+    mut_elf = tmp_path / "mut_elf_bytes_bin"
+    compile_c(good_c, mut_elf)
+
+    nm = subprocess.run(["nm", "--defined-only", str(mut_elf)], capture_output=True, text=True, check=True)
+    fn_addr = None
+    for line in nm.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == "double_safe":
+            fn_addr = int(parts[0], 16)
+            break
+    assert fn_addr is not None
+
+    objdump = subprocess.run(
+        ["readelf", "-S", "-W", str(mut_elf)], capture_output=True, text=True, check=True
+    )
+    text_vaddr = text_off = None
+    for line in objdump.stdout.splitlines():
+        if " .text " in line:
+            cols = line.split()
+            idx = cols.index(".text")
+            # PROGBITS Addr Off Size
+            text_vaddr = int(cols[idx + 2], 16)
+            text_off = int(cols[idx + 3], 16)
+            break
+    assert text_vaddr is not None and text_off is not None
+
+    raw = bytearray(mut_elf.read_bytes())
+    file_off = text_off + (fn_addr - text_vaddr)
+    # Overwrite the first 6 bytes of double_safe with `xor eax, eax; ret; nop; nop; nop` (returns 0 instead of x + x)
+    raw[file_off : file_off + 6] = b"\x31\xc0\xc3\x90\x90\x90"
+    mut_elf.write_bytes(bytes(raw))
+
+    with pytest.raises(BinaryVerificationError):
+        confirm_binary(mut_elf, good_prog)
+    assert not mut_elf.exists()
+
+
+def test_python_dual_solver_disagreement_and_missing_cvc5(tmp_path, monkeypatch):
+    prog = parse(
+        "fn inc(x int) int requires x >= 0 && x <= 10 ensures result == x + 1 { return x + 1 }\n"
+        "fn main() int { return 0 }\n",
+        filename="dual_py.kerb",
+    )
+    typecheck(prog)
+
+    # Missing cvc5 must fail closed
+    monkeypatch.setenv("KERB_CVC5", str(tmp_path / "missing_cvc5"))
+    with pytest.raises(VerificationError) as exc_miss:
+        verify(prog, dual_solver=True)
+    assert "cvc5" in str(exc_miss.value)
+
+    # Disagreement (z3 unsat, cvc5 sat) must fail closed
+    fake_cvc5 = tmp_path / "fake_cvc5_py.sh"
+    fake_cvc5.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [ "$1" = "--version" ]; then echo "cvc5 fake"; exit 0; fi\n'
+        'echo "sat"\n',
+        encoding="utf-8",
+    )
+    fake_cvc5.chmod(0o755)
+    monkeypatch.setenv("KERB_CVC5", str(fake_cvc5))
+    with pytest.raises(VerificationError) as exc_dis:
+        verify(prog, dual_solver=True)
+    assert "disagreement" in str(exc_dis.value)
+

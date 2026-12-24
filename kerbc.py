@@ -13,7 +13,7 @@ from src.parser import ParseError, parse_file
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 _PIPELINE_ERRORS = (LexError, ParseError, TypeCheckError, VerificationError, OSError)
 
@@ -72,12 +72,12 @@ def _check_freeze(ref_program, program) -> None:
                 )
 
 
-def _load_verified(path, freeze_ref=None):
+def _load_verified(path, freeze_ref=None, dual_solver: bool = False):
     program = parse_file(path)
     if freeze_ref is not None:
         _check_freeze(parse_file(freeze_ref), program)
     typecheck(program)
-    verify(program)
+    verify(program, dual_solver=dual_solver)
     return program
 
 
@@ -124,8 +124,19 @@ def _error_fields(error):
     return 1, None, None, None, None
 
 
-def _json_result(status, stage, file, line=None, function=None, violated=None, counter=None, binary_path=None, error=None):
-    print(json.dumps({
+def _json_result(
+    status,
+    stage,
+    file,
+    line=None,
+    function=None,
+    violated=None,
+    counter=None,
+    binary_path=None,
+    error=None,
+    dual_solver=False,
+):
+    payload = {
         "status": status,
         "stage": stage,
         "file": file,
@@ -135,33 +146,48 @@ def _json_result(status, stage, file, line=None, function=None, violated=None, c
         "counter_example": counter,
         "binary_path": binary_path,
         "error": error,
-    }))
+        "solvers": ["z3", "cvc5"] if dual_solver else ["z3"],
+    }
+    print(json.dumps(payload))
 
 
 def _report_failure(args, file, error) -> int:
     if getattr(args, "json", False):
         stage, line, function, violated, counter = _error_fields(error)
-        _json_result("failed", stage, file, line, function, violated, counter, None, str(error))
+        _json_result(
+            "failed",
+            stage,
+            file,
+            line,
+            function,
+            violated,
+            counter,
+            None,
+            str(error),
+            dual_solver=getattr(args, "dual_solver", False),
+        )
     else:
         print(error, file=sys.stderr)
     return 1
 
 
 def cmd_check(args) -> int:
+    dual = getattr(args, "dual_solver", False)
     try:
-        _load_verified(args.file, args.freeze_contracts)
+        _load_verified(args.file, args.freeze_contracts, dual_solver=dual)
     except _PIPELINE_ERRORS + (FreezeContractsError,) as error:
         return _report_failure(args, args.file, error)
     if args.json:
-        _json_result("verified", 3, args.file)
+        _json_result("verified", 3, args.file, dual_solver=dual)
     else:
         print(f"[VERIFIED] {args.file}")
     return 0
 
 
 def cmd_build(args) -> int:
+    dual = getattr(args, "dual_solver", False)
     try:
-        program = _load_verified(args.file, args.freeze_contracts)
+        program = _load_verified(args.file, args.freeze_contracts, dual_solver=dual)
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(program, tentative)
@@ -172,15 +198,16 @@ def cmd_build(args) -> int:
         _remove_output(args.output)
         return _report_failure(args, args.file, error)
     if args.json:
-        _json_result("verified", 6, args.file, binary_path=args.output)
+        _json_result("verified", 6, args.file, binary_path=args.output, dual_solver=dual)
     else:
         print(f"[VERIFIED] {args.output}")
     return 0
 
 
 def cmd_run(args) -> int:
+    dual = getattr(args, "dual_solver", False)
     try:
-        program = _load_verified(args.file)
+        program = _load_verified(args.file, dual_solver=dual)
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(program, tentative)
@@ -199,6 +226,7 @@ def main(argv=None) -> int:
     check_parser = subparsers.add_parser("check", help="parse, typecheck, and Z3-verify a .kerb file")
     check_parser.add_argument("file")
     check_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
+    check_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
     check_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     check_parser.set_defaults(func=cmd_check)
 
@@ -208,11 +236,13 @@ def main(argv=None) -> int:
     build_parser.add_argument("file")
     build_parser.add_argument("-o", "--output", required=True)
     build_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
+    build_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
     build_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     build_parser.set_defaults(func=cmd_build)
 
     run_parser = subparsers.add_parser("run", help="build (Stages 1-6) and execute the verified binary")
     run_parser.add_argument("file")
+    run_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
     run_parser.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)
