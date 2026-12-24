@@ -1,4 +1,4 @@
-# Kerb (`.kerb`) — v1.0 Implementation Roadmap
+# Kerb (`.kerb`) — v1.1 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -210,9 +210,24 @@ This roadmap is designed for a solo developer (or AI coding agent) building **Ke
 
 ---
 
-## Post-v1.0 Milestones (Deferred)
+## Completed Milestones
 
-* **v1.1:** `for` / `while` loops with mandatory Z3 `invariant` clauses (enabling multi-token autoregressive generation loops directly in Kerb).
-* **v1.2:** User-defined `struct` types and verified fixed-size slices.
-* **v1.3:** 3D/4D batched tensors (`[B, H, T, D]`) and OpenMP multi-threading in `kerb_kernels.c`.
+### v1.0.0 — Verified AI model & agent tool language ✅
+
+Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lexer/parser/AST, type/scope/purity checker, Z3 source verifier, C99/AVX2 kernel runtime (`runtime/kerb_kernels.c`, 540 LOC at release measurement), C99 codegen + native backend + `angr` machine-code confirmation, and end-to-end tests (`tiny_mlp.kerb`, `agent_patch_tool.kerb`). Released as GitHub tag `v1.0.0` with 227 tests passing and 214 MB peak build RSS.
+
+### v1.1.0 — Verified AI Agent Sandboxes & Coding-Agent Workflow ✅
+
+* **Sandbox predicates:** `path_safe(root, target)` and `cmd_allowed(prefix, cmd)` wired through `typecheck.py` (purity), `verifier.py` (uninterpreted Z3 predicates discharged by `requires`/guards), `codegen_c.py`, `kerb_kernels.c` (`kerb_path_safe`/`kerb_cmd_allowed`, 602 LOC total), and `verify_binary.py` hooks; demonstrated by `examples/sandboxed_agent.kerb` with unguarded-call Stage 3 rejection tests.
+* **CLI:** `kerbc check/build --json` single-object diagnostics (`status`, `stage`, `file`, `line`, `function`, `violated_contract`, `counter_example`, `binary_path`, `error`) and `--freeze-contracts <ref.kerb>` normalized-AST contract freezing on `check`/`build`; `VERSION = "1.1.0"`.
+* **Docs:** `SKILL.md` coding-agent guide and a refreshed `README.md` (positioning, pipeline, quickstart, verified metrics, Plane A/B TCB boundary); `SPEC.md`/`ARCHITECTURE.md` synced (flags `-std=c99 -O3 -mavx2 -mfma -Wall -Werror -lm`, `noinline` codegen rule, Stage 6 SysV ABI handling, Stage 2/3 shape split, `tensor_print`, tightened `weights_dequant_q4` contract).
+* **Gate:** 246 tests passing; sandboxed-agent build peak RSS 219,748 KiB (< 2.0 GB) in 2.66 s; binaries link only `libc`/`libm`.
+
+---
+
+## Post-v1.1 Milestones (Deferred)
+
+* **v1.2:** `for` / `while` loops with mandatory Z3 `invariant` clauses (enabling multi-token autoregressive generation loops directly in Kerb).
+* **v1.3:** User-defined `struct` types and verified fixed-size slices.
+* **v1.4:** 3D/4D batched tensors (`[B, H, T, D]`) and OpenMP multi-threading in `kerb_kernels.c`.
 * **v2.0:** Self-hosted `kerbc` rewritten in Kerb.

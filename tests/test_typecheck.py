@@ -28,7 +28,7 @@ def test_builtin_registry_has_exact_names():
     assert set(BUILTINS) == {
         "weights_open", "weights_slice_f32", "weights_dequant_q4", "matmul",
         "tensor_add", "relu", "softmax", "tensor_print", "str_len", "fs_read",
-        "fs_write", "exec_cmd", "print",
+        "fs_write", "exec_cmd", "print", "path_safe", "cmd_allowed",
     }
 
 
@@ -47,6 +47,8 @@ def test_builtin_registry_signatures_exact():
         "fs_write": (["str", "str"], "ToolResult<bool>"),
         "exec_cmd": (["str"], "ToolResult<str>"),
         "print": (["str"], "int"),
+        "path_safe": (["str", "str"], "bool"),
+        "cmd_allowed": (["str", "str"], "bool"),
     }
     for name, (param_types, return_type) in expected.items():
         decl = BUILTINS[name]
@@ -66,6 +68,8 @@ def test_builtin_registry_param_names_and_contracts():
         "requires", "requires", "requires", "requires", "requires", "ensures",
     ]
     assert [c.kind for c in BUILTINS["tensor_print"].contracts] == ["ensures"]
+    assert BUILTINS["path_safe"].contracts == ()
+    assert BUILTINS["cmd_allowed"].contracts == ()
     assert [c.kind for c in BUILTINS["str_len"].contracts] == ["ensures"]
     assert [c.kind for c in BUILTINS["print"].contracts] == ["ensures"]
 
@@ -426,3 +430,27 @@ def test_error_format_includes_file_line_col():
     assert str(message).startswith("pos.kerb:2:12: error:")
     assert message.span.line == 2
     assert message.span.col == 12
+
+
+# Sandbox predicates (v1.1)
+
+
+def test_sandbox_predicates_valid_in_contracts_and_conditions():
+    check(
+        "fn f(root str, target str) int\n"
+        "    requires path_safe(root, target)\n"
+        "    ensures result == 0\n"
+        "{ if path_safe(root, target) { return 0 } else { return 1 } }"
+    )
+    check(
+        "fn f(prefix str, cmd str) bool\n"
+        "    requires cmd_allowed(prefix, cmd)\n"
+        "{ return cmd_allowed(prefix, cmd) }"
+    )
+    check("fn f(a str, b str) bool { return path_safe(a, b) && cmd_allowed(a, b) }")
+
+
+def test_sandbox_predicate_argument_types_enforced():
+    check_error("fn f(a int, b str) bool { return path_safe(a, b) }", "argument type mismatch in call to 'path_safe'")
+    check_error("fn f(a str) bool { return cmd_allowed(a) }", "expects 2 argument(s), got 1")
+    check_error("fn f(a str, b str) int { return path_safe(a, b) }", "return type mismatch")

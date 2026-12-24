@@ -1,4 +1,6 @@
 import argparse
+import dataclasses
+import json
 import shutil
 import subprocess
 import sys
@@ -9,15 +11,71 @@ from src.codegen_c import generate_c
 from src.lexer import LexError
 from src.parser import ParseError, parse_file
 from src.typecheck import TypeCheckError, typecheck
-from src.verifier import VerificationError, verify
+from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 _PIPELINE_ERRORS = (LexError, ParseError, TypeCheckError, VerificationError, OSError)
 
 
-def _load_verified(path):
+class FreezeContractsError(Exception):
+    def __init__(self, function: str, violated_contract: str, message: str):
+        super().__init__(message)
+        self.function = function
+        self.violated_contract = violated_contract
+
+
+def _normalize(value):
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return (
+            type(value).__name__,
+            tuple(
+                _normalize(getattr(value, field.name))
+                for field in dataclasses.fields(value)
+                if field.name != "span"
+            ),
+        )
+    if isinstance(value, tuple):
+        return tuple(_normalize(item) for item in value)
+    return value
+
+
+def _check_freeze(ref_program, program) -> None:
+    by_name = {function.name: function for function in program.functions}
+    for ref_function in ref_program.functions:
+        target = by_name.get(ref_function.name)
+        if target is None:
+            raise FreezeContractsError(
+                ref_function.name,
+                f"{ref_function.name} missing",
+                f"contract freeze violation: function '{ref_function.name}' from the reference file is missing",
+            )
+        for kind in ("requires", "ensures"):
+            ref_clauses = [c for c in ref_function.contracts if c.kind == kind]
+            if not ref_clauses:
+                continue
+            target_exprs = [c.expr for c in target.contracts if c.kind == kind]
+            ref_norm = [_normalize(c.expr) for c in ref_clauses]
+            target_norm = [_normalize(expr) for expr in target_exprs]
+            if ref_norm != target_norm:
+                removed = [
+                    clause.expr
+                    for clause, norm in zip(ref_clauses, ref_norm)
+                    if norm not in target_norm
+                ]
+                shown = expr_to_string(removed[0]) if removed else expr_to_string(ref_clauses[0].expr)
+                raise FreezeContractsError(
+                    ref_function.name,
+                    f"{kind} {shown}",
+                    f"contract freeze violation: function '{ref_function.name}' {kind} clause "
+                    f"'{shown}' was removed or modified",
+                )
+
+
+def _load_verified(path, freeze_ref=None):
     program = parse_file(path)
+    if freeze_ref is not None:
+        _check_freeze(parse_file(freeze_ref), program)
     typecheck(program)
     verify(program)
     return program
@@ -46,30 +104,77 @@ def _remove_output(output: str) -> None:
         path.unlink(missing_ok=True)
 
 
+def _error_fields(error):
+    from src.backend import BackendError
+    from src.verify_binary import BinaryVerificationError
+
+    if isinstance(error, (LexError, ParseError)):
+        return 1, error.span.line, None, None, None
+    if isinstance(error, FreezeContractsError):
+        return 1, None, error.function, error.violated_contract, None
+    if isinstance(error, TypeCheckError):
+        return 2, error.span.line, None, None, None
+    if isinstance(error, VerificationError):
+        counter = error.counterexample if error.counterexample and not error.timed_out else None
+        return 3, error.span.line, error.function, error.description, counter
+    if isinstance(error, BackendError):
+        return 5, None, None, None, None
+    if isinstance(error, BinaryVerificationError):
+        return 6, None, error.function, error.detail, None
+    return 1, None, None, None, None
+
+
+def _json_result(status, stage, file, line=None, function=None, violated=None, counter=None, binary_path=None, error=None):
+    print(json.dumps({
+        "status": status,
+        "stage": stage,
+        "file": file,
+        "line": line,
+        "function": function,
+        "violated_contract": violated,
+        "counter_example": counter,
+        "binary_path": binary_path,
+        "error": error,
+    }))
+
+
+def _report_failure(args, file, error) -> int:
+    if getattr(args, "json", False):
+        stage, line, function, violated, counter = _error_fields(error)
+        _json_result("failed", stage, file, line, function, violated, counter, None, str(error))
+    else:
+        print(error, file=sys.stderr)
+    return 1
+
+
 def cmd_check(args) -> int:
     try:
-        _load_verified(args.file)
-    except _PIPELINE_ERRORS as error:
-        print(error, file=sys.stderr)
-        return 1
-    print(f"[VERIFIED] {args.file}")
+        _load_verified(args.file, args.freeze_contracts)
+    except _PIPELINE_ERRORS + (FreezeContractsError,) as error:
+        return _report_failure(args, args.file, error)
+    if args.json:
+        _json_result("verified", 3, args.file)
+    else:
+        print(f"[VERIFIED] {args.file}")
     return 0
 
 
 def cmd_build(args) -> int:
     try:
-        program = _load_verified(args.file)
+        program = _load_verified(args.file, args.freeze_contracts)
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(program, tentative)
             output = Path(args.output)
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tentative), str(output))
-    except _pipeline_errors() as error:
+    except _pipeline_errors() + (FreezeContractsError,) as error:
         _remove_output(args.output)
-        print(error, file=sys.stderr)
-        return 1
-    print(f"[VERIFIED] {args.output}")
+        return _report_failure(args, args.file, error)
+    if args.json:
+        _json_result("verified", 6, args.file, binary_path=args.output)
+    else:
+        print(f"[VERIFIED] {args.output}")
     return 0
 
 
@@ -93,6 +198,8 @@ def main(argv=None) -> int:
 
     check_parser = subparsers.add_parser("check", help="parse, typecheck, and Z3-verify a .kerb file")
     check_parser.add_argument("file")
+    check_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
+    check_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     check_parser.set_defaults(func=cmd_check)
 
     build_parser = subparsers.add_parser(
@@ -100,6 +207,8 @@ def main(argv=None) -> int:
     )
     build_parser.add_argument("file")
     build_parser.add_argument("-o", "--output", required=True)
+    build_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
+    build_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     build_parser.set_defaults(func=cmd_build)
 
     run_parser = subparsers.add_parser("run", help="build (Stages 1-6) and execute the verified binary")

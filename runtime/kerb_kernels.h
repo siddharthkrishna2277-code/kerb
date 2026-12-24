@@ -107,4 +107,15 @@ KerbToolResultStr kerb_exec_cmd(KerbStr cmd);
 /* print: writes msg to stdout. Ensures result == 0. */
 int64_t kerb_print(KerbStr msg);
 
+/* path_safe: pure sandbox predicate. True iff both lengths > 0,
+ * neither contains a NUL byte, target has no ".." path segment, and
+ * target is a safe relative path or starts with root on a '/'
+ * boundary. No contract clauses beyond its definition. */
+bool kerb_path_safe(KerbStr root, KerbStr target);
+
+/* cmd_allowed: pure sandbox predicate. True iff prefix.len > 0,
+ * cmd starts with prefix, and cmd contains no shell metacharacters
+ * (';', '|', '`', "$(", "&&", newline). */
+bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd);
+
 #endif

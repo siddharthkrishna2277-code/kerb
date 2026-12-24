@@ -47,6 +47,8 @@ KERNEL_HOOKS = [
     "kerb_fs_write",
     "kerb_exec_cmd",
     "kerb_print",
+    "kerb_path_safe",
+    "kerb_cmd_allowed",
 ]
 
 
@@ -144,6 +146,8 @@ class BinaryVerifier:
         self.program = program
         self.project = None
         self.current_function = ""
+        self.predicate_cache: dict[tuple, object] = {}
+        self.literal_addrs: dict[str, int] = {}
         self.hook_counter = 0
         self.scratch_counter = 0
 
@@ -288,6 +292,10 @@ class BinaryVerifier:
         if kind == "kerb_print":
             return claripy.BVV(0, 64)
 
+        if kind in ("kerb_path_safe", "kerb_cmd_allowed"):
+            pred = "path_safe" if kind == "kerb_path_safe" else "cmd_allowed"
+            return self._predicate_var(state, pred, regs[0], regs[1], regs[2], regs[3])
+
         if kind == "kerb_tensor_print_f32":
             # KerbTensor is passed by stack contents (SysV MEMORY class);
             # the hook reads the struct from the stack slot and returns 0.
@@ -363,6 +371,18 @@ class BinaryVerifier:
             return zero64
         raise AssertionError(kind)
 
+    def _predicate_var(self, state, pred: str, d0, l0, d1, l1):
+        """Return a cached 0/1 symbolic Bool keyed by predicate name and both (data, len) identities."""
+        key = (pred, str(d0), str(l0), str(d1), str(l1))
+        if key not in self.predicate_cache:
+            name = f"bin_{pred}_{len(self.predicate_cache)}"
+            var = state.solver.BVS(name, 64) if state is not None else claripy.BVS(name, 64)
+            self.predicate_cache[key] = var
+        var = self.predicate_cache[key]
+        if state is not None:
+            state.solver.add(var.ULE(1))
+        return var
+
     def _fresh_nonneg(self, state, prefix: str):
         var = self.fresh_bv(state, prefix)
         state.solver.add(var.SGE(0))
@@ -374,7 +394,7 @@ class BinaryVerifier:
 
     # Binary-level contract expression evaluation
 
-    def eval_binary_expr(self, expr: Expr, env: dict[str, BinSym], result_sym, function: str) -> BinSym:
+    def eval_binary_expr(self, expr: Expr, env: dict[str, BinSym], result_sym, function: str, state=None) -> BinSym:
         if isinstance(expr, IntLit):
             return BinInt(claripy.BVV(expr.value % (1 << 64), 64))
         if isinstance(expr, FloatLit):
@@ -383,7 +403,13 @@ class BinaryVerifier:
         if isinstance(expr, BoolLit):
             return BinBool(claripy.BVV(1 if expr.value else 0, 64))
         if isinstance(expr, StrLit):
-            return BinStr(claripy.BVV(0, 64), claripy.BVV(len(expr.value.encode("utf-8")), 64))
+            if state is not None:
+                if expr.value not in self.literal_addrs:
+                    self.literal_addrs[expr.value] = self.scratch_addr(state)
+                data = claripy.BVV(self.literal_addrs[expr.value], 64)
+            else:
+                data = claripy.BVV(0, 64)
+            return BinStr(data, claripy.BVV(len(expr.value.encode("utf-8")), 64))
         if isinstance(expr, Ident):
             if expr.name == "result":
                 if result_sym is None:
@@ -391,14 +417,14 @@ class BinaryVerifier:
                 return result_sym
             return env[expr.name]
         if isinstance(expr, UnaryOp):
-            operand = self.eval_binary_expr(expr.operand, env, result_sym, function)
+            operand = self.eval_binary_expr(expr.operand, env, result_sym, function, state)
             if expr.op == "!":
                 return BinBool(claripy.If(operand.value == 0, claripy.BVV(1, 64), claripy.BVV(0, 64)))
             if isinstance(operand, BinFloat):
                 return BinFloat(-operand.value)
             return BinInt(-operand.value)
         if isinstance(expr, FieldAccess):
-            obj = self.eval_binary_expr(expr.obj, env, result_sym, function)
+            obj = self.eval_binary_expr(expr.obj, env, result_sym, function, state)
             if isinstance(obj, BinTensor):
                 return BinInt(obj.rows if expr.field == "rows" else obj.cols)
             if isinstance(obj, BinWeights):
@@ -406,11 +432,18 @@ class BinaryVerifier:
             self.fail(function, f"field '.{expr.field}' in contract cannot be evaluated at binary level")
         if isinstance(expr, CallExpr):
             if expr.name == "str_len":
-                arg = self.eval_binary_expr(expr.args[0], env, result_sym, function)
+                arg = self.eval_binary_expr(expr.args[0], env, result_sym, function, state)
                 return BinInt(arg.length)
+            if expr.name in ("path_safe", "cmd_allowed"):
+                args = [self.eval_binary_expr(arg, env, result_sym, function, state) for arg in expr.args]
+                return BinBool(
+                    self._predicate_var(
+                        state, expr.name, args[0].data, args[0].length, args[1].data, args[1].length
+                    )
+                )
             self.fail(function, f"call '{expr.name}' in contract cannot be evaluated at binary level")
         if isinstance(expr, BinaryOp):
-            return self.eval_binary_op(expr, env, result_sym, function)
+            return self.eval_binary_op(expr, env, result_sym, function, state)
         raise AssertionError(expr)
 
     def _bool_to_bv(self, condition):
@@ -421,9 +454,9 @@ class BinaryVerifier:
             return sym.length
         return sym.value
 
-    def eval_binary_op(self, expr: BinaryOp, env, result_sym, function: str) -> BinSym:
-        left = self.eval_binary_expr(expr.left, env, result_sym, function)
-        right = self.eval_binary_expr(expr.right, env, result_sym, function)
+    def eval_binary_op(self, expr: BinaryOp, env, result_sym, function: str, state=None) -> BinSym:
+        left = self.eval_binary_expr(expr.left, env, result_sym, function, state)
+        right = self.eval_binary_expr(expr.right, env, result_sym, function, state)
         op = expr.op
         if op in ("&&", "||"):
             lv = left.value != 0
@@ -481,6 +514,8 @@ class BinaryVerifier:
         if symbol is None:
             self.fail(function.name, f"symbol '{_c_name(function.name)}' not found in binary")
         self.scratch_counter = 0
+        self.predicate_cache = {}
+        self.literal_addrs = {}
         state = self.project.factory.blank_state(addr=symbol.rebased_addr)
         for reg in ALL_GP:
             setattr(state.regs, reg, claripy.BVV(0, 64))
@@ -540,7 +575,7 @@ class BinaryVerifier:
         for clause in function.contracts:
             if clause.kind == "requires":
                 condition = self.condition_of(
-                    self.eval_binary_expr(clause.expr, env, None, function.name), function.name
+                    self.eval_binary_expr(clause.expr, env, None, function.name, state), function.name
                 )
                 state.solver.add(condition)
         if not state.solver.satisfiable():
@@ -561,7 +596,7 @@ class BinaryVerifier:
                 result_sym = self.read_return(found_state, function.return_type, return_slot)
                 for clause in ensures:
                     condition = self.condition_of(
-                        self.eval_binary_expr(clause.expr, env, result_sym, function.name),
+                        self.eval_binary_expr(clause.expr, env, result_sym, function.name, found_state),
                         function.name,
                     )
                     if found_state.solver.satisfiable(extra_constraints=[claripy.Not(condition)]):

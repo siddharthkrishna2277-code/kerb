@@ -227,6 +227,38 @@ def test_confirm_binary_passes_correct_handwritten(tmp_path):
     assert binary.is_file()
 
 
+def test_confirm_binary_path_safe_matches_requires_and_rejects_same_len_alias(tmp_path):
+    good_program = generated_program(
+        source=(
+            "fn f(root str, target str) bool\n"
+            "    requires path_safe(root, target)\n"
+            "    ensures result == true\n"
+            "{ return path_safe(root, target) }\n"
+            "fn main() int { return 0 }\n"
+        ),
+        filename="ps_good.kerb",
+    )
+    good_bin = compile_generated(tmp_path, good_program, stem="ps_good")
+    confirm_binary(good_bin, good_program)
+    assert good_bin.is_file()
+
+    bad_program = parse(
+        "fn f(root str, a str, b str) bool\n"
+        "    requires path_safe(root, a)\n"
+        "    requires str_len(a) == str_len(b)\n"
+        "    ensures result == true\n"
+        "{ return path_safe(root, b) }\n"
+        "fn main() int { return 0 }\n",
+        filename="ps_bad.kerb",
+    )
+    typecheck(bad_program)
+    bad_bin = compile_generated(tmp_path, bad_program, stem="ps_bad")
+    with pytest.raises(BinaryVerificationError) as excinfo:
+        confirm_binary(bad_bin, bad_program)
+    assert "ensures violated" in str(excinfo.value)
+    assert not bad_bin.exists()
+
+
 # Phase 6: end-to-end AI model & agent tool integration
 
 
@@ -367,3 +399,159 @@ def test_tiny_mlp_build_peak_rss_under_2gb(tmp_path):
     assert match is not None, result.stderr
     peak_kb = int(match.group(1))
     assert peak_kb < 2 * 1024 * 1024, f"peak RSS {peak_kb} KiB exceeds 2.0 GB"
+
+
+# v1.1: sandboxed agent, --json diagnostics, --freeze-contracts
+
+
+def test_sandboxed_agent_builds_and_runs(tmp_path):
+    binary = tmp_path / "sandboxed_agent"
+    result = run_kerbc("build", "examples/sandboxed_agent.kerb", "-o", str(binary))
+    assert result.returncode == 0, result.stderr
+    assert binary.is_file()
+    _assert_only_standard_libraries(binary)
+
+    (tmp_path / "workspace").mkdir()
+    run = subprocess.run(
+        [str(binary)], cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert run.returncode == 0, run.stderr
+    assert "sandbox ok" in run.stdout
+    assert (tmp_path / "workspace" / "out.txt").read_text(encoding="utf-8") == "sandboxed hello"
+
+
+def test_unguarded_sandbox_call_build_fails_no_binary_no_c(tmp_path):
+    source = tmp_path / "unguarded.kerb"
+    source.write_text(
+        "fn write_in_sandbox(root str, target str, content str) ToolResult<bool>\n"
+        "    requires path_safe(root, target)\n"
+        "    requires str_len(root) > 0\n"
+        "    requires str_len(target) > 0\n"
+        "{ return fs_write(target, content) }\n"
+        "fn main() int { match write_in_sandbox(\"ws\", \"ws/out.txt\", \"x\") { ok(s) => { return 0 } err(m) => { return 1 } } }\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "unguarded_bin"
+    result = run_kerbc("build", str(source), "-o", str(output))
+    assert result.returncode == 1
+    assert "path_safe" in result.stderr
+    assert not output.exists()
+    assert [p for p in tmp_path.iterdir() if p.suffix == ".c"] == []
+
+
+def test_kerbc_check_json_verified_and_failed():
+    import json
+
+    ok = run_kerbc("check", "--json", "examples/linear_layer.kerb")
+    assert ok.returncode == 0, ok.stderr
+    payload = json.loads(ok.stdout)
+    assert payload["status"] == "verified"
+    assert payload["stage"] == 3
+    assert payload["file"] == "examples/linear_layer.kerb"
+    assert payload["binary_path"] is None
+    assert payload["error"] is None
+    assert ok.stdout.count("\n") == 1
+
+    bad = run_kerbc("check", "--json", "examples/broken_shape.kerb")
+    assert bad.returncode == 1
+    payload = json.loads(bad.stdout)
+    assert payload["status"] == "failed"
+    assert payload["stage"] == 3
+    assert payload["line"] == 13
+    assert payload["function"] == "broken_linear"
+    assert payload["violated_contract"] == "matmul requires a.cols == b.rows"
+    assert payload["counter_example"]["x.cols"] != payload["counter_example"]["out_dim"]
+    assert payload["binary_path"] is None
+    assert "[VERIFY FAILED]" in payload["error"]
+    assert bad.stderr == ""
+
+
+def test_kerbc_build_json_pass_and_fail(tmp_path):
+    import json
+
+    output = tmp_path / "json_safe"
+    ok = run_kerbc("build", "--json", "examples/safe_file_tool.kerb", "-o", str(output))
+    assert ok.returncode == 0, ok.stderr
+    payload = json.loads(ok.stdout)
+    assert payload["status"] == "verified"
+    assert payload["stage"] == 6
+    assert payload["binary_path"] == str(output)
+    assert output.is_file()
+
+    bad_output = tmp_path / "json_broken"
+    bad = run_kerbc("build", "--json", "examples/broken_shape.kerb", "-o", str(bad_output))
+    assert bad.returncode == 1
+    payload = json.loads(bad.stdout)
+    assert payload["status"] == "failed"
+    assert payload["stage"] == 3
+    assert payload["binary_path"] is None
+    assert not bad_output.exists()
+
+
+def test_freeze_contracts_identical_passes():
+    result = run_kerbc(
+        "check", "--freeze-contracts", "examples/safe_file_tool.kerb",
+        "examples/safe_file_tool.kerb",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "[VERIFIED]" in result.stdout
+
+
+def test_freeze_contracts_removed_clause_rejected(tmp_path):
+    weakened = tmp_path / "weakened.kerb"
+    weakened.write_text(
+        "fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>\n"
+        "    requires max_bytes > 0\n"
+        "{\n    return fs_write(path, code)\n}\n"
+        "fn main() int { return 0 }\n",
+        encoding="utf-8",
+    )
+    result = run_kerbc(
+        "check", "--freeze-contracts", "examples/safe_file_tool.kerb", str(weakened)
+    )
+    assert result.returncode == 1
+    assert "contract freeze violation" in result.stderr
+    assert "write_generated_code" in result.stderr
+    assert "[VERIFIED]" not in result.stdout
+
+
+def test_freeze_contracts_modified_ensures_rejected(tmp_path):
+    ref = tmp_path / "ref.kerb"
+    ref.write_text(
+        "fn g(x int) int requires x > 0 ensures result > 0 { return x }\n",
+        encoding="utf-8",
+    )
+    changed = tmp_path / "changed.kerb"
+    changed.write_text(
+        "fn g(x int) int requires x > 0 ensures result >= 0 { return x }\n",
+        encoding="utf-8",
+    )
+    result = run_kerbc("check", "--freeze-contracts", str(ref), str(changed))
+    assert result.returncode == 1
+    assert "contract freeze violation" in result.stderr
+    assert "ensures" in result.stderr
+
+
+def test_freeze_contracts_build_json_rejection_leaves_no_binary(tmp_path):
+    import json
+
+    ref = ROOT / "examples" / "safe_file_tool.kerb"
+    weakened = tmp_path / "weakened.kerb"
+    weakened.write_text(
+        "fn write_generated_code(path str, code str, max_bytes int) ToolResult<bool>\n"
+        "    requires max_bytes > 0\n"
+        "{\n    return fs_write(path, code)\n}\n"
+        "fn main() int { return 0 }\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "frozen_bin"
+    result = run_kerbc(
+        "build", "--json", "--freeze-contracts", str(ref), str(weakened), "-o", str(output)
+    )
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "failed"
+    assert payload["stage"] == 1
+    assert payload["function"] == "write_generated_code"
+    assert "requires" in payload["violated_contract"]
+    assert not output.exists()

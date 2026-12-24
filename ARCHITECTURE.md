@@ -165,6 +165,7 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
   * **Weights:** `kerb_weights_open` (`mmap` read-only), `kerb_weights_slice_f32`, `kerb_weights_dequant_q4`.
   * **Tensor Compute (AVX2/FMA):** `kerb_matmul_f32`, `kerb_tensor_add_f32`, `kerb_relu_f32`, `kerb_softmax_f32`, `kerb_tensor_print_f32`.
   * **AI Tool I/O:** `kerb_fs_read`, `kerb_fs_write`, `kerb_exec_cmd`, `kerb_print`.
+  * **Sandbox Predicates:** `kerb_path_safe`, `kerb_cmd_allowed` — pure, contract-usable predicates (Section 6.2 of `SPEC.md`); Stage 3 models them as uninterpreted functions, Stage 6 hooks them as their definitions.
 * **Memory Model:** Tensors and mapped weights are referenced by small handle structs (`KerbTensor { int64_t id; int64_t rows; int64_t cols; }`, `KerbWeights { int64_t id; int64_t size; }`) whose ids index a fixed-capacity arena table inside `kerb_kernels.c` (64 weights and 1024 tensors in v1.0). Generated Kerb C code manipulates handles and dimensions, never raw kernel pointers, and Z3 guarantees every dimension and byte offset is valid before any kernel is called. In Stage 6 the same kernel entry points serve as `angr` hooks. **Arena exhaustion is an explicit v1.0 assumption:** entries are never freed during a process's lifetime, so a program that creates more tensors/weights than the arena capacities holds receives an invalid handle (`id == -1`; open-style kernels instead return an `err` result) and downstream kernels return invalid handles without crashing — programs must stay within capacity.
 
 ---
@@ -174,9 +175,11 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v1.0 language specification
-├── ROADMAP.md                # Implementation roadmap
-├── kerbc.py                 # CLI driver: `kerbc build|check|run <file.kerb>`
+├── SPEC.md                   # Formal v1.1 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0/v1.1.0 completed)
+├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
+├── SKILL.md                  # Coding-agent guide (contracts, --json, --freeze-contracts)
+├── kerbc.py                 # CLI driver: `kerbc build|check|run [--json] [--freeze-contracts <ref.kerb>]`, `--version`
 ├── src/
 │   ├── __init__.py
 │   ├── ast_nodes.py          # Immutable AST dataclasses
@@ -195,7 +198,8 @@ kerb/
 │   ├── broken_shape.kerb      # Intentional shape bug caught by Z3
 │   ├── safe_file_tool.kerb    # Verified AI coding-agent file writer
 │   ├── tiny_mlp.kerb          # End-to-end 2-layer MLP over dummy_weights.bin
-│   └── agent_patch_tool.kerb  # End-to-end verified coding-agent patch tool
+│   ├── agent_patch_tool.kerb  # End-to-end verified coding-agent patch tool
+│   └── sandboxed_agent.kerb   # Verified sandbox writer + allowlisted command runner (v1.1)
 └── tests/
     ├── test_lexer_parser.py
     ├── test_typecheck.py
@@ -208,12 +212,12 @@ kerb/
 
 ## 6. Trusted Computing Base (TCB) & Roadmap to Self-Hosting
 
-Kerb is transparent about what is machine-checked versus what is trusted in v1.0:
+Kerb is transparent about what is machine-checked versus what is trusted in v1.1:
 
 * **Machine-Checked:**
   * All function contracts, tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, Stage 3).
   * All compiled Kerb functions' real x86-64 machine code against the same contracts, with no reachable crash/invalid path (`angr`, Stage 6).
-* **Trusted / Manually Audited in v1.0:**
+* **Trusted / Manually Audited in v1.1:**
   1. `kerbc` (thin Python bootstrap compiler, strictly capped under ~1,200 LOC).
   2. `kerb_kernels.c` (fixed ~500 LOC of C99/AVX2 math and POSIX syscalls) — trusted in Stage 6 by hooking its calls as contracts. Its fixed-capacity arenas (64 weights / 1024 tensors, never freed during a process) are part of this trusted assumption: exceeding capacity yields invalid handles/`err` results rather than proof violations, and generated programs are assumed to stay within capacity.
   3. Z3 solver, the system C compiler/linker (`gcc`/`clang`), and `angr`'s symbolic execution engine.

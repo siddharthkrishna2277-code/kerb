@@ -337,3 +337,109 @@ def test_kerbc_check_type_error_and_missing_file_fail_cleanly(tmp_path):
     result = run_kerbc("check", str(tmp_path / "missing.kerb"))
     assert result.returncode == 1
     assert "Traceback" not in result.stderr
+
+
+# Sandbox predicates (v1.1): uninterpreted in Z3, discharged by guard/requires
+
+
+SANDBOX_WRITER = (
+    "fn write_in_sandbox(root str, target str, content str) ToolResult<bool>\n"
+    "    requires path_safe(root, target)\n"
+    "    requires str_len(root) > 0\n"
+    "    requires str_len(target) > 0\n"
+    "{ return fs_write(target, content) }\n"
+)
+
+SANDBOX_RUNNER = (
+    "fn run_allowed(prefix str, cmd str) ToolResult<str>\n"
+    "    requires cmd_allowed(prefix, cmd)\n"
+    "    requires str_len(prefix) > 0\n"
+    "    requires str_len(cmd) > 0\n"
+    "{ return exec_cmd(cmd) }\n"
+)
+
+
+def test_guarded_path_safe_call_passes():
+    check(
+        SANDBOX_WRITER
+        + "fn f(root str, target str) int\n"
+        "    requires str_len(root) > 0\n"
+        "    requires str_len(target) > 0\n"
+        "{ if path_safe(root, target) { match write_in_sandbox(root, target, \"x\") { ok(s) => { return 0 } err(m) => { return 1 } } } else { return 1 } }"
+    )
+
+
+def test_unguarded_path_safe_call_fails_at_stage3():
+    error = check_error(
+        SANDBOX_WRITER
+        + "fn bad(root str, target str, content str) ToolResult<bool> { return write_in_sandbox(root, target, content) }",
+        "write_in_sandbox requires path_safe(root, target)",
+    )
+    assert error.function == "bad"
+
+
+def test_guarded_cmd_allowed_call_passes():
+    check(
+        SANDBOX_RUNNER
+        + "fn f(prefix str, cmd str) int\n"
+        "    requires str_len(prefix) > 0\n"
+        "    requires str_len(cmd) > 0\n"
+        "{ if cmd_allowed(prefix, cmd) { match run_allowed(prefix, cmd) { ok(o) => { return 0 } err(m) => { return 1 } } } else { return 1 } }"
+    )
+
+
+def test_unguarded_cmd_allowed_call_fails_at_stage3():
+    error = check_error(
+        SANDBOX_RUNNER
+        + "fn bad(prefix str, cmd str) ToolResult<str> { return run_allowed(prefix, cmd) }",
+        "run_allowed requires cmd_allowed(prefix, cmd)",
+    )
+    assert error.function == "bad"
+
+
+def test_guard_on_safe_literal_does_not_discharge_bad_literal_same_length():
+    # "safe.txt" and "../a.txt" are both length 8 but distinct strings:
+    # guarding one must not prove the other (predicate aliasing regression).
+    error = check_error(
+        SANDBOX_WRITER
+        + "fn f(root str) int\n"
+        "    requires str_len(root) > 0\n"
+        "{ if path_safe(root, \"safe.txt\") { match write_in_sandbox(root, \"../a.txt\", \"x\") { ok(s) => { return 0 } err(m) => { return 1 } } } else { return 1 } }",
+        "write_in_sandbox requires path_safe(root, target)",
+    )
+    assert error.function == "f"
+
+
+def test_guard_on_one_param_does_not_discharge_other_param_same_length():
+    error = check_error(
+        SANDBOX_WRITER
+        + "fn f(root str, a str, b str) int\n"
+        "    requires str_len(root) > 0\n"
+        "    requires str_len(a) > 0\n"
+        "    requires str_len(b) > 0\n"
+        "    requires str_len(a) == str_len(b)\n"
+        "{ if path_safe(root, a) { match write_in_sandbox(root, b, \"x\") { ok(s) => { return 0 } err(m) => { return 1 } } } else { return 1 } }",
+        "write_in_sandbox requires path_safe(root, target)",
+    )
+    assert error.function == "f"
+
+
+def test_let_alias_discharges_path_safe_guard():
+    check(
+        SANDBOX_WRITER
+        + "fn f(root str, a str) int\n"
+        "    requires str_len(root) > 0\n"
+        "    requires str_len(a) > 0\n"
+        "{ if path_safe(root, a) { let alias = a\n match write_in_sandbox(root, alias, \"x\") { ok(s) => { return 0 } err(m) => { return 1 } } } else { return 1 } }"
+    )
+
+
+def test_path_safe_in_requires_passes_through():
+    check(
+        SANDBOX_WRITER
+        + "fn f(root str, target str, content str) ToolResult<bool>\n"
+        "    requires path_safe(root, target)\n"
+        "    requires str_len(root) > 0\n"
+        "    requires str_len(target) > 0\n"
+        "{ return write_in_sandbox(root, target, content) }"
+    )

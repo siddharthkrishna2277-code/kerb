@@ -98,6 +98,7 @@ class SymFloat:
 @dataclass(frozen=True)
 class SymStr:
     length: z3.ArithRef
+    sym_id: z3.ArithRef
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,19 @@ class Verifier:
         self.check_obligations = True
         self.result_sym: Sym | None = None
         self.current_function = ""
+        self.literal_ids: dict[str, z3.ArithRef] = {}
+        self.str_id_counter = 0
+        self.path_safe_fn = z3.Function("path_safe", z3.IntSort(), z3.IntSort(), z3.BoolSort())
+        self.cmd_allowed_fn = z3.Function("cmd_allowed", z3.IntSort(), z3.IntSort(), z3.BoolSort())
+
+    def fresh_str_id(self, prefix: str) -> z3.ArithRef:
+        self.str_id_counter += 1
+        return z3.Int(f"strid:{prefix}#{self.str_id_counter}")
+
+    def literal_str_id(self, value: str) -> z3.ArithRef:
+        if value not in self.literal_ids:
+            self.literal_ids[value] = z3.IntVal(1000000 + len(self.literal_ids))
+        return self.literal_ids[value]
 
     # Counter-example display names
 
@@ -223,7 +237,7 @@ class Verifier:
                 self.solver.add(length >= 0)
                 if register:
                     self.register_display(length, f"{prefix}.length")
-                return SymStr(length)
+                return SymStr(length, self.fresh_str_id(prefix))
         if isinstance(type_, WeightsType):
             size = self.fresh_int(f"{prefix}.size")
             self.solver.add(size >= 0)
@@ -244,7 +258,7 @@ class Verifier:
             self.solver.add(err_length >= 0)
             if register:
                 self.register_display(err_length, f"{prefix}.err.length")
-            return SymToolResult(ok, SymStr(err_length))
+            return SymToolResult(ok, SymStr(err_length, self.fresh_str_id(f"{prefix}.err")))
         raise AssertionError(f"unknown type {type_!r}")
 
     def next_fresh_sym(self, type_: Type, callee: str) -> Sym:
@@ -291,6 +305,8 @@ class Verifier:
         self.fresh_counter = 0
         self.check_obligations = True
         self.result_sym = None
+        self.literal_ids = {}
+        self.str_id_counter = 0
 
         param_syms = self.make_param_syms(function)
         self.env[0].update(param_syms)
@@ -324,7 +340,7 @@ class Verifier:
                 length = self.fresh_int(f"{param.name}.length")
                 self.solver.add(length >= 0)
                 self.register_display(length, f"{param.name}.length")
-                syms[param.name] = SymStr(length)
+                syms[param.name] = SymStr(length, self.fresh_str_id(param.name))
             elif isinstance(type_, WeightsType):
                 size = self.fresh_int(f"{param.name}.size")
                 self.solver.add(size >= 0)
@@ -498,7 +514,7 @@ class Verifier:
         if isinstance(expr, BoolLit):
             return SymBool(z3.BoolVal(expr.value))
         if isinstance(expr, StrLit):
-            return SymStr(z3.IntVal(len(expr.value)))
+            return SymStr(z3.IntVal(len(expr.value)), self.literal_str_id(expr.value))
         if isinstance(expr, Ident):
             if expr.name == "result":
                 assert self.result_sym is not None
@@ -609,11 +625,18 @@ class Verifier:
         return sym.value
 
     def eval_equality(self, left: Sym, right: Sym, op: str):
+        if isinstance(left, SymStr) and isinstance(right, SymStr):
+            equal = z3.And(left.length == right.length, left.sym_id == right.sym_id)
+            return equal if op == "==" else z3.Not(equal)
         lv = left.length if isinstance(left, SymStr) else left.value
         rv = right.length if isinstance(right, SymStr) else right.value
         return lv == rv if op == "==" else lv != rv
 
     def eval_call(self, expr: CallExpr) -> Sym:
+        if expr.name in ("path_safe", "cmd_allowed"):
+            args = [self.eval_expr(arg) for arg in expr.args]
+            fn = self.path_safe_fn if expr.name == "path_safe" else self.cmd_allowed_fn
+            return SymBool(fn(args[0].sym_id, args[1].sym_id))
         if expr.name == "str_len":
             arg = self.eval_expr(expr.args[0])
             assert isinstance(arg, SymStr)

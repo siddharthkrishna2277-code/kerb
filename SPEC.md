@@ -1,8 +1,8 @@
-# Kerb (`.kerb`) — v1.0 Language Specification
+# Kerb (`.kerb`) — v1.1 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Kerb v1.0**.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in AI/tool primitives for **Kerb v1.1**.
 
 Kerb compiles through a fixed gate stack: **Python 3** frontend (`lexer.py`/`parser.py`/`ast_nodes.py`) → static type/shape checker (`typecheck.py`) → source-level Z3 proof of all contracts (`verifier.py` + `z3-solver`, before any C exists) → clean C99 code generation (`codegen_c.py`) → native build with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → `angr` confirmation of the actual x86-64 ELF (`verify_binary.py`). No binary survives a failed gate at any stage.
 
@@ -136,7 +136,7 @@ Kerb v1.0 has **no implicit type conversions** and **no `null` / `nil`**.
 * A function may have zero or more `requires` clauses (logically conjoined with `&&`).
 * A function may have zero or more `ensures` clauses (logically conjoined with `&&`).
 * Inside `ensures`, the reserved identifier `result` refers to the function's return value.
-* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `.rows`, `.cols`, `.size`) are permitted inside `requires` and `ensures`.
+* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `path_safe`, `cmd_allowed`, `.rows`, `.cols`, `.size`) are permitted inside `requires` and `ensures`.
 
 ### 5.2 Modular Verification Obligations
 
@@ -161,9 +161,27 @@ The build has three fail-closed gates; no binary survives a failure at any of th
 
 **Gate 3 — Machine-code confirmation (Stage 6, `verify_binary.py` + `angr`):** Immediately after compilation, `angr` loads the actual x86-64 ELF and symbolically executes each compiled Kerb function's real instructions, with `kerb_kernels.c` calls hooked as contracts (so execution never stalls on AVX2 loops) and inputs constrained by each function's `requires`. If the machine code violates an `ensures`, reaches a crash/invalid path, or cannot be fully confirmed within budget, `kerbc` **deletes the binary and aborts the build** with the failing function/path. Only a binary that passes all three gates is delivered. Two implementation rules make Stage 6 possible: Stage 4 marks every generated Kerb function (except C `main`) with `__attribute__((noinline, used))` so `-O3` inlining/`.constprop`/`.isra` clones cannot break symbol lookup; and Stage 6 sets up entry states per the System V AMD64 ABI — MEMORY-class structs over 16 bytes (`KerbTensor`, `KerbToolResult_T`) are passed by stack contents and returned via a hidden `sret` pointer, while symbolic `KerbStr` data pointers are backed by concrete zeroed scratch memory so string arguments never fault on unconstrained pointers.
 
+### 5.4 CLI Diagnostics (`--json`, `--freeze-contracts`)
+
+`kerbc check` and `kerbc build` accept `--json`, which emits exactly one
+JSON object to stdout on both success and failure with fields `status`
+(`"verified"`/`"failed"`), `stage` (1–6, the failing stage or the last
+completed stage), `file`, `line`, `function`, `violated_contract`,
+`counter_example` (Z3 model values, or `null`), `binary_path` (output path
+on successful build, else `null`), and `error` (human-readable message or
+`null`). Exit codes are unchanged (`0` verified, `1` any failure).
+
+Both commands also accept `--freeze-contracts <ref.kerb>`: the reference
+file and the target file are parsed, and every function's `requires` and
+`ensures` clauses are compared by normalized AST equality (spans ignored).
+If any reference function is missing or had a contract clause removed,
+weakened, or modified, the command aborts with exit code `1` **before**
+typechecking, verification, code generation, or build (Stage 1 in `--json`
+output). `--freeze-contracts` composes with `--json`.
+
 ---
 
-## 6. Standard Built-in Primitives (v1.0)
+## 6. Standard Built-in Primitives (v1.1)
 
 All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Kerb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
 
@@ -231,7 +249,45 @@ fn exec_cmd(cmd str) ToolResult<str>
 
 fn print(msg str) int
     ensures result == 0
+
+// Pure sandbox predicate (usable in requires/ensures and if conditions):
+// true only if both paths are non-empty and NUL-free, target has no ".."
+// segments, and target is a safe relative path or starts with root on a
+// '/' boundary. Modeled in Stage 3 as an uninterpreted pure predicate.
+fn path_safe(root str, target str) bool
+
+// Pure sandbox predicate: true only if cmd starts with prefix and
+// contains no shell metacharacters (';', '|', backtick, "$(", "&&",
+// newline). Modeled in Stage 3 as an uninterpreted pure predicate.
+fn cmd_allowed(prefix str, cmd str) bool
 ```
+
+**Purity:** `path_safe` and `cmd_allowed` are pure predicates: they have no
+I/O, no allocation, and no side effects, and are permitted inside
+`requires`/`ensures` (Section 5.1) and in ordinary `if` conditions.
+
+**Z3 symbolic semantics (Stage 3):** strings are modelled by length only
+(`SymStr`), so both predicates are **uninterpreted pure functions**:
+`path_safe(root_sym, target_sym) -> Bool` and
+`cmd_allowed(prefix_sym, cmd_sym) -> Bool` over the abstract string values,
+with a fresh `Bool` for each distinct argument pair and no axioms relating
+them to the lengths. A sandboxed call such as
+`fs_write(target, ...)` under a callee clause `requires path_safe(root,
+target)` therefore proves only if the caller either (a) carries
+`path_safe(root, target)` in its own `requires`, or (b) guards the call
+with `if path_safe(root, target) { ... }` so the branch path condition
+asserts the same predicate. Unguarded calls fail at Stage 3.
+
+**C99 runtime rules (Stage 4/5):** `kerb_path_safe` returns `true` only if
+`root.len > 0`, `target.len > 0`, neither contains a NUL byte, `target`
+contains no `..` path segment (a `/`-separated component equal to `..`),
+and `target` is either a safe relative path (not starting with `/`, hence
+resolved under `root` when joined) or starts with `root` ending on a `/`
+directory boundary. `kerb_cmd_allowed` returns `true` only if
+`prefix.len > 0`, `cmd.len >= prefix.len`, `cmd` starts with `prefix`, and
+`cmd` contains none of `;`, `|`, `` ` ``, `$(`, `&&`, or a newline.
+Stage 6 hooks both kernels as their contracts (`ensures` are definitional:
+the predicates are the contracts).
 
 ---
 
@@ -326,13 +382,73 @@ Binary deleted. Build aborted. No binary emitted.
 
 `kerbc build` then exits with status code `1`; the `-o` output path does not exist afterwards.
 
+### 7.5 Verified Sandbox Agent (`examples/sandboxed_agent.kerb`, v1.1)
+
+```go
+fn write_in_sandbox(root str, target str, content str) ToolResult<bool>
+    requires path_safe(root, target)
+    requires str_len(root) > 0
+    requires str_len(target) > 0
+{
+    return fs_write(target, content)
+}
+
+fn run_allowed(prefix str, cmd str) ToolResult<str>
+    requires cmd_allowed(prefix, cmd)
+    requires str_len(prefix) > 0
+    requires str_len(cmd) > 0
+{
+    return exec_cmd(cmd)
+}
+
+fn main() int {
+    let root = "workspace"
+    let target = "workspace/out.txt"
+    if path_safe(root, target) {
+        let written = write_in_sandbox(root, target, "sandboxed hello")
+        match written {
+            ok(saved) => {
+                if cmd_allowed("printf ", "printf 'sandbox ok'") {
+                    let ran = run_allowed("printf ", "printf 'sandbox ok'")
+                    match ran {
+                        ok(out) => {
+                            print(out)
+                            return 0
+                        }
+                        err(msg) => {
+                            print(msg)
+                            return 2
+                        }
+                    }
+                } else {
+                    print("command not allowed")
+                    return 4
+                }
+            }
+            err(msg) => {
+                print(msg)
+                return 3
+            }
+        }
+    } else {
+        print("path not safe")
+        return 1
+    }
+}
+```
+
+Removing either guard (or the callee's `requires path_safe(...)` /
+`requires cmd_allowed(...)` clause) makes Stage 3 fail with a
+counter-example model of the uninterpreted predicate; no C or binary is
+emitted.
+
 ---
 
-## 8. Explicitly Deferred Features (Post-v1.0)
+## 8. Explicitly Deferred Features (Post-v1.1)
 
-To keep v1.0 auditable and fast to build on 12 GB RAM, the following are deferred to v1.1+:
+To keep v1.1 auditable and fast to build on 12 GB RAM, the following are deferred beyond v1.1:
 
-* `for` / `while` loops with explicit `invariant` blocks (v1.1)
-* User-defined `struct` types and generic functions (v1.2)
-* 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.3)
+* `for` / `while` loops with explicit `invariant` blocks (v1.2)
+* User-defined `struct` types and verified fixed-size slices (v1.3)
+* 3D/4D batched tensors (`[B, H, T, D]`) and multi-threaded OpenMP kernels (v1.4)
 * Self-hosted `kerbc` compiler written in Kerb (v2.0)

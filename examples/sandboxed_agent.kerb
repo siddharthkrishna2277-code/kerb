@@ -1,0 +1,50 @@
+fn write_in_sandbox(root str, target str, content str) ToolResult<bool>
+    requires path_safe(root, target)
+    requires str_len(root) > 0
+    requires str_len(target) > 0
+{
+    return fs_write(target, content)
+}
+
+fn run_allowed(prefix str, cmd str) ToolResult<str>
+    requires cmd_allowed(prefix, cmd)
+    requires str_len(prefix) > 0
+    requires str_len(cmd) > 0
+{
+    return exec_cmd(cmd)
+}
+
+fn main() int {
+    let root = "workspace"
+    let target = "workspace/out.txt"
+    if path_safe(root, target) {
+        let written = write_in_sandbox(root, target, "sandboxed hello")
+        match written {
+            ok(saved) => {
+                if cmd_allowed("printf ", "printf 'sandbox ok'") {
+                    let ran = run_allowed("printf ", "printf 'sandbox ok'")
+                    match ran {
+                        ok(out) => {
+                            print(out)
+                            return 0
+                        }
+                        err(msg) => {
+                            print(msg)
+                            return 2
+                        }
+                    }
+                } else {
+                    print("command not allowed")
+                    return 4
+                }
+            }
+            err(msg) => {
+                print(msg)
+                return 3
+            }
+        }
+    } else {
+        print("path not safe")
+        return 1
+    }
+}

@@ -38,6 +38,8 @@ BUILTIN_CALLS = {
     "fs_write": "kerb_fs_write",
     "exec_cmd": "kerb_exec_cmd",
     "print": "kerb_print",
+    "path_safe": "kerb_path_safe",
+    "cmd_allowed": "kerb_cmd_allowed",
 }
 
 HEADER_TOOL_RESULTS = {"KerbToolResultStr", "KerbToolResultBool", "KerbToolResultWeights"}

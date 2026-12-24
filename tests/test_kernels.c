@@ -199,10 +199,45 @@ static void test_tools(void) {
     CHECK(kerb_print(cstr("kernel print\n")) == 0);
 }
 
+static void test_sandbox_predicates(void) {
+    char with_nul[] = {'a', '\0', 'b'};
+    KerbStr nul_path;
+    nul_path.data = with_nul;
+    nul_path.len = 3;
+
+    CHECK(kerb_path_safe(cstr("workspace"), cstr("workspace/out.txt")));
+    CHECK(kerb_path_safe(cstr("workspace"), cstr("file.txt")));
+    CHECK(kerb_path_safe(cstr("/srv/ws"), cstr("/srv/ws/out.txt")));
+    CHECK(kerb_path_safe(cstr("/srv/ws/"), cstr("/srv/ws/out.txt")));
+    CHECK(kerb_path_safe(cstr("/"), cstr("/etc/hosts")));
+    CHECK(!kerb_path_safe(cstr("workspace"), cstr("../escape.txt")));
+    CHECK(!kerb_path_safe(cstr("workspace"), cstr("a/../../escape.txt")));
+    CHECK(!kerb_path_safe(cstr("workspace"), cstr("..")));
+    CHECK(!kerb_path_safe(cstr(""), cstr("file.txt")));
+    CHECK(!kerb_path_safe(cstr("workspace"), cstr("")));
+    CHECK(!kerb_path_safe(cstr("/srv/ws"), cstr("/srv/ws2/out.txt")));
+    CHECK(!kerb_path_safe(cstr("/srv/ws"), cstr("/etc/passwd")));
+    CHECK(!kerb_path_safe(cstr("workspace"), nul_path));
+    CHECK(!kerb_path_safe(nul_path, cstr("file.txt")));
+
+    CHECK(kerb_cmd_allowed(cstr("printf "), cstr("printf 'hi'")));
+    CHECK(kerb_cmd_allowed(cstr("ls"), cstr("ls -la")));
+    CHECK(!kerb_cmd_allowed(cstr(""), cstr("ls")));
+    CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("echo hi")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls; rm -rf /")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls && id")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls || id")));
+    CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("ls | cat")));
+    CHECK(!kerb_cmd_allowed(cstr("echo "), cstr("echo `id`")));
+    CHECK(!kerb_cmd_allowed(cstr("echo "), cstr("echo $(id)")));
+    CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf x\nid")));
+}
+
 int main(void) {
     test_weights();
     test_tensor_math();
     test_tools();
+    test_sandbox_predicates();
     if (failures != 0) {
         fprintf(stderr, "test_kernels: %d failure(s)\n", failures);
         return 1;

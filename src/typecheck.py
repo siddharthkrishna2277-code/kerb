@@ -207,6 +207,24 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             [("ensures", "result >= 0")],
         ),
         _builtin(
+            "path_safe",
+            [
+                _param("root", _scalar("str", "path_safe"), "path_safe"),
+                _param("target", _scalar("str", "path_safe"), "path_safe"),
+            ],
+            _scalar("bool", "path_safe"),
+            [],
+        ),
+        _builtin(
+            "cmd_allowed",
+            [
+                _param("prefix", _scalar("str", "cmd_allowed"), "cmd_allowed"),
+                _param("cmd", _scalar("str", "cmd_allowed"), "cmd_allowed"),
+            ],
+            _scalar("bool", "cmd_allowed"),
+            [],
+        ),
+        _builtin(
             "fs_read",
             [_param("path", _scalar("str", "fs_read"), "fs_read")],
             _tool(_scalar("str", "fs_read"), "fs_read"),
@@ -409,11 +427,11 @@ class TypeChecker:
 
     def check_purity(self, expr: Expr, kind: str):
         if isinstance(expr, CallExpr):
-            if expr.name != "str_len":
+            if expr.name not in ("str_len", "path_safe", "cmd_allowed"):
                 self.fail(
                     expr.span,
-                    f"impure call '{expr.name}' in '{kind}' contract: only pure expressions "
-                    "and str_len are permitted in contracts",
+                    f"impure call '{expr.name}' in '{kind}' contract: only pure expressions, "
+                    "str_len, path_safe, and cmd_allowed are permitted in contracts",
                 )
             for arg in expr.args:
                 self.check_purity(arg, kind)

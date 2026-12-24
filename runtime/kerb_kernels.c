@@ -531,6 +531,68 @@ KerbToolResultStr kerb_exec_cmd(KerbStr cmd) {
     return result;
 }
 
+static int kerb_has_dotdot_segment(KerbStr text) {
+    int64_t i = 0;
+    while (i < text.len) {
+        int64_t j = i;
+        while (j < text.len && text.data[j] != '/') {
+            j++;
+        }
+        if (j - i == 2 && text.data[i] == '.' && text.data[i + 1] == '.') {
+            return 1;
+        }
+        i = j + 1;
+    }
+    return 0;
+}
+
+bool kerb_path_safe(KerbStr root, KerbStr target) {
+    if (root.data == NULL || target.data == NULL || root.len <= 0 || target.len <= 0) {
+        return false;
+    }
+    if (memchr(root.data, '\0', (size_t)root.len) != NULL ||
+        memchr(target.data, '\0', (size_t)target.len) != NULL) {
+        return false;
+    }
+    if (kerb_has_dotdot_segment(target)) {
+        return false;
+    }
+    if (target.data[0] != '/') {
+        return true;
+    }
+    if (target.len < root.len || memcmp(target.data, root.data, (size_t)root.len) != 0) {
+        return false;
+    }
+    if (root.data[root.len - 1] == '/') {
+        return true;
+    }
+    return target.len > root.len && target.data[root.len] == '/';
+}
+
+bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd) {
+    int64_t i;
+    if (prefix.data == NULL || cmd.data == NULL || prefix.len <= 0 ||
+        cmd.len < prefix.len) {
+        return false;
+    }
+    if (memcmp(cmd.data, prefix.data, (size_t)prefix.len) != 0) {
+        return false;
+    }
+    for (i = 0; i < cmd.len; i++) {
+        char ch = cmd.data[i];
+        if (ch == ';' || ch == '|' || ch == '`' || ch == '\n') {
+            return false;
+        }
+        if (ch == '&' && i + 1 < cmd.len && cmd.data[i + 1] == '&') {
+            return false;
+        }
+        if (ch == '$' && i + 1 < cmd.len && cmd.data[i + 1] == '(') {
+            return false;
+        }
+    }
+    return true;
+}
+
 int64_t kerb_print(KerbStr msg) {
     if (msg.data != NULL && msg.len > 0) {
         (void)fwrite(msg.data, 1, (size_t)msg.len, stdout);
