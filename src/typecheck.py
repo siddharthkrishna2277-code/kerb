@@ -1,0 +1,639 @@
+from dataclasses import dataclass
+
+from .ast_nodes import (
+    BinaryOp,
+    BoolLit,
+    CallExpr,
+    ContractClause,
+    Expr,
+    ExprStmt,
+    FieldAccess,
+    FloatLit,
+    FunctionDecl,
+    Ident,
+    IfStmt,
+    IntLit,
+    LetStmt,
+    MatchStmt,
+    Param,
+    Program,
+    ReturnStmt,
+    ScalarType,
+    Span,
+    StrLit,
+    Stmt,
+    TensorType,
+    ToolResultType,
+    Type,
+    UnaryOp,
+    WeightsType,
+)
+from .lexer import tokenize
+from .parser import Parser
+
+
+class TypeCheckError(Exception):
+    def __init__(self, span: Span, message: str):
+        self.span = span
+        self.message = message
+        super().__init__(f"{span.file}:{span.line}:{span.col}: error: {message}")
+
+
+def format_type(type_: Type) -> str:
+    if isinstance(type_, ScalarType):
+        return type_.name
+    if isinstance(type_, WeightsType):
+        return "Weights"
+    if isinstance(type_, TensorType):
+        dims = ", ".join(
+            dim.name if isinstance(dim, Ident) else str(dim.value) for dim in type_.dims
+        )
+        return f"Tensor<{type_.dtype}, [{dims}]>"
+    if isinstance(type_, ToolResultType):
+        return f"ToolResult<{format_type(type_.inner)}>"
+    raise AssertionError(f"unknown type {type_!r}")
+
+
+def types_equal(left: Type, right: Type) -> bool:
+    # Tensor dimensions are symbolic compile-time expressions proven in
+    # Stage 3; Stage 2 equality covers dtype and rank only.
+    if isinstance(left, ScalarType) and isinstance(right, ScalarType):
+        return left.name == right.name
+    if isinstance(left, WeightsType) and isinstance(right, WeightsType):
+        return True
+    if isinstance(left, TensorType) and isinstance(right, TensorType):
+        return left.dtype == right.dtype and len(left.dims) == len(right.dims)
+    if isinstance(left, ToolResultType) and isinstance(right, ToolResultType):
+        return types_equal(left.inner, right.inner)
+    return False
+
+
+# Built-in registry (SPEC Section 6). Signatures and contract ASTs are exact;
+# bodies are empty because built-ins are implemented by the kernel runtime.
+
+def _builtin_span(name: str) -> Span:
+    return Span(f"<builtin:{name}>", 1, 1)
+
+
+def _scalar(name: str, builtin: str) -> ScalarType:
+    return ScalarType(name, _builtin_span(builtin))
+
+
+def _tensor(dtype: str, dims: tuple[str | int, ...], builtin: str) -> TensorType:
+    span = _builtin_span(builtin)
+    dim_nodes = tuple(
+        Ident(dim, span) if isinstance(dim, str) else IntLit(dim, span) for dim in dims
+    )
+    return TensorType(dtype, dim_nodes, span)
+
+
+def _weights(builtin: str) -> WeightsType:
+    return WeightsType(_builtin_span(builtin))
+
+
+def _tool(inner: Type, builtin: str) -> ToolResultType:
+    return ToolResultType(inner, _builtin_span(builtin))
+
+
+def _param(name: str, type_: Type, builtin: str) -> Param:
+    return Param(name, type_, _builtin_span(builtin))
+
+
+def _contract_expr(source: str, builtin: str) -> Expr:
+    parser = Parser(tokenize(source, f"<builtin:{builtin}>"))
+    expr = parser.parse_expr()
+    if not parser.check("EOF"):
+        raise AssertionError(f"extra tokens in built-in contract for {builtin}")
+    return expr
+
+
+def _builtin(name, params, return_type, contracts):
+    span = _builtin_span(name)
+    clauses = tuple(
+        ContractClause(kind, _contract_expr(source, name), span)
+        for kind, source in contracts
+    )
+    return FunctionDecl(name, tuple(params), return_type, clauses, (), span)
+
+
+def _build_builtins() -> dict[str, FunctionDecl]:
+    decls = [
+        _builtin(
+            "weights_open",
+            [_param("path", _scalar("str", "weights_open"), "weights_open")],
+            _tool(_weights("weights_open"), "weights_open"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "weights_slice_f32",
+            [
+                _param("w", _weights("weights_slice_f32"), "weights_slice_f32"),
+                _param("offset", _scalar("int", "weights_slice_f32"), "weights_slice_f32"),
+                _param("rows", _scalar("int", "weights_slice_f32"), "weights_slice_f32"),
+                _param("cols", _scalar("int", "weights_slice_f32"), "weights_slice_f32"),
+            ],
+            _tensor("f32", ("rows", "cols"), "weights_slice_f32"),
+            [
+                ("requires", "offset >= 0"),
+                ("requires", "rows > 0 && cols > 0"),
+                ("requires", "offset + (rows * cols * 4) <= w.size"),
+                ("ensures", "result.rows == rows && result.cols == cols"),
+            ],
+        ),
+        _builtin(
+            "weights_dequant_q4",
+            [
+                _param("w", _weights("weights_dequant_q4"), "weights_dequant_q4"),
+                _param("offset", _scalar("int", "weights_dequant_q4"), "weights_dequant_q4"),
+                _param("rows", _scalar("int", "weights_dequant_q4"), "weights_dequant_q4"),
+                _param("cols", _scalar("int", "weights_dequant_q4"), "weights_dequant_q4"),
+            ],
+            _tensor("f32", ("rows", "cols"), "weights_dequant_q4"),
+            [
+                ("requires", "offset >= 0"),
+                ("requires", "rows > 0 && cols > 0"),
+                ("requires", "(rows * cols) % 2 == 0"),
+                ("requires", "offset + ((rows * cols) / 2) <= w.size"),
+                ("ensures", "result.rows == rows && result.cols == cols"),
+            ],
+        ),
+        _builtin(
+            "matmul",
+            [
+                _param("a", _tensor("f32", ("M", "K"), "matmul"), "matmul"),
+                _param("b", _tensor("f32", ("K", "N"), "matmul"), "matmul"),
+            ],
+            _tensor("f32", ("M", "N"), "matmul"),
+            [
+                ("requires", "a.cols == b.rows"),
+                ("ensures", "result.rows == a.rows && result.cols == b.cols"),
+            ],
+        ),
+        _builtin(
+            "tensor_add",
+            [
+                _param("a", _tensor("f32", ("M", "N"), "tensor_add"), "tensor_add"),
+                _param("b", _tensor("f32", ("M", "N"), "tensor_add"), "tensor_add"),
+            ],
+            _tensor("f32", ("M", "N"), "tensor_add"),
+            [
+                ("requires", "a.rows == b.rows && a.cols == b.cols"),
+                ("ensures", "result.rows == a.rows && result.cols == a.cols"),
+            ],
+        ),
+        _builtin(
+            "relu",
+            [_param("x", _tensor("f32", ("M", "N"), "relu"), "relu")],
+            _tensor("f32", ("M", "N"), "relu"),
+            [("ensures", "result.rows == x.rows && result.cols == x.cols")],
+        ),
+        _builtin(
+            "softmax",
+            [_param("x", _tensor("f32", ("M", "N"), "softmax"), "softmax")],
+            _tensor("f32", ("M", "N"), "softmax"),
+            [("ensures", "result.rows == x.rows && result.cols == x.cols")],
+        ),
+        _builtin(
+            "str_len",
+            [_param("s", _scalar("str", "str_len"), "str_len")],
+            _scalar("int", "str_len"),
+            [("ensures", "result >= 0")],
+        ),
+        _builtin(
+            "fs_read",
+            [_param("path", _scalar("str", "fs_read"), "fs_read")],
+            _tool(_scalar("str", "fs_read"), "fs_read"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_write",
+            [
+                _param("path", _scalar("str", "fs_write"), "fs_write"),
+                _param("content", _scalar("str", "fs_write"), "fs_write"),
+            ],
+            _tool(_scalar("bool", "fs_write"), "fs_write"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "exec_cmd",
+            [_param("cmd", _scalar("str", "exec_cmd"), "exec_cmd"),],
+            _tool(_scalar("str", "exec_cmd"), "exec_cmd"),
+            [("requires", "str_len(cmd) > 0")],
+        ),
+        _builtin(
+            "print",
+            [_param("msg", _scalar("str", "print"), "print"),],
+            _scalar("int", "print"),
+            [("ensures", "result == 0")],
+        ),
+    ]
+    return {decl.name: decl for decl in decls}
+
+
+BUILTINS: dict[str, FunctionDecl] = _build_builtins()
+
+
+@dataclass
+class Binding:
+    name: str
+    type: Type
+    span: Span
+    pending_toolresult: bool
+
+
+class Scope:
+    def __init__(self, parent: "Scope | None" = None):
+        self.parent = parent
+        self.bindings: dict[str, Binding] = {}
+
+
+INT = ScalarType("int", Span("<typecheck>", 1, 1))
+FLOAT = ScalarType("f32", Span("<typecheck>", 1, 1))
+BOOL = ScalarType("bool", Span("<typecheck>", 1, 1))
+STR = ScalarType("str", Span("<typecheck>", 1, 1))
+
+
+def _is_scalar(type_: Type, name: str) -> bool:
+    return isinstance(type_, ScalarType) and type_.name == name
+
+
+class TypeChecker:
+    def __init__(self, program: Program):
+        self.program = program
+        self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
+        self.scopes: list[Scope] = []
+        self.symbolic_dims: set[str] = set()
+        self.return_type: Type | None = None
+        self.allow_result = False
+
+    def fail(self, span: Span, message: str):
+        raise TypeCheckError(span, message)
+
+    # Scope handling
+
+    def push_scope(self) -> Scope:
+        scope = Scope(self.scopes[-1] if self.scopes else None)
+        self.scopes.append(scope)
+        return scope
+
+    def pop_scope(self, check_pending: bool = True):
+        scope = self.scopes.pop()
+        if check_pending:
+            for binding in scope.bindings.values():
+                if binding.pending_toolresult:
+                    self.fail(
+                        binding.span,
+                        f"unhandled {format_type(binding.type)} value '{binding.name}': "
+                        "ToolResult must be explicitly unwrapped with match "
+                        "(or returned/passed onward as a ToolResult)",
+                    )
+        return scope
+
+    def lookup(self, name: str) -> Binding | None:
+        for scope in reversed(self.scopes):
+            if name in scope.bindings:
+                return scope.bindings[name]
+        return None
+
+    def define(self, name: str, type_: Type, span: Span) -> Binding:
+        scope = self.scopes[-1]
+        if name in scope.bindings:
+            self.fail(span, f"'{name}' is already defined in this scope (let bindings are immutable)")
+        binding = Binding(name, type_, span, isinstance(type_, ToolResultType))
+        scope.bindings[name] = binding
+        return binding
+
+    def int_dim_names_in_scope(self) -> set[str]:
+        names = set()
+        for scope in self.scopes:
+            for binding in scope.bindings.values():
+                if _is_scalar(binding.type, "int"):
+                    names.add(binding.name)
+        return names
+
+    # Type validation
+
+    def validate_type(
+        self,
+        type_: Type,
+        *,
+        introduce_dims: bool = False,
+        non_int_names: set[str] | None = None,
+    ):
+        if isinstance(type_, ToolResultType):
+            self.validate_type(type_.inner, introduce_dims=introduce_dims, non_int_names=non_int_names)
+            return
+        if isinstance(type_, TensorType):
+            if len(type_.dims) != 2:
+                self.fail(type_.span, f"Tensor type must have exactly 2 dimensions, got {format_type(type_)}")
+            for dim in type_.dims:
+                if isinstance(dim, IntLit):
+                    if dim.value <= 0:
+                        self.fail(dim.span, f"Tensor dimension must be positive, got {dim.value}")
+                elif isinstance(dim, Ident):
+                    if non_int_names and dim.name in non_int_names:
+                        self.fail(dim.span, f"Tensor dimension '{dim.name}' must be an int or symbolic dimension")
+                    if introduce_dims:
+                        self.symbolic_dims.add(dim.name)
+                    elif dim.name not in self.symbolic_dims and dim.name not in self.int_dim_names_in_scope():
+                        binding = self.lookup(dim.name)
+                        if binding is not None and not _is_scalar(binding.type, "int"):
+                            self.fail(dim.span, f"Tensor dimension '{dim.name}' must be an int or symbolic dimension")
+                        self.fail(
+                            dim.span,
+                            f"unbound Tensor dimension '{dim.name}': not a symbolic dimension "
+                            "or int variable in scope",
+                        )
+                else:
+                    self.fail(dim.span, "Tensor dimension must be an identifier or integer literal")
+
+    # Entry point
+
+    def check_program(self):
+        for function in self.program.functions:
+            if function.name in BUILTINS:
+                self.fail(function.span, f"function '{function.name}' redefines a built-in")
+            if function.name in self.functions:
+                self.fail(function.span, f"duplicate function '{function.name}'")
+            self.functions[function.name] = function
+        for function in self.program.functions:
+            self.check_function(function)
+
+    def check_function(self, function: FunctionDecl):
+        self.symbolic_dims = set()
+        seen_params: dict[str, Param] = {}
+        for param in function.params:
+            if param.name in seen_params:
+                self.fail(param.span, f"duplicate parameter '{param.name}'")
+            non_int = {
+                name for name, seen in seen_params.items() if not _is_scalar(seen.type, "int")
+            }
+            self.validate_type(param.type, introduce_dims=True, non_int_names=non_int)
+            seen_params[param.name] = param
+
+        self.push_scope()
+        for param in function.params:
+            self.define(param.name, param.type, param.span)
+        # Return type is validated with parameters in scope; symbolic dims
+        # collected from Tensor parameters are already registered.
+        self.validate_type(function.return_type, introduce_dims=False)
+
+        self.return_type = function.return_type
+        for clause in function.contracts:
+            self.check_contract(clause, function)
+        self.allow_result = False
+
+        for stmt in function.body:
+            self.check_stmt(stmt)
+
+        self.return_type = None
+        self.pop_scope()
+        if not self.block_returns(function.body):
+            self.fail(function.span, f"function '{function.name}' may finish without returning a value")
+
+    def check_contract(self, clause, function: FunctionDecl):
+        kind = clause.kind
+        self.check_purity(clause.expr, kind)
+        self.allow_result = kind == "ensures"
+        expr_type = self.check_expr(clause.expr)
+        self.allow_result = False
+        if not _is_scalar(expr_type, "bool"):
+            self.fail(clause.expr.span, f"'{kind}' clause must have type bool, got {format_type(expr_type)}")
+
+    def check_purity(self, expr: Expr, kind: str):
+        if isinstance(expr, CallExpr):
+            if expr.name != "str_len":
+                self.fail(
+                    expr.span,
+                    f"impure call '{expr.name}' in '{kind}' contract: only pure expressions "
+                    "and str_len are permitted in contracts",
+                )
+            for arg in expr.args:
+                self.check_purity(arg, kind)
+        elif isinstance(expr, UnaryOp):
+            self.check_purity(expr.operand, kind)
+        elif isinstance(expr, BinaryOp):
+            self.check_purity(expr.left, kind)
+            self.check_purity(expr.right, kind)
+        elif isinstance(expr, FieldAccess):
+            self.check_purity(expr.obj, kind)
+
+    # Statements
+
+    def check_block(self, statements: tuple[Stmt, ...]):
+        self.push_scope()
+        for stmt in statements:
+            self.check_stmt(stmt)
+        self.pop_scope()
+
+    def check_stmt(self, stmt: Stmt):
+        if isinstance(stmt, LetStmt):
+            self.check_let(stmt)
+        elif isinstance(stmt, ReturnStmt):
+            expected = self.return_type
+            assert expected is not None
+            mode = "allow" if isinstance(expected, ToolResultType) else "defer"
+            value_type = self.check_expr(stmt.expr, toolresult=mode)
+            if not types_equal(value_type, expected):
+                self.fail(
+                    stmt.expr.span,
+                    f"return type mismatch: expected {format_type(expected)}, got {format_type(value_type)}",
+                )
+        elif isinstance(stmt, IfStmt):
+            cond_type = self.check_expr(stmt.cond, toolresult="defer")
+            if not _is_scalar(cond_type, "bool"):
+                self.fail(stmt.cond.span, f"'if' condition must be bool, got {format_type(cond_type)}")
+            self.check_block(stmt.then_body)
+            if isinstance(stmt.else_body, IfStmt):
+                self.check_stmt(stmt.else_body)
+            elif stmt.else_body is not None:
+                self.check_block(stmt.else_body)
+        elif isinstance(stmt, MatchStmt):
+            self.check_match(stmt)
+        elif isinstance(stmt, ExprStmt):
+            self.check_expr(stmt.expr)
+        else:
+            raise AssertionError(f"unknown statement {stmt!r}")
+
+    def check_let(self, stmt: LetStmt):
+        value_type = self.check_expr(stmt.value, toolresult="allow")
+        if stmt.type is not None:
+            self.validate_type(stmt.type)
+            if not types_equal(value_type, stmt.type):
+                self.fail(
+                    stmt.value.span,
+                    f"type mismatch for '{stmt.name}': expected {format_type(stmt.type)}, "
+                    f"got {format_type(value_type)}",
+                )
+            binding_type = stmt.type
+        else:
+            binding_type = value_type
+        self.define(stmt.name, binding_type, stmt.span)
+
+    def check_match(self, stmt: MatchStmt):
+        scrutinee_type = self.check_expr(stmt.expr, toolresult="allow")
+        if not isinstance(scrutinee_type, ToolResultType):
+            self.fail(
+                stmt.expr.span,
+                f"'match' requires a ToolResult value, got {format_type(scrutinee_type)}",
+            )
+        self.push_scope()
+        self.define(stmt.ok_param, scrutinee_type.inner, stmt.span)
+        for inner in stmt.ok_body:
+            self.check_stmt(inner)
+        self.pop_scope()
+
+        self.push_scope()
+        self.define(stmt.err_param, STR, stmt.span)
+        for inner in stmt.err_body:
+            self.check_stmt(inner)
+        self.pop_scope()
+
+    # Exhaustive returns
+
+    def block_returns(self, statements) -> bool:
+        return any(self.stmt_returns(stmt) for stmt in statements)
+
+    def stmt_returns(self, stmt: Stmt) -> bool:
+        if isinstance(stmt, ReturnStmt):
+            return True
+        if isinstance(stmt, IfStmt):
+            if not self.block_returns(stmt.then_body):
+                return False
+            if isinstance(stmt.else_body, IfStmt):
+                return self.stmt_returns(stmt.else_body)
+            if stmt.else_body is None:
+                return False
+            return self.block_returns(stmt.else_body)
+        if isinstance(stmt, MatchStmt):
+            return self.block_returns(stmt.ok_body) and self.block_returns(stmt.err_body)
+        return False
+
+    # Expressions
+
+    def check_expr(self, expr: Expr, toolresult: str = "forbid") -> Type:
+        result = self.check_expr_inner(expr, toolresult)
+        if isinstance(result, ToolResultType) and toolresult == "forbid" and isinstance(expr, (Ident, CallExpr)):
+            self.fail(
+                expr.span,
+                f"unhandled {format_type(result)} value: ToolResult must be explicitly "
+                "unwrapped with match (or returned/passed onward as a ToolResult)",
+            )
+        return result
+
+    def check_expr_inner(self, expr: Expr, toolresult: str) -> Type:
+        if isinstance(expr, IntLit):
+            return INT
+        if isinstance(expr, FloatLit):
+            return FLOAT
+        if isinstance(expr, BoolLit):
+            return BOOL
+        if isinstance(expr, StrLit):
+            return STR
+        if isinstance(expr, Ident):
+            return self.check_ident(expr, toolresult == "allow")
+        if isinstance(expr, UnaryOp):
+            return self.check_unary(expr)
+        if isinstance(expr, BinaryOp):
+            return self.check_binary(expr)
+        if isinstance(expr, FieldAccess):
+            return self.check_field(expr)
+        if isinstance(expr, CallExpr):
+            return self.check_call(expr)
+        raise AssertionError(f"unknown expression {expr!r}")
+
+    def check_ident(self, expr: Ident, allow_toolresult: bool) -> Type:
+        if expr.name == "result":
+            if not self.allow_result:
+                self.fail(expr.span, "'result' is only available in 'ensures' clauses")
+            assert self.return_type is not None
+            return self.return_type
+        binding = self.lookup(expr.name)
+        if binding is None:
+            self.fail(expr.span, f"undefined identifier '{expr.name}'")
+        if allow_toolresult and binding.pending_toolresult:
+            binding.pending_toolresult = False
+        return binding.type
+
+    def check_unary(self, expr: UnaryOp) -> Type:
+        operand_type = self.check_expr(expr.operand, toolresult="defer")
+        if expr.op == "!":
+            if not _is_scalar(operand_type, "bool"):
+                self.fail(expr.span, f"operator '!' requires bool, got {format_type(operand_type)}")
+            return BOOL
+        if expr.op == "-":
+            if _is_scalar(operand_type, "int"):
+                return INT
+            if _is_scalar(operand_type, "f32"):
+                return FLOAT
+            self.fail(expr.span, f"operator '-' requires int or f32, got {format_type(operand_type)}")
+        raise AssertionError(expr.op)
+
+    def check_binary(self, expr: BinaryOp) -> Type:
+        left = self.check_expr(expr.left, toolresult="defer")
+        right = self.check_expr(expr.right, toolresult="defer")
+        op = expr.op
+
+        def mismatch(expected: str) -> None:
+            self.fail(
+                expr.span,
+                f"operator '{op}' requires {expected}, got {format_type(left)} and {format_type(right)}",
+            )
+
+        if op in ("&&", "||"):
+            if _is_scalar(left, "bool") and _is_scalar(right, "bool"):
+                return BOOL
+            mismatch("bool operands")
+        if op in ("+", "-", "*", "/"):
+            if types_equal(left, right) and (_is_scalar(left, "int") or _is_scalar(left, "f32")):
+                return left
+            mismatch("matching int or f32 operands")
+        if op == "%":
+            if _is_scalar(left, "int") and _is_scalar(right, "int"):
+                return INT
+            mismatch("int operands")
+        if op in ("<", "<=", ">", ">="):
+            if types_equal(left, right) and (_is_scalar(left, "int") or _is_scalar(left, "f32")):
+                return BOOL
+            mismatch("matching int or f32 operands")
+        if op in ("==", "!="):
+            if types_equal(left, right) and isinstance(left, ScalarType):
+                return BOOL
+            mismatch("matching scalar operands")
+        raise AssertionError(op)
+
+    def check_field(self, expr: FieldAccess) -> Type:
+        obj_type = self.check_expr(expr.obj, toolresult="defer")
+        if isinstance(obj_type, TensorType) and expr.field in ("rows", "cols"):
+            return INT
+        if isinstance(obj_type, WeightsType) and expr.field == "size":
+            return INT
+        self.fail(
+            expr.span,
+            f"field '.{expr.field}' is not defined on {format_type(obj_type)}",
+        )
+        raise AssertionError("unreachable")
+
+    def check_call(self, expr: CallExpr) -> Type:
+        decl = self.functions.get(expr.name)
+        if decl is None:
+            self.fail(expr.span, f"call to undefined function '{expr.name}'")
+        if len(expr.args) != len(decl.params):
+            self.fail(
+                expr.span,
+                f"function '{expr.name}' expects {len(decl.params)} argument(s), got {len(expr.args)}",
+            )
+        for arg, param in zip(expr.args, decl.params):
+            mode = "allow" if isinstance(param.type, ToolResultType) else "defer"
+            arg_type = self.check_expr(arg, toolresult=mode)
+            if not types_equal(arg_type, param.type):
+                self.fail(
+                    arg.span,
+                    f"argument type mismatch in call to '{expr.name}': expected "
+                    f"{format_type(param.type)}, got {format_type(arg_type)}",
+                )
+        return decl.return_type
+
+
+def typecheck(program: Program) -> None:
+    TypeChecker(program).check_program()
