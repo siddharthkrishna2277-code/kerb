@@ -43,7 +43,11 @@ kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
 kerbc run <file.krb>                             # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.krb> <file.krb>
 kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
-kerbc --version                                  # kerbc 2.3.0
+kerbc --version                                  # kerbc 2.4.0
+kerbc pkg init <name>                            # scaffold kerb.toml + src/main.krb
+kerbc pkg install --dual-solver                  # verify (Stages 1-3) & lock deps in kerb.lock
+kerbc pkg verify --dual-solver                   # re-hash & re-verify locked deps
+kerbc pkg list --json                            # inspect locked packages & SHA-256 hashes
 ```
 
 Stage 3 (`z3`), Stage 5 (`cc`, tested with GCC 13.3.0; `clang` untested), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) run by default. Tool environment overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are disabled unless `--allow-tool-overrides` is passed. `--dual-solver` and `--freeze-contracts` (which locks both `struct` definitions and `fn` contracts) are opt-in on `check`, `build`, and `run`. Note: `f32` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are forbidden inside contracts, `weights_slice_f32*` require `offset % 4 == 0`, and OOM/arena exhaustion for slices and strings aborts fail-closed.
@@ -188,6 +192,18 @@ kerbc check --freeze-contracts <approved-ref.krb> <file.krb>
 This aborts (exit 1, before verification/codegen) if any reference `struct`,
 `spec fn` (signature or normalized body), or function `requires`/`ensures` was
 removed, weakened, or modified (normalized AST comparison).
+
+## Verified packages (`kerb.toml`, `kerb.lock`, `kerbc pkg` — v2.4)
+
+- Define packages in `kerb.toml` with `[package]` (`name`, `version`, `entry`) and
+  `[dependencies]` (`dep = { path = "..." }` or pinned `dep = { git = "...", rev = "<40-hex>" }`).
+  Never use unpinned branches/tags or install hooks — `kerbc pkg install` rejects them.
+- Always run `kerbc pkg install --dual-solver` before `check`/`build`/`run` on a project
+  with package imports (`import "safe_math"`, `import "safe_math/ops"`). Every imported
+  package's `tree_sha256` is verified against `kerb.lock` before Stage 3; any 1-byte tamper
+  fails closed with `[PKG ERROR]`.
+- Zero network access occurs during `check`, `build`, or `run` (git cloning happens only in
+  `kerbc pkg install` and cleans up `.kerb/pkg/` if any dependency fails verification).
 
 ## Sandbox predicates
 

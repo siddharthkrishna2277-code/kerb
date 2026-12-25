@@ -1,8 +1,8 @@
-# Kerb (`.krb`) — v2.3 Language Specification
+# Kerb (`.krb`) — v2.4 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.3** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.4** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
 Kerb is self-hosted in `compiler/*.krb` (`lexer.krb`, `parser.krb`, `typecheck.krb`, `verifier.krb`, `codegen_c.krb`, `kerbc_main.krb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.krb` sources (including pure, non-recursive, ghost-only `spec fn` declarations) → Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations to native `z3` (and independently to `cvc5` when `--dual-solver` is enabled, unfolding `spec fn` calls symbolically and proving all contracts before any C exists) → Stage 4 erases `spec fn`s completely and streams deterministic C99 with zero-cost proven-unchecked slice accessors → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF (evaluating `spec fn` bodies symbolically and verifying machine-level slice bounds checking). No binary survives a failed gate at any stage.
 
@@ -120,6 +120,19 @@ IndexExpr      ::= Expr "[" Expr "]"
 * `import "rel/path.krb"` resolves relative to the importing file's directory (canonicalized via absolute path) and loads transitively.
 * Already-loaded canonical modules are deduplicated (diamond imports load once).
 * Circular imports are rejected at Stage 1 with the exact import cycle; missing files are rejected at Stage 1; duplicate top-level `fn` or `struct` names across loaded modules are rejected (only the entry file may provide `main`).
+* **Package imports (`kerb.toml` / `kerb.lock`, v2.4):** An import that does not end in `.krb`/`.kerb` and does not start with `./`, `../`, or `/` (e.g., `import "safe_math"` or `import "safe_math/ops"`) is resolved against the enclosing project's `kerb.toml` + `kerb.lock`. Before parsing any imported package, `kerbc` recomputes `tree_sha256` over sorted `kerb.toml` + `*.krb` files and fails closed with `[PKG ERROR]` (Stage 1, zero C/binary produced) if `kerb.lock` is missing, the package is unlocked, or the hash mismatches. No network access occurs during `check`, `build`, or `run`.
+
+### 3.1 Package Manifest (`kerb.toml`), Lockfile (`kerb.lock`) & `kerbc pkg`
+
+* **`kerb.toml`** (strict auditable TOML subset, no install hooks or scripts):
+  * `[package]` requires `name` (`[a-z][a-z0-9_]*`), `version`, and relative `.krb` `entry`.
+  * `[dependencies]` maps `[a-z][a-z0-9_]*` names to either `{ path = "..." }` or `{ git = "<url>", rev = "<40-hex-sha>" }` (floating branches/unpinned tags, duplicate names, dependency cycles, and shell metacharacters are rejected).
+* **`kerb.lock`**: deterministic sorted `[[package]]` entries recording `name`, `version`, `source` (`path:...` or `git+<url>#<rev>`), `entry`, `tree_sha256`, `contracts_sha256` (canonical digest of exported `struct`s, `spec fn`s, and `fn` contracts), and `verified_by` (`z3` or `z3+cvc5` + `kerbc 2.4.0`).
+* **`kerbc pkg` subcommands** (supporting `--json` and `--dual-solver`):
+  * `kerbc pkg init <name>` — scaffolds `kerb.toml` and `src/main.krb` (fails if `kerb.toml` already exists).
+  * `kerbc pkg install [--dual-solver] [--json]` — resolves deps (cloning pinned git deps into `.kerb/pkg/<name>@<rev>` with `core.hooksPath=/dev/null` and verifying `HEAD == rev`), runs Stage 1–3 verification on every `.krb` module in each dep, cleans up staged dirs and writes no `kerb.lock` on any failure.
+  * `kerbc pkg verify [--dual-solver] [--json]` — checks `tree_sha256`, `contracts_sha256`, and re-runs Stage 1–3 verification for every locked dependency.
+  * `kerbc pkg list [--json]` — displays locked dependencies, versions, sources, and SHA-256 hashes.
 
 ---
 

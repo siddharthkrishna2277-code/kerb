@@ -2530,9 +2530,9 @@ fn verify_program(c Compiler) int {
     }
     let mut cell = c.meta[9]
     let mut steps = 0
-    while cell >= 0 && steps < 512 && !has_err(c)
-        invariant steps >= 0 && steps <= 512 && c.meta.len > 9
-        decreases 512 - steps
+    while cell >= 0 && steps < 1024 && !has_err(c)
+        invariant steps >= 0 && steps <= 1024 && c.meta.len > 9
+        decreases 1024 - steps
     {
         let fnd = ls_val(c, cell)
         if !fn_is_spec(c, fnd) {
@@ -2542,7 +2542,7 @@ fn verify_program(c Compiler) int {
         steps = steps + 1
     }
     if cell >= 0 && !has_err(c) {
-        set_err(c, 3, "<program>", 1, 1, "<verifier>", "verifier capacity exceeded", "verifier capacity exceeded: program has more than 512 functions")
+        set_err(c, 3, "<program>", 1, 1, "<verifier>", "verifier capacity exceeded", "verifier capacity exceeded: program has more than 1024 functions")
     }
     return 0
 }

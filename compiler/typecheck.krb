@@ -5,12 +5,12 @@ import "parser.krb"
 // Additional arena regions used in c.ints / c.strs:
 // c.ints: 851968..864255  types[ty*3 + {0:kind, 1:a, 2:b}] (max 4096)
 // c.ints: 870000..872047  structs[si*4 + {0:ast, 1:fields_head, 2:visit, 3:ty_id}] (max 512)
-// c.ints: 872500..873523  functions[fi*2 + {0:ast, 1:is_builtin}] (max 512)
+// c.ints: 900000..902047  functions[fi*2 + {0:ast, 1:is_builtin}] (max 1024)
 // c.ints: 875000..891383  scopes[bi*4 + {0:ty, 1:mut, 2:pending_tool, 3:depth}] (max 4096)
 // c.ints: 891400..895495  scope_line[bi] (max 4096)
 // c.strs: 327680..331775  type_names[ty]
 // c.strs: 333000..333511  struct_names[si]
-// c.strs: 334000..334511  fn_names[fi]
+// c.strs: 345000..346023  fn_names[fi] (max 1024)
 // c.strs: 335000..339095  scope_names[bi]
 // c.strs: 339100..343195  scope_files[bi]
 // c.strs: 344000..344255  sym_dims[di] (max 256)
@@ -278,23 +278,23 @@ fn find_fn_idx(c Compiler, name str) int {
     if c.meta.len <= 21 { return -1 }
     let fc = c.meta[21]
     let mut i = 0
-    while i < fc && i < 512
+    while i < fc && i < 1024
         invariant i >= 0
         decreases fc - i
     {
-        if get_str(c, 334000 + i) == name { return i }
+        if get_str(c, 345000 + i) == name { return i }
         i = i + 1
     }
     return -1
 }
 
 fn fn_ast(c Compiler, fi int) int {
-    if fi >= 0 && fi < 512 { return get_int(c, 872500 + fi * 2) }
+    if fi >= 0 && fi < 1024 { return get_int(c, 900000 + fi * 2) }
     return -1
 }
 
 fn fn_is_builtin(c Compiler, fi int) int {
-    if fi >= 0 && fi < 512 { return get_int(c, 872500 + fi * 2 + 1) }
+    if fi >= 0 && fi < 1024 { return get_int(c, 900000 + fi * 2 + 1) }
     return 0
 }
 
@@ -302,13 +302,13 @@ fn reg_fn(c Compiler, name str, ast_nd int, is_builtin int) int {
     let mut st = c
     if st.meta.len <= 21 { return -1 }
     let fi = st.meta[21]
-    if fi < 0 || fi >= 512 {
-        tc_fail_node(c, ast_nd, "function table capacity exceeded")
+    if fi < 0 || fi >= 1024 {
+        tc_fail_node(c, ast_nd, "function table capacity exceeded (max 1024)")
         return -1
     }
-    set_int(c, 872500 + fi * 2, ast_nd)
-    set_int(c, 872500 + fi * 2 + 1, is_builtin)
-    set_str(c, 334000 + fi, name)
+    set_int(c, 900000 + fi * 2, ast_nd)
+    set_int(c, 900000 + fi * 2 + 1, is_builtin)
+    set_str(c, 345000 + fi, name)
     st.meta[21] = fi + 1
     return fi
 }
@@ -1752,32 +1752,32 @@ fn check_function_decl(c Compiler, fnd int) int {
 }
 
 fn check_spec_rec_dfs_sub(c Compiler, colors Slice<int>, fi int, file str, line int, depth int) int
-    requires colors.len >= 512 && depth >= 0 && depth <= 128
+    requires colors.len >= 1024 && depth >= 0 && depth <= 128
 {
     return check_spec_rec_dfs(c, colors, fi, file, line, depth)
 }
 
 fn check_spec_rec_expr_sub(c Compiler, colors Slice<int>, expr int, depth int) int
-    requires colors.len >= 512 && depth >= 0 && depth <= 128
+    requires colors.len >= 1024 && depth >= 0 && depth <= 128
 {
     return check_spec_rec_expr(c, colors, expr, depth)
 }
 
 fn check_spec_rec_expr(c Compiler, colors Slice<int>, expr int, depth int) int
-    requires colors.len >= 512 && depth >= 0 && depth <= 128
+    requires colors.len >= 1024 && depth >= 0 && depth <= 128
 {
     if expr < 0 || has_err(c) || depth >= 128 { return 0 }
     let k = node_kind(c, expr)
     if k == 139 {
         let cname = node_s(c, expr)
         let cfi = find_fn_idx(c, cname)
-        if cfi >= 0 && cfi < 512 && fn_is_spec(c, fn_ast(c, cfi)) {
+        if cfi >= 0 && cfi < 1024 && fn_is_spec(c, fn_ast(c, cfi)) {
             check_spec_rec_dfs_sub(c, colors, cfi, node_file(c, expr), node_line(c, expr), depth + 1)
         }
         let mut cell = node_a(c, expr)
         let mut steps = 0
         while cell >= 0 && steps < 64 && !has_err(c)
-            invariant steps >= 0 && steps <= 64 && colors.len >= 512
+            invariant steps >= 0 && steps <= 64 && colors.len >= 1024
             decreases 64 - steps
         {
             check_spec_rec_expr_sub(c, colors, ls_val(c, cell), depth + 1)
@@ -1797,7 +1797,7 @@ fn check_spec_rec_expr(c Compiler, colors Slice<int>, expr int, depth int) int
         let mut cell = node_a(c, expr)
         let mut steps = 0
         while cell >= 0 && steps < 128 && !has_err(c)
-            invariant steps >= 0 && steps <= 128 && colors.len >= 512
+            invariant steps >= 0 && steps <= 128 && colors.len >= 1024
             decreases 128 - steps
         {
             check_spec_rec_expr_sub(c, colors, node_a(c, ls_val(c, cell)), depth + 1)
@@ -1809,19 +1809,19 @@ fn check_spec_rec_expr(c Compiler, colors Slice<int>, expr int, depth int) int
 }
 
 fn check_spec_rec_block_sub(c Compiler, colors Slice<int>, head int, depth int) int
-    requires colors.len >= 512 && depth >= 0 && depth <= 128
+    requires colors.len >= 1024 && depth >= 0 && depth <= 128
 {
     return check_spec_rec_block(c, colors, head, depth)
 }
 
 fn check_spec_rec_block(c Compiler, colors Slice<int>, head int, depth int) int
-    requires colors.len >= 512 && depth >= 0 && depth <= 128
+    requires colors.len >= 1024 && depth >= 0 && depth <= 128
 {
     if depth >= 128 || has_err(c) { return 0 }
     let mut cell = head
     let mut steps = 0
     while cell >= 0 && steps < 4096 && !has_err(c)
-        invariant steps >= 0 && steps <= 4096 && colors.len >= 512
+        invariant steps >= 0 && steps <= 4096 && colors.len >= 1024
         decreases 4096 - steps
     {
         let st = ls_val(c, cell)
@@ -1847,9 +1847,9 @@ fn check_spec_rec_block(c Compiler, colors Slice<int>, head int, depth int) int
 }
 
 fn check_spec_rec_dfs(c Compiler, colors Slice<int>, fi int, file str, line int, depth int) int
-    requires colors.len >= 512 && depth >= 0 && depth <= 128
+    requires colors.len >= 1024 && depth >= 0 && depth <= 128
 {
-    if fi < 0 || fi >= 512 || has_err(c) { return 0 }
+    if fi < 0 || fi >= 1024 || has_err(c) { return 0 }
     let fnd = fn_ast(c, fi)
     if !fn_is_spec(c, fnd) { return 0 }
     if depth >= 128 {
@@ -1871,11 +1871,11 @@ fn check_spec_rec_dfs(c Compiler, colors Slice<int>, fi int, file str, line int,
 
 fn check_spec_recursion(c Compiler) int {
     if c.meta.len <= 21 { return 0 }
-    let colors = slice_zeros_int(512)
+    let colors = slice_zeros_int(1024)
     let nf = c.meta[21]
     let mut fi = 0
-    while fi < nf && fi < 512 && !has_err(c)
-        invariant fi >= 0 && colors.len >= 512
+    while fi < nf && fi < 1024 && !has_err(c)
+        invariant fi >= 0 && colors.len >= 1024
         decreases nf - fi
     {
         let fnd = fn_ast(c, fi)
@@ -1988,9 +1988,9 @@ fn typecheck_program(c Compiler) int {
 
     let mut fcell = c.meta[9]
     let mut fsteps = 0
-    while fcell >= 0 && fsteps < 512 && !has_err(c)
-        invariant fsteps >= 0 && fsteps <= 512
-        decreases 512 - fsteps
+    while fcell >= 0 && fsteps < 1024 && !has_err(c)
+        invariant fsteps >= 0 && fsteps <= 1024
+        decreases 1024 - fsteps
     {
         let fnd = ls_val(c, fcell)
         let fname = node_s(c, fnd)
@@ -2017,9 +2017,9 @@ fn typecheck_program(c Compiler) int {
 
     let mut ucell = c.meta[9]
     let mut usteps = 0
-    while ucell >= 0 && usteps < 512 && !has_err(c)
-        invariant usteps >= 0 && usteps <= 512
-        decreases 512 - usteps
+    while ucell >= 0 && usteps < 1024 && !has_err(c)
+        invariant usteps >= 0 && usteps <= 1024
+        decreases 1024 - usteps
     {
         check_function_decl(c, ls_val(c, ucell))
         ucell = ls_next(c, ucell)

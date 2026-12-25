@@ -190,23 +190,25 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v2.3 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.3.0 & planned v2.4–v2.5)
+├── SPEC.md                   # Formal v2.4 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.4.0 & planned v2.5.0)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
-├── SKILL.md                  # Coding-agent guide (contracts, spec fn, --json, --freeze-contracts)
-├── kerbc.py                  # Python bootstrap CLI driver (v2.3.0)
-├── compiler/                 # Self-hosted Kerb v2.3.0 compiler written in Kerb
-│   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state
-│   ├── parser.krb            # Recursive-descent parser & multi-file DFS import loader
-│   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker
+├── SKILL.md                  # Coding-agent guide (contracts, spec fn, kerbc pkg, --json, --freeze-contracts)
+├── kerbc.py                  # Python bootstrap CLI driver (v2.4.0)
+├── compiler/                 # Self-hosted Kerb v2.4.0 compiler written in Kerb
+│   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state (131,072 tokens)
+│   ├── parser.krb            # Recursive-descent parser, module loader & lockfile-verified pkg imports
+│   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker (1,024 fns)
 │   ├── verifier.krb          # Modular Stage 3 SMT-LIB2 emitter + z3/cvc5 dual-solver bridge
+│   ├── pkg.krb               # Verified package manager (kerb.toml, kerb.lock, contracts_sha256, kerbc pkg)
 │   ├── codegen_c.krb         # Deterministic C99 emitter (zero-cost unchecked slices, Stage 4)
-│   └── kerbc_main.krb        # Native CLI (Stages 1-5 + external Stage 6 angr invocation)
+│   └── kerbc_main.krb        # Native CLI (Stages 1-5 + external Stage 6 angr invocation + pkg)
 ├── src/                      # Python bootstrap implementation & Stage 6 ELF verifier
 │   ├── __init__.py
 │   ├── ast_nodes.py          # Immutable AST dataclasses
 │   ├── lexer.py              # Tokenizer with source spans
-│   ├── parser.py             # Recursive-descent parser (`.krb` + `.kerb` legacy alias)
+│   ├── parser.py             # Recursive-descent parser (`.krb` + `.kerb` legacy alias + pkg imports)
+│   ├── pkg.py                # Verified package manager & lockfile verifier (v2.4.0)
 │   ├── typecheck.py          # Static type, scope, & purity checker
 │   ├── verifier.py           # SMT source-level prover (Stage 3, Z3 + optional CVC5)
 │   ├── codegen_c.py          # Verified AST -> clean C99 emitter (Stage 4)
@@ -234,15 +236,17 @@ kerb/
 │   ├── multi_head_attention.krb # Verified 4D batched scaled dot-product multi-head attention (v1.5)
 │   └── mini_lexer.krb        # Verified self-hosting mini tokenizer using str_byte_at/str_slice/Slice<str> (v1.6)
 │   └── spec_equivalence.krb  # Verified spec fn equivalence proofs (clamp/abs_diff/budget/tile_offset, v2.3)
+│   └── pkg_demo/             # Verified package demo (kerb.toml, kerb.lock, packages/safe_math, v2.4)
 └── tests/
     ├── test_lexer_parser.py
     ├── test_typecheck.py
     ├── test_verifier.py
     ├── test_kernels.c
     ├── test_e2e.py           # Full .krb -> twice-verified ELF execution tests
-    ├── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0–v2.3)
+    ├── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0–v2.4)
     ├── test_spec_fn.py       # Pure/ghost/acyclic/freeze/erasure spec fn tests (v2.3)
-    └── test_soundness_fuzz.py # 53-mutation soundness fuzzing suite across Stages 1/3/6 (v2.1–v2.3)
+    ├── test_pkg.py           # kerbc pkg init/install/verify/list, git+rev, lockfile parity tests (v2.4)
+    └── test_soundness_fuzz.py # 57-mutation soundness fuzzing suite across Stages 1/3/6 & pkg (v2.1–v2.4)
 ```
 
 ---
@@ -262,8 +266,7 @@ Kerb is transparent about what is machine-checked versus what is trusted in v2.2
 
 ---
 
-## 7. Planned Architecture Extensions (`v2.4`–`v2.5`, Post-`v2.3`)
+## 7. Planned Architecture Extensions (`v2.5.0`, Post-`v2.4`)
 
-The following architectural seams remain planned on top of `v2.3.0`:
-* **Verified Package Manager Seam (`v2.4.0`):** `kerbc pkg install` reads `kerb.toml` and a Git-tag/SHA-256 lockfile, resolving package module graphs into Stage 1 and verifying every dependency through Stages 1–6 (`z3` + `angr`) before permitting downstream compilation or linking.
+The following architectural seam remains planned on top of `v2.4.0`:
 * **Cross-Platform & Hardware-Gated GPU Plane B Seams (`v2.5.0`):** Platform-specific Plane B system calls (`kerb_weights_open` via `mmap` vs. Win32 file mapping, `kerb_exec_cmd` / `kerb_exec_cmd_status`, `kerb_env_get`) isolate OS differences behind `#ifdef _WIN32` / `#ifdef __APPLE__` guards in `runtime/kerb_kernels.c`. Optional `dlopen`-loaded CUDA/ROCm tensor kernels plug into Plane B behind the `KerbTensor` handle ABI and remain strictly **hardware-gated** until real NVIDIA/AMD GPUs are available to verify `< 1e-5` numerical parity against CPU AVX2/OpenMP.

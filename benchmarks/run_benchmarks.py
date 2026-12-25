@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible benchmark suite comparing Kerb v2.2.0 (zero runtime bounds checks)
+"""Reproducible benchmark suite comparing Kerb (zero runtime bounds checks)
 against unproven bounds-checked C (-O3), unproven raw C (-O3), and Python 3.
 """
 
@@ -174,6 +174,9 @@ def time_python(warmup: int = 1, trials: int = 3) -> tuple[float, str]:
 def main() -> int:
     stage2 = ROOT / "build" / "kerbc-stage2"
     compiler = [str(stage2)] if stage2.is_file() else [sys.executable, str(ROOT / "kerbc.py")]
+    ver_res = subprocess.run([*compiler, "--version"], cwd=ROOT, capture_output=True, text=True, check=True)
+    ver_tok = ver_res.stdout.strip().split()[-1] if ver_res.stdout.strip() else "unknown"
+    kerb_label = f"Kerb v{ver_tok} (Z3+CVC5+angr, unchecked)"
     bench_src = ROOT / "benchmarks" / "slice_pipeline.krb"
 
     with tempfile.TemporaryDirectory() as td:
@@ -231,7 +234,7 @@ def main() -> int:
         print(f"{'Implementation':<36} | {'Median (ms)':>11} | {'vs Bounds-Checked C':>19} | {'vs Python 3':>11}")
         print("-" * 86)
         rows = [
-            ("Kerb v2.2.0 (Z3+CVC5+angr, unchecked)", krb_ms),
+            (kerb_label, krb_ms),
             ("Unproven bounds-checked C (-O3)", checked_ms),
             ("Unproven raw pointer C (-O3)", raw_ms),
             ("Python 3.12", py_ms),

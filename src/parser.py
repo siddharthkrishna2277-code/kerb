@@ -505,6 +505,7 @@ def parse_file(path: str | Path) -> Program:
     entry_path = Path(path)
     visiting: list[Path] = []
     visited: set[Path] = set()
+    verified_pkgs: dict = {}
     structs: list[StructDecl] = []
     functions: list[FunctionDecl] = []
     struct_sources: dict[str, Path] = {}
@@ -532,7 +533,13 @@ def parse_file(path: str | Path) -> Program:
         visiting.append(canon)
         try:
             for imp in prog.imports:
-                load(canon.parent / imp.path, imp.span, False)
+                from .pkg import is_package_import, resolve_package_import
+
+                if is_package_import(imp.path):
+                    target = resolve_package_import(imp.path, canon, verified_pkgs)
+                    load(target, imp.span, False)
+                else:
+                    load(canon.parent / imp.path, imp.span, False)
         finally:
             visiting.pop()
         visited.add(canon)

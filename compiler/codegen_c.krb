@@ -1030,9 +1030,9 @@ fn emit_fn_signatures_and_bodies(c Compiler, cg CGState, out_path str, bodies_pa
     let mut fc2 = c.meta[9]
     let mut fsteps = 0
     let mut emitted_any = false
-    while fc2 >= 0 && fsteps < 512
-        invariant fsteps >= 0 && fsteps <= 512
-        decreases 512 - fsteps
+    while fc2 >= 0 && fsteps < 1024
+        invariant fsteps >= 0 && fsteps <= 1024
+        decreases 1024 - fsteps
     {
         let fnd = ls_val(c, fc2)
         if !fn_is_spec(c, fnd) {
@@ -1064,9 +1064,9 @@ fn generate_c_to_file(c Compiler, out_path str) int {
     cg_write(bodies_path, "")
     let mut uc = c.meta[9]
     let mut usteps = 0
-    while uc >= 0 && usteps < 512
-        invariant usteps >= 0 && usteps <= 512
-        decreases 512 - usteps
+    while uc >= 0 && usteps < 1024
+        invariant usteps >= 0 && usteps <= 1024
+        decreases 1024 - usteps
     {
         let fnd = ls_val(c, uc)
         if !fn_is_spec(c, fnd) {

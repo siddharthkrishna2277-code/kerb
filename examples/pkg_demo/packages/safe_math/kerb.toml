@@ -1,0 +1,6 @@
+[package]
+name = "safe_math"
+version = "0.1.0"
+entry = "src/lib.krb"
+
+[dependencies]

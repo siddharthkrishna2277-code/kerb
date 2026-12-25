@@ -10,12 +10,13 @@ from pathlib import Path
 from src.codegen_c import generate_c
 from src.lexer import LexError
 from src.parser import ParseError, parse_file
+from src.pkg import PackageError, pkg_init, pkg_install, pkg_list, pkg_verify
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
-_PIPELINE_ERRORS = (LexError, ParseError, TypeCheckError, VerificationError, OSError)
+_PIPELINE_ERRORS = (LexError, ParseError, PackageError, TypeCheckError, VerificationError, OSError)
 
 
 class FreezeContractsError(Exception):
@@ -146,6 +147,8 @@ def _error_fields(error):
 
     if isinstance(error, (LexError, ParseError)):
         return 1, error.span.line, None, None, None
+    if isinstance(error, PackageError):
+        return 1, None, error.package, str(error), None
     if isinstance(error, FreezeContractsError):
         return 1, None, error.function, error.violated_contract, None
     if isinstance(error, TypeCheckError):
@@ -257,6 +260,98 @@ def cmd_run(args) -> int:
         return 1
 
 
+def _pkg_json(status, cmd, packages=None, error=None, dual_solver=False, path=None):
+    payload = {
+        "status": status,
+        "command": f"pkg {cmd}",
+        "packages": [
+            {
+                "name": p.name,
+                "version": p.version,
+                "source": p.source,
+                "entry": p.entry,
+                "tree_sha256": p.tree_sha256,
+                "contracts_sha256": p.contracts_sha256,
+                "verified_by": p.verified_by,
+            }
+            for p in (packages or [])
+        ],
+        "path": path,
+        "error": error,
+        "solvers": ["z3", "cvc5"] if dual_solver else ["z3"],
+    }
+    print(json.dumps(payload))
+
+
+def cmd_pkg_init(args) -> int:
+    try:
+        manifest_path = pkg_init(args.name, ".")
+    except PackageError as error:
+        if args.json:
+            _pkg_json("failed", "init", error=str(error))
+        else:
+            print(error, file=sys.stderr)
+        return 1
+    if args.json:
+        _pkg_json("ok", "init", path=str(manifest_path))
+    else:
+        print(f"[INIT] created {manifest_path} and src/main.krb")
+    return 0
+
+
+def cmd_pkg_install(args) -> int:
+    dual = getattr(args, "dual_solver", False)
+    allow_ov = getattr(args, "allow_tool_overrides", False)
+    try:
+        packages = pkg_install(".", dual_solver=dual, allow_tool_overrides=allow_ov)
+    except _PIPELINE_ERRORS as error:
+        if args.json:
+            _pkg_json("failed", "install", error=str(error), dual_solver=dual)
+        else:
+            print(error, file=sys.stderr)
+        return 1
+    if args.json:
+        _pkg_json("verified", "install", packages=packages, dual_solver=dual)
+    else:
+        print(f"[LOCKED] {len(packages)} package(s) verified and written to kerb.lock")
+    return 0
+
+
+def cmd_pkg_verify(args) -> int:
+    dual = getattr(args, "dual_solver", False)
+    allow_ov = getattr(args, "allow_tool_overrides", False)
+    try:
+        packages = pkg_verify(".", dual_solver=dual, allow_tool_overrides=allow_ov)
+    except _PIPELINE_ERRORS as error:
+        if args.json:
+            _pkg_json("failed", "verify", error=str(error), dual_solver=dual)
+        else:
+            print(error, file=sys.stderr)
+        return 1
+    if args.json:
+        _pkg_json("verified", "verify", packages=packages, dual_solver=dual)
+    else:
+        print(f"[VERIFIED] {len(packages)} locked package(s)")
+    return 0
+
+
+def cmd_pkg_list(args) -> int:
+    try:
+        packages = pkg_list(".")
+    except PackageError as error:
+        if args.json:
+            _pkg_json("failed", "list", error=str(error))
+        else:
+            print(error, file=sys.stderr)
+        return 1
+    if args.json:
+        _pkg_json("ok", "list", packages=packages)
+    else:
+        for p in packages:
+            print(f"{p.name} {p.version} ({p.source}) tree={p.tree_sha256} contracts={p.contracts_sha256}")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="kerbc")
     parser.add_argument("--version", action="version", version=f"kerbc {VERSION}")
@@ -287,6 +382,30 @@ def main(argv=None) -> int:
     run_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     run_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     run_parser.set_defaults(func=cmd_run)
+
+    pkg_parser = subparsers.add_parser("pkg", help="manage verified Kerb packages (kerb.toml / kerb.lock)")
+    pkg_sub = pkg_parser.add_subparsers(dest="pkg_command", required=True)
+
+    pi = pkg_sub.add_parser("init", help="scaffold kerb.toml and src/main.krb")
+    pi.add_argument("name")
+    pi.add_argument("--json", action="store_true")
+    pi.set_defaults(func=cmd_pkg_init)
+
+    pinst = pkg_sub.add_parser("install", help="resolve, verify (Stages 1-3), and lock dependencies")
+    pinst.add_argument("--json", action="store_true")
+    pinst.add_argument("--dual-solver", action="store_true")
+    pinst.add_argument("--allow-tool-overrides", action="store_true")
+    pinst.set_defaults(func=cmd_pkg_install)
+
+    pv = pkg_sub.add_parser("verify", help="re-hash and re-verify all locked dependencies")
+    pv.add_argument("--json", action="store_true")
+    pv.add_argument("--dual-solver", action="store_true")
+    pv.add_argument("--allow-tool-overrides", action="store_true")
+    pv.set_defaults(func=cmd_pkg_verify)
+
+    pl = pkg_sub.add_parser("list", help="list locked dependencies from kerb.lock")
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(func=cmd_pkg_list)
 
     args = parser.parse_args(argv)
     return args.func(args)

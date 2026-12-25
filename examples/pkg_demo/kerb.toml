@@ -1,0 +1,7 @@
+[package]
+name = "pkg_demo"
+version = "0.1.0"
+entry = "src/main.krb"
+
+[dependencies]
+safe_math = { path = "packages/safe_math" }

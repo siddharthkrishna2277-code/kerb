@@ -1,0 +1,1104 @@
+// Self-hosted Kerb v2.4.0 Verified Package Manager (kerb.toml, kerb.lock, kerbc pkg)
+
+import "verifier.krb"
+
+fn json_escape(s str) str {
+    let n = str_len(s)
+    let mut out = "\""
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let b = str_byte_at(s, i)
+        if b == 34 { out = safe_cat(out, "\\\"") }
+        else if b == 92 { out = safe_cat(out, "\\\\") }
+        else if b == 10 { out = safe_cat(out, "\\n") }
+        else if b == 9 { out = safe_cat(out, "\\t") }
+        else if b == 13 { out = safe_cat(out, "\\r") }
+        else { out = safe_cat(out, str_slice(s, i, i + 1)) }
+        i = i + 1
+    }
+    return safe_cat(out, "\"")
+}
+
+// Canonical AST signatures (shared by --freeze-contracts and contracts_sha256)
+
+fn type_ast_sig_sub(c Compiler, tn int, depth int) str
+    requires depth >= 0 && depth <= 32
+{
+    return type_ast_sig(c, tn, depth)
+}
+
+fn type_ast_sig(c Compiler, tn int, depth int) str
+    requires depth >= 0 && depth <= 32
+{
+    if tn < 0 || depth >= 32 { return "?" }
+    let k = node_kind(c, tn)
+    if k == 100 || k == 104 { return node_s(c, tn) }
+    if k == 101 { return "Weights" }
+    if k == 102 { return safe_cat3("Slice<", type_ast_sig_sub(c, node_a(c, tn), depth + 1), ">") }
+    if k == 103 { return safe_cat3("ToolResult<", type_ast_sig_sub(c, node_a(c, tn), depth + 1), ">") }
+    if k == 105 {
+        let mut out = safe_cat4("Tensor<", node_s(c, tn), ",[", "")
+        let mut dc = node_a(c, tn)
+        let mut first = true
+        let mut steps = 0
+        while dc >= 0 && steps < 8
+            invariant steps >= 0 && steps <= 8
+            decreases 8 - steps
+        {
+            if !first { out = safe_cat(out, ",") }
+            out = safe_cat(out, node_s(c, ls_val(c, dc)))
+            first = false
+            dc = ls_next(c, dc)
+            steps = steps + 1
+        }
+        return safe_cat(out, "]>")
+    }
+    return "?"
+}
+
+fn ast_expr_sig_sub(c Compiler, e int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    return ast_expr_sig(c, e, depth)
+}
+
+fn ast_expr_sig(c Compiler, e int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    if e < 0 || depth >= 64 { return "(?)" }
+    let k = node_kind(c, e)
+    if k == 130 { return safe_cat3("(i ", node_s(c, e), ")") }
+    if k == 131 { return safe_cat3("(f ", node_s(c, e), ")") }
+    if k == 132 { return safe_cat3("(b ", int_to_str(node_a(c, e)), ")") }
+    if k == 133 { return safe_cat3("(s ", json_escape(node_s(c, e)), ")") }
+    if k == 134 { return safe_cat3("(id ", node_s(c, e), ")") }
+    if k == 135 { return safe_cat4("(u ", node_s(c, e), " ", safe_cat(ast_expr_sig_sub(c, node_a(c, e), depth + 1), ")")) }
+    if k == 136 {
+        let lr = safe_cat4(ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", ast_expr_sig_sub(c, node_b(c, e), depth + 1), ")")
+        return safe_cat4("(bin ", node_s(c, e), " ", lr)
+    }
+    if k == 137 { return safe_cat4("(fld ", ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", safe_cat(node_s(c, e), ")")) }
+    if k == 138 {
+        return safe_cat4("(idx ", ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", safe_cat(ast_expr_sig_sub(c, node_b(c, e), depth + 1), ")"))
+    }
+    if k == 139 {
+        let mut out = safe_cat3("(call ", node_s(c, e), "")
+        let mut ac = node_a(c, e)
+        let mut steps = 0
+        while ac >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            out = safe_cat3(out, " ", ast_expr_sig_sub(c, ls_val(c, ac), depth + 1))
+            ac = ls_next(c, ac)
+            steps = steps + 1
+        }
+        return safe_cat(out, ")")
+    }
+    if k == 140 {
+        let mut out = safe_cat3("(lit ", node_s(c, e), "")
+        let mut fc = node_a(c, e)
+        let mut steps = 0
+        while fc >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fi = ls_val(c, fc)
+            out = safe_cat4(out, " (", node_s(c, fi), safe_cat3(" ", ast_expr_sig_sub(c, node_a(c, fi), depth + 1), ")"))
+            fc = ls_next(c, fc)
+            steps = steps + 1
+        }
+        return safe_cat(out, ")")
+    }
+    return "(?)"
+}
+
+fn ast_block_sig_sub(c Compiler, head int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    return ast_block_sig(c, head, depth)
+}
+
+fn ast_stmt_sig(c Compiler, st int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    if st < 0 || depth >= 64 { return "(?)" }
+    let k = node_kind(c, st)
+    if k == 120 {
+        let mut ty_ann = ""
+        if node_a(c, st) >= 0 { ty_ann = type_ast_sig(c, node_a(c, st), 0) }
+        return safe_cat4("(let ", node_s(c, st), safe_cat4(" ", int_to_str(node_c(c, st)), " ", ty_ann), safe_cat3(" ", ast_expr_sig(c, node_b(c, st), 0), ")"))
+    }
+    if k == 124 {
+        return safe_cat3("(ret ", ast_expr_sig(c, node_a(c, st), 0), ")")
+    }
+    if k == 126 {
+        let cs = ast_expr_sig(c, node_a(c, st), 0)
+        let ts = ast_block_sig_sub(c, node_b(c, st), depth + 1)
+        let mut es = "()"
+        if node_d(c, st) >= 0 {
+            let ec = list_cons(c, node_d(c, st), -1)
+            es = ast_block_sig_sub(c, ec, depth + 1)
+        } else if node_c(c, st) >= 0 {
+            es = ast_block_sig_sub(c, node_c(c, st), depth + 1)
+        }
+        return safe_cat4("(if ", cs, " ", safe_cat4(ts, " ", es, ")"))
+    }
+    return "(st)"
+}
+
+fn ast_block_sig(c Compiler, head int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    let mut out = "(blk"
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 512
+        invariant steps >= 0 && steps <= 512
+        decreases 512 - steps
+    {
+        out = safe_cat3(out, " ", ast_stmt_sig(c, ls_val(c, cell), depth))
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return safe_cat(out, ")")
+}
+
+// Validation & strict kerb.toml parser
+
+fn pkg_valid_version(s str) bool {
+    let n = str_len(s)
+    if n == 0 || n > 64 { return false }
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let ch = str_byte_at(s, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 46 || ch == 95 || ch == 45) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn pkg_valid_git_url(s str) bool {
+    let n = str_len(s)
+    return n > 0 && str_byte_at(s, 0) != 45 && !pkg_has_bad_chars(s, true)
+}
+
+struct PkgCtx {
+    rows Slice<str>
+    state Slice<int>
+    visiting Slice<str>
+    staged Slice<str>
+}
+
+// Returns Slice<str>(264): 0:name, 1:version, 2:entry, 3:err, 4:dep_count, 8+i*4:{name,kind,val,rev}
+fn pkg_parse_manifest(path str) Slice<str>
+    ensures result.len >= 264
+{
+    let mut out = slice_zeros_str(264)
+    if str_len(path) == 0 {
+        out[3] = "[PKG ERROR] empty manifest path"
+        return out
+    }
+    let rr = fs_read(path)
+    let mut txt = ""
+    match rr {
+        ok(s) => { txt = s }
+        err(e) => {
+            out[3] = safe_cat("[PKG ERROR] manifest not found: ", path)
+            return out
+        }
+    }
+    let n = str_len(txt)
+    let mut p = 0
+    let mut sec = ""
+    let mut dc = 0
+    let mut has_n = false
+    let mut has_v = false
+    let mut has_e = false
+    while p < n
+        invariant p >= 0 && p <= n && dc >= 0 && dc <= 64 && out.len >= 264
+        decreases n - p
+    {
+        let nl = pkg_next_line_end(txt, n, p)
+        let line = pkg_trim(pkg_strip_comment(str_slice(txt, p, nl)))
+        let ln = str_len(line)
+        if ln > 0 {
+            if str_byte_at(line, 0) == 91 && str_byte_at(line, ln - 1) == 93 {
+                let sname = pkg_trim(str_slice(line, 1, ln - 1))
+                if sname != "package" && sname != "dependencies" {
+                    out[3] = safe_cat4("[PKG ERROR] ", path, ": unknown section '[", safe_cat(sname, "]'"))
+                    return out
+                }
+                sec = sname
+            } else {
+                let eq = pkg_find_byte(line, 61)
+                if eq <= 0 {
+                    out[3] = safe_cat3("[PKG ERROR] ", path, ": expected key = value")
+                    return out
+                }
+                let key = pkg_trim(str_slice(line, 0, eq))
+                let val_r = str_slice(line, eq + 1, ln)
+                if sec == "package" {
+                    let q = pkg_parse_qstr(val_r)
+                    if q == "\n" {
+                        out[3] = safe_cat4("[PKG ERROR] ", path, ": invalid string for package.", key)
+                        return out
+                    }
+                    if key == "name" {
+                        if has_n {
+                            out[3] = "[PKG ERROR] duplicate package.name"
+                            return out
+                        }
+                        has_n = true
+                        out[0] = q
+                    } else if key == "version" {
+                        if has_v {
+                            out[3] = "[PKG ERROR] duplicate package.version"
+                            return out
+                        }
+                        has_v = true
+                        out[1] = q
+                    } else if key == "entry" {
+                        if has_e {
+                            out[3] = "[PKG ERROR] duplicate package.entry"
+                            return out
+                        }
+                        has_e = true
+                        out[2] = q
+                    } else {
+                        out[3] = safe_cat3("[PKG ERROR] unknown [package] key '", key, "'")
+                        return out
+                    }
+                } else if sec == "dependencies" {
+                    if !pkg_valid_name(key) {
+                        out[3] = safe_cat3("[PKG ERROR] invalid package name '", key, "' (must match [a-z][a-z0-9_]*)")
+                        return out
+                    }
+                    let mut di = 0
+                    while di < dc && di < 64
+                        invariant di >= 0 && di <= 64 && out.len >= 264
+                        decreases 64 - di
+                    {
+                        if out[8 + di * 4] == key {
+                            out[3] = safe_cat3("[PKG ERROR] duplicate dependency '", key, "'")
+                            return out
+                        }
+                        di = di + 1
+                    }
+                    if dc >= 64 {
+                        out[3] = "[PKG ERROR] dependency limit exceeded (max 64)"
+                        return out
+                    }
+                    let dv = pkg_parse_dep_tbl_ret(val_r, key)
+                    if str_len(dv[3]) > 0 {
+                        out[3] = safe_cat("[PKG ERROR] ", dv[3])
+                        return out
+                    }
+                    out[8 + dc * 4] = key
+                    out[8 + dc * 4 + 1] = dv[0]
+                    out[8 + dc * 4 + 2] = dv[1]
+                    out[8 + dc * 4 + 3] = dv[2]
+                    dc = dc + 1
+                } else {
+                    out[3] = safe_cat3("[PKG ERROR] key '", key, "' outside [package] or [dependencies]")
+                    return out
+                }
+            }
+        }
+        if nl < n { p = nl + 1 } else { p = n }
+    }
+    if !has_n || !has_v || !has_e {
+        out[3] = safe_cat3("[PKG ERROR] ", path, ": [package] must define name, version, and entry")
+        return out
+    }
+    if !pkg_valid_name(out[0]) {
+        out[3] = safe_cat3("[PKG ERROR] invalid package name '", out[0], "' (must match [a-z][a-z0-9_]*)")
+        return out
+    }
+    if !pkg_valid_version(out[1]) {
+        out[3] = safe_cat3("[PKG ERROR] invalid version '", out[1], "'")
+        return out
+    }
+    if !pkg_valid_entry(out[2]) {
+        out[3] = safe_cat3("[PKG ERROR] invalid entry path '", out[2], "'")
+        return out
+    }
+    out[4] = int_to_str(dc)
+    return out
+}
+
+fn pkg_parse_dep_tbl_ret(raw str, dep_name str) Slice<str>
+    ensures result.len >= 4
+{
+    let mut r = slice_zeros_str(4)
+    let s = pkg_trim(raw)
+    let n = str_len(s)
+    if n < 2 || str_byte_at(s, 0) != 123 || str_byte_at(s, n - 1) != 125 {
+        r[3] = safe_cat3("dependency '", dep_name, "' must be an inline table { ... }")
+        return r
+    }
+    let inner = pkg_trim(str_slice(s, 1, n - 1))
+    let in_len = str_len(inner)
+    if in_len == 0 {
+        r[3] = safe_cat3("dependency '", dep_name, "' table is empty")
+        return r
+    }
+    let mut has_p = false
+    let mut has_g = false
+    let mut has_r = false
+    let mut pv = ""
+    let mut gv = ""
+    let mut rv = ""
+    let mut i = 0
+    while i < in_len
+        invariant i >= 0 && i <= in_len && r.len >= 4
+        decreases in_len - i
+    {
+        let st = i
+        let mut in_q = false
+        while i < in_len && !(str_byte_at(inner, i) == 44 && !in_q)
+            invariant i >= st && i <= in_len
+            decreases in_len - i
+        {
+            if str_byte_at(inner, i) == 34 { in_q = !in_q }
+            i = i + 1
+        }
+        let item = pkg_trim(str_slice(inner, st, i))
+        if str_len(item) > 0 {
+            let eq = pkg_find_byte(item, 61)
+            if eq <= 0 {
+                r[3] = safe_cat3("malformed entry in dependency '", dep_name, "'")
+                return r
+            }
+            let k = pkg_trim(str_slice(item, 0, eq))
+            let v = pkg_parse_qstr(str_slice(item, eq + 1, str_len(item)))
+            if v == "\n" {
+                r[3] = safe_cat4("invalid string for '", dep_name, ".", safe_cat(k, "'"))
+                return r
+            }
+            if k == "path" {
+                if has_p {
+                    r[3] = safe_cat3("duplicate key 'path' in dependency '", dep_name, "'")
+                    return r
+                }
+                has_p = true
+                pv = v
+            } else if k == "git" {
+                if has_g {
+                    r[3] = safe_cat3("duplicate key 'git' in dependency '", dep_name, "'")
+                    return r
+                }
+                has_g = true
+                gv = v
+            } else if k == "rev" {
+                if has_r {
+                    r[3] = safe_cat3("duplicate key 'rev' in dependency '", dep_name, "'")
+                    return r
+                }
+                has_r = true
+                rv = v
+            } else {
+                r[3] = safe_cat4("unknown key '", k, "' in dependency '", safe_cat(dep_name, "'"))
+                return r
+            }
+        }
+        if i < in_len { i = i + 1 }
+    }
+    if has_p == has_g {
+        r[3] = safe_cat3("dependency '", dep_name, "' must specify exactly one of 'path' or 'git'")
+        return r
+    }
+    if has_p {
+        if has_r {
+            r[3] = safe_cat3("path dependency '", dep_name, "' must not specify 'rev'")
+            return r
+        }
+        if str_len(pv) == 0 || pkg_has_bad_chars(pv, false) {
+            r[3] = safe_cat3("invalid dependency path for '", dep_name, "'")
+            return r
+        }
+        r[0] = "path"
+        r[1] = pv
+        return r
+    }
+    if !pkg_valid_git_url(gv) {
+        r[3] = safe_cat3("invalid git URL for '", dep_name, "'")
+        return r
+    }
+    if !pkg_valid_hex40(rv) {
+        r[3] = safe_cat4("git dependency '", dep_name, "' must pin an exact 40-character hex commit rev (got '", safe_cat(rv, "')"))
+        return r
+    }
+    r[0] = "git"
+    r[1] = gv
+    r[2] = pkg_lower_hex(rv)
+    return r
+}
+
+// Package file listing, contracts_sha256, and Stage 1-3 verification
+
+fn pkg_list_krb_files(pkg_dir str) str {
+    if str_len(pkg_dir) == 0 || pkg_has_bad_chars(pkg_dir, false) { return "" }
+    let cmd = safe_cat3("(cd '", pkg_dir, "' && find . \\( -name .git -o -name .kerb \\) -prune -o -type f -name '*.krb' -print | sed 's|^\\./||' | LC_ALL=C sort)")
+    return pkg_exec_out(cmd)
+}
+
+fn pkg_write_str(path str, txt str) int {
+    if str_len(path) == 0 { return 1 }
+    let r = fs_write(path, txt)
+    match r { ok(b) => { return 0 } err(e) => { return 1 } }
+}
+
+fn pkg_append_str(path str, txt str) int {
+    if str_len(path) == 0 { return 1 }
+    let r = fs_append(path, txt)
+    match r { ok(b) => { return 0 } err(e) => { return 1 } }
+}
+
+fn pkg_contracts_sha256(pkg_dir str) str {
+    let listing = pkg_list_krb_files(pkg_dir)
+    let tmp = safe_cat3("/tmp/kerb_csig_", int_to_str(getpid()), ".txt")
+    pkg_write_str(tmp, "")
+    let ln = str_len(listing)
+    let mut p = 0
+    while p < ln
+        invariant p >= 0 && p <= ln
+        decreases ln - p
+    {
+        let nl = pkg_next_line_end(listing, ln, p)
+        let rel = pkg_trim(str_slice(listing, p, nl))
+        if str_len(rel) > 0 {
+            let full = safe_cat3(pkg_dir, "/", rel)
+            let c = new_compiler()
+            parse_single_file(c, full)
+            if has_err(c) {
+                pkg_exec_status(safe_cat("rm -f ", tmp))
+                return ""
+            }
+            pkg_append_str(tmp, safe_cat3("FILE ", rel, "\n"))
+            let mut sc = -1
+            if c.meta.len > 11 { sc = c.meta[11] }
+            let mut ssteps = 0
+            while sc >= 0 && ssteps < 512
+                invariant ssteps >= 0 && ssteps <= 512
+                decreases 512 - ssteps
+            {
+                let sd = ls_val(c, sc)
+                let mut fdefs = ""
+                let mut fc = node_a(c, sd)
+                let mut first = true
+                let mut fsteps = 0
+                while fc >= 0 && fsteps < 64
+                    invariant fsteps >= 0 && fsteps <= 64
+                    decreases 64 - fsteps
+                {
+                    let fd = ls_val(c, fc)
+                    if !first { fdefs = safe_cat(fdefs, ",") }
+                    fdefs = safe_cat4(fdefs, node_s(c, fd), ":", type_ast_sig(c, node_a(c, fd), 0))
+                    first = false
+                    fc = ls_next(c, fc)
+                    fsteps = fsteps + 1
+                }
+                pkg_append_str(tmp, safe_cat4("STRUCT ", node_s(c, sd), " ", safe_cat(fdefs, "\n")))
+                sc = ls_next(c, sc)
+                ssteps = ssteps + 1
+            }
+            let mut fnc = -1
+            if c.meta.len > 9 { fnc = c.meta[9] }
+            let mut fnsteps = 0
+            while fnc >= 0 && fnsteps < 1024
+                invariant fnsteps >= 0 && fnsteps <= 1024
+                decreases 1024 - fnsteps
+            {
+                let fnd = ls_val(c, fnc)
+                let mut pdefs = ""
+                let mut pc = node_a(c, fnd)
+                let mut pfirst = true
+                let mut psteps = 0
+                while pc >= 0 && psteps < 64
+                    invariant psteps >= 0 && psteps <= 64
+                    decreases 64 - psteps
+                {
+                    let pm = ls_val(c, pc)
+                    if !pfirst { pdefs = safe_cat(pdefs, ",") }
+                    pdefs = safe_cat4(pdefs, node_s(c, pm), ":", type_ast_sig(c, node_a(c, pm), 0))
+                    pfirst = false
+                    pc = ls_next(c, pc)
+                    psteps = psteps + 1
+                }
+                let ret_s = type_ast_sig(c, node_b(c, fnd), 0)
+                if fn_is_spec(c, fnd) {
+                    let bsig = ast_block_sig(c, node_d(c, fnd), 0)
+                    pkg_append_str(tmp, safe_cat4(safe_cat4("SPEC ", node_s(c, fnd), "(", pdefs), ")->", ret_s, safe_cat3(" ", bsig, "\n")))
+                } else {
+                    let mut reqs = ""
+                    let mut enss = ""
+                    let mut rf = true
+                    let mut ef = true
+                    let mut cc = node_c(c, fnd)
+                    let mut csteps = 0
+                    while cc >= 0 && csteps < 64
+                        invariant csteps >= 0 && csteps <= 64
+                        decreases 64 - csteps
+                    {
+                        let cl = ls_val(c, cc)
+                        let es = ast_expr_sig(c, node_a(c, cl), 0)
+                        if node_s(c, cl) == "requires" {
+                            if !rf { reqs = safe_cat(reqs, ";") }
+                            reqs = safe_cat(reqs, es)
+                            rf = false
+                        } else {
+                            if !ef { enss = safe_cat(enss, ";") }
+                            enss = safe_cat(enss, es)
+                            ef = false
+                        }
+                        cc = ls_next(c, cc)
+                        csteps = csteps + 1
+                    }
+                    let tail = safe_cat4(" R[", reqs, "] E[", safe_cat(enss, "]\n"))
+                    pkg_append_str(tmp, safe_cat4(safe_cat4("FN ", node_s(c, fnd), "(", pdefs), ")->", ret_s, tail))
+                }
+                fnc = ls_next(c, fnc)
+                fnsteps = fnsteps + 1
+            }
+        }
+        if nl < ln { p = nl + 1 } else { p = ln }
+    }
+    let h = pkg_trim_nl(pkg_exec_out(safe_cat3("sha256sum ", tmp, " | cut -d' ' -f1")))
+    pkg_exec_status(safe_cat("rm -f ", tmp))
+    if str_len(h) == 64 { return h }
+    return ""
+}
+
+fn pkg_verify_dir(pkg_dir str, pkg_name str, dual_solver bool, z3bin str, c5bin str) str {
+    let listing = pkg_list_krb_files(pkg_dir)
+    let ln = str_len(listing)
+    if ln == 0 {
+        return safe_cat4("[PKG ERROR] package '", pkg_name, "' contains no .krb source files: ", pkg_dir)
+    }
+    let mut p = 0
+    let mut count = 0
+    while p < ln
+        invariant p >= 0 && p <= ln && count >= 0 && count <= p
+        decreases ln - p
+    {
+        let nl = pkg_next_line_end(listing, ln, p)
+        let rel = pkg_trim(str_slice(listing, p, nl))
+        if str_len(rel) > 0 {
+            count = count + 1
+            let full = safe_cat3(pkg_dir, "/", rel)
+            let c = new_compiler()
+            let mut st = c
+            if st.diag.len <= 11 || st.meta.len <= 27 {
+                return "[PKG ERROR] compiler state initialization failed"
+            }
+            if dual_solver { st.meta[27] = 1 } else { st.meta[27] = 0 }
+            st.diag[8] = z3bin
+            st.diag[11] = c5bin
+            parse_program_file(c, full)
+            if has_err(c) { return safe_cat4("[PKG ERROR] package '", pkg_name, "' failed Stage 1: ", c.diag[3]) }
+            typecheck_program(c)
+            if has_err(c) { return safe_cat4("[PKG ERROR] package '", pkg_name, "' failed Stage 2: ", c.diag[3]) }
+            verify_program(c)
+            if has_err(c) { return safe_cat4("[PKG ERROR] package '", pkg_name, "' failed Stage 3: ", c.diag[3]) }
+        }
+        if nl < ln { p = nl + 1 } else { p = ln }
+    }
+    if count == 0 {
+        return safe_cat4("[PKG ERROR] package '", pkg_name, "' contains no .krb source files: ", pkg_dir)
+    }
+    return ""
+}
+
+fn pkg_git_clone_pinned(url str, rev str, dest str, pkg_name str) str {
+    if pkg_has_bad_chars(url, true) || !pkg_valid_hex40(rev) || pkg_has_bad_chars(dest, false) {
+        return safe_cat3("[PKG ERROR] invalid git coordinates for package '", pkg_name, "'")
+    }
+    let parent = path_dirname(dest)
+    pkg_exec_status(safe_cat3("mkdir -p '", parent, "'"))
+    if pkg_is_dir(dest) {
+        let hs = pkg_exec_out(safe_cat3("git -c core.hooksPath=/dev/null -C '", dest, "' rev-parse HEAD 2>/dev/null"))
+        if pkg_lower_hex(pkg_trim_nl(hs)) == rev { return "" }
+        pkg_exec_status(safe_cat3("rm -rf '", dest, "'"))
+    }
+    let c1 = safe_cat4("git -c core.hooksPath=/dev/null clone --no-checkout '", url, "' '", safe_cat(dest, "' >/dev/null 2>&1"))
+    if pkg_exec_status(c1) != 0 {
+        return safe_cat4("[PKG ERROR] failed to clone git dependency '", pkg_name, "' from '", safe_cat(url, "'"))
+    }
+    let c2 = safe_cat4("git -c core.hooksPath=/dev/null -C '", dest, "' checkout --detach ", safe_cat(rev, " >/dev/null 2>&1"))
+    if pkg_exec_status(c2) != 0 {
+        return safe_cat4("[PKG ERROR] failed to checkout pinned rev '", rev, "' for '", safe_cat(pkg_name, "'"))
+    }
+    let hs2 = pkg_exec_out(safe_cat3("git -c core.hooksPath=/dev/null -C '", dest, "' rev-parse HEAD 2>/dev/null"))
+    let hd = pkg_lower_hex(pkg_trim_nl(hs2))
+    if str_len(hd) != 40 {
+        return safe_cat3("[PKG ERROR] failed to verify HEAD for '", pkg_name, "'")
+    }
+    if hd != rev {
+        return safe_cat4("[PKG ERROR] checked-out HEAD mismatch for '", pkg_name, "': expected ", rev)
+    }
+    return ""
+}
+
+fn pkg_format_json_list(rows Slice<str>, cnt int) str
+    requires rows.len >= 512 && cnt >= 0 && cnt <= 64
+{
+    let mut out = "["
+    let mut i = 0
+    while i < cnt && i < 64
+        invariant i >= 0 && i <= 64 && rows.len >= 512
+        decreases 64 - i
+    {
+        if i > 0 { out = safe_cat(out, ", ") }
+        let b = i * 7
+        out = safe_cat4(out, "{\"name\": ", json_escape(rows[b]), safe_cat3(", \"version\": ", json_escape(rows[b + 1]), ""))
+        out = safe_cat4(out, ", \"source\": ", json_escape(rows[b + 2]), safe_cat3(", \"entry\": ", json_escape(rows[b + 3]), ""))
+        out = safe_cat4(out, ", \"tree_sha256\": ", json_escape(rows[b + 4]), safe_cat3(", \"contracts_sha256\": ", json_escape(rows[b + 5]), ""))
+        out = safe_cat3(out, ", \"verified_by\": ", safe_cat(json_escape(rows[b + 6]), "}"))
+        i = i + 1
+    }
+    return safe_cat(out, "]")
+}
+
+fn pkg_emit_json(status str, cmd str, rows Slice<str>, cnt int, err_msg str, dual bool, path str) int
+    requires rows.len >= 512 && cnt >= 0 && cnt <= 64
+{
+    let mut j = safe_cat4("{\"status\": ", json_escape(status), ", \"command\": ", json_escape(safe_cat("pkg ", cmd)))
+    j = safe_cat3(j, ", \"packages\": ", pkg_format_json_list(rows, cnt))
+    if str_len(path) > 0 { j = safe_cat3(j, ", \"path\": ", json_escape(path)) } else { j = safe_cat(j, ", \"path\": null") }
+    if str_len(err_msg) > 0 { j = safe_cat3(j, ", \"error\": ", json_escape(err_msg)) } else { j = safe_cat(j, ", \"error\": null") }
+    if dual {
+        j = safe_cat(j, ", \"solvers\": [\"z3\", \"cvc5\"]}\n")
+    } else {
+        j = safe_cat(j, ", \"solvers\": [\"z3\"]}\n")
+    }
+    print(j)
+    return 0
+}
+
+fn pkg_sort_rows(rows Slice<str>, cnt int) Slice<str>
+    requires rows.len >= 512 && cnt >= 0 && cnt <= 64
+    ensures result.len >= 512
+{
+    let mut m = rows
+    let mut a = 0
+    while a < cnt
+        invariant a >= 0 && a <= cnt && m.len >= 512
+        decreases cnt - a
+    {
+        let mut b = a + 1
+        while b < cnt
+            invariant b >= a + 1 && b <= cnt && m.len >= 512
+            decreases cnt - b
+        {
+            if str_less(m[b * 7], m[a * 7]) {
+                let mut k = 0
+                while k < 7
+                    invariant k >= 0 && k <= 7 && m.len >= 512
+                    decreases 7 - k
+                {
+                    let tmp = m[a * 7 + k]
+                    m[a * 7 + k] = m[b * 7 + k]
+                    m[b * 7 + k] = tmp
+                    k = k + 1
+                }
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return m
+}
+
+fn pkg_load_all_lock(lock_txt str) Slice<str>
+    ensures result.len >= 516
+{
+    let mut rows = slice_zeros_str(516)
+    let n = str_len(lock_txt)
+    let mut p = 0
+    let mut cnt = 0
+    let mut in_pkg = false
+    let mut cur = slice_zeros_str(7)
+    while p < n
+        invariant p >= 0 && p <= n && cnt >= 0 && cnt <= 64 && rows.len >= 516 && cur.len >= 7
+        decreases n - p
+    {
+        let nl = pkg_next_line_end(lock_txt, n, p)
+        let line = pkg_trim(pkg_strip_comment(str_slice(lock_txt, p, nl)))
+        if line == "[[package]]" {
+            if in_pkg && str_len(cur[0]) > 0 && cnt < 64 {
+                let mut k = 0
+                while k < 7
+                    invariant k >= 0 && k <= 7 && rows.len >= 516 && cur.len >= 7
+                    decreases 7 - k
+                {
+                    rows[cnt * 7 + k] = cur[k]
+                    k = k + 1
+                }
+                cnt = cnt + 1
+            }
+            cur = slice_zeros_str(7)
+            in_pkg = true
+        } else if in_pkg && str_len(line) > 0 {
+            let eq = pkg_find_byte(line, 61)
+            if eq > 0 {
+                let key = pkg_trim(str_slice(line, 0, eq))
+                let val = pkg_parse_qstr(str_slice(line, eq + 1, str_len(line)))
+                if val != "\n" {
+                    if key == "name" { cur[0] = val }
+                    else if key == "version" { cur[1] = val }
+                    else if key == "source" { cur[2] = val }
+                    else if key == "entry" { cur[3] = val }
+                    else if key == "tree_sha256" { cur[4] = pkg_lower_hex(val) }
+                    else if key == "contracts_sha256" { cur[5] = pkg_lower_hex(val) }
+                    else if key == "verified_by" { cur[6] = val }
+                }
+            }
+        }
+        if nl < n { p = nl + 1 } else { p = n }
+    }
+    if in_pkg && str_len(cur[0]) > 0 && cnt < 64 {
+        let mut k = 0
+        while k < 7
+            invariant k >= 0 && k <= 7 && rows.len >= 516 && cur.len >= 7
+            decreases 7 - k
+        {
+            rows[cnt * 7 + k] = cur[k]
+            k = k + 1
+        }
+        cnt = cnt + 1
+    }
+    rows[512] = int_to_str(cnt)
+    return rows
+}
+
+fn pkg_write_lock(lock_path str, rows Slice<str>, cnt int) int
+    requires rows.len >= 512 && cnt >= 0 && cnt <= 64
+{
+    let mut txt = "# Generated by kerbc pkg install. Do not edit.\nlock_version = 1\n"
+    let mut i = 0
+    while i < cnt && i < 64
+        invariant i >= 0 && i <= 64 && rows.len >= 512
+        decreases 64 - i
+    {
+        let b = i * 7
+        txt = safe_cat(txt, "\n[[package]]\n")
+        txt = safe_cat4(txt, "name = \"", rows[b], "\"\n")
+        txt = safe_cat4(txt, "version = \"", rows[b + 1], "\"\n")
+        txt = safe_cat4(txt, "source = \"", rows[b + 2], "\"\n")
+        txt = safe_cat4(txt, "entry = \"", rows[b + 3], "\"\n")
+        txt = safe_cat4(txt, "tree_sha256 = \"", rows[b + 4], "\"\n")
+        txt = safe_cat4(txt, "contracts_sha256 = \"", rows[b + 5], "\"\n")
+        txt = safe_cat4(txt, "verified_by = \"", rows[b + 6], "\"\n")
+        i = i + 1
+    }
+    pkg_write_str(lock_path, txt)
+    return 0
+}
+
+fn pkg_cmd_init(name str, json_mode bool) int {
+    let empty = slice_zeros_str(512)
+    if !pkg_valid_name(name) {
+        let msg = safe_cat3("[PKG ERROR] invalid package name '", name, "' (must match [a-z][a-z0-9_]*)")
+        if json_mode { pkg_emit_json("failed", "init", empty, 0, msg, false, "") } else { print(safe_cat(msg, "\n")) }
+        return 1
+    }
+    if pkg_fs_exists("kerb.toml") {
+        let msg = "[PKG ERROR] kerb.toml already exists"
+        if json_mode { pkg_emit_json("failed", "init", empty, 0, msg, false, "") } else { print(safe_cat(msg, "\n")) }
+        return 1
+    }
+    exec_cmd_status("mkdir -p src")
+    let mt = safe_cat4("[package]\nname = \"", name, "\"\nversion = \"0.1.0\"\nentry = \"src/main.krb\"\n\n[dependencies]\n", "")
+    pkg_write_str("kerb.toml", mt)
+    if !pkg_fs_exists("src/main.krb") {
+        pkg_write_str("src/main.krb", safe_cat4("fn main() int {\n    print(\"hello from ", name, "\\n\")\n    return 0\n}\n", ""))
+    }
+    let mp = pkg_abs_path("kerb.toml")
+    if json_mode { pkg_emit_json("ok", "init", empty, 0, "", false, mp) } else { print(safe_cat3("[INIT] created ", mp, " and src/main.krb\n")) }
+    return 0
+}
+
+fn pkg_resolve_rec_sub(ctx PkgCtx, base_dir str, dep_name str, dep_kind str, dep_val str, dep_rev str, pkg_cache str, vtop int, dual bool, z3bin str, c5bin str, depth int) str
+    requires ctx.rows.len >= 512 && ctx.state.len >= 8 && ctx.visiting.len >= 64 && ctx.staged.len >= 64 && vtop >= 0 && vtop <= 64 && depth >= 0 && depth <= 32
+{
+    return pkg_resolve_rec(ctx, base_dir, dep_name, dep_kind, dep_val, dep_rev, pkg_cache, vtop, dual, z3bin, c5bin, depth)
+}
+
+fn pkg_resolve_rec(ctx PkgCtx, base_dir str, dep_name str, dep_kind str, dep_val str, dep_rev str, pkg_cache str, vtop int, dual bool, z3bin str, c5bin str, depth int) str
+    requires ctx.rows.len >= 512 && ctx.state.len >= 8 && ctx.visiting.len >= 64 && ctx.staged.len >= 64 && vtop >= 0 && vtop <= 64 && depth >= 0 && depth <= 32
+{
+    if depth >= 32 { return "[PKG ERROR] dependency depth exceeded" }
+    let mut mc = ctx
+    let mut vi = 0
+    while vi < vtop && vi < 64
+        invariant vi >= 0 && vi <= 64 && mc.visiting.len >= 64
+        decreases 64 - vi
+    {
+        if mc.visiting[vi] == dep_name { return safe_cat3("[PKG ERROR] circular package dependency involving '", dep_name, "'") }
+        vi = vi + 1
+    }
+    let cur_cnt = mc.state[0]
+    let mut ei = 0
+    while ei < cur_cnt && ei < 64
+        invariant ei >= 0 && ei <= 64 && mc.rows.len >= 512
+        decreases 64 - ei
+    {
+        if mc.rows[ei * 7] == dep_name { return "" }
+        ei = ei + 1
+    }
+    let mut dep_dir = ""
+    let mut source = ""
+    if dep_kind == "path" {
+        if str_len(dep_val) > 0 && str_byte_at(dep_val, 0) == 47 {
+            dep_dir = path_normalize(dep_val)
+        } else {
+            dep_dir = path_normalize(safe_cat3(base_dir, "/", dep_val))
+        }
+        if !pkg_is_dir(dep_dir) {
+            return safe_cat4("[PKG ERROR] path dependency '", dep_name, "' not found: ", dep_dir)
+        }
+        source = safe_cat("path:", dep_val)
+    } else {
+        dep_dir = path_normalize(safe_cat4(pkg_cache, "/", dep_name, safe_cat("@", dep_rev)))
+        if !pkg_is_dir(dep_dir) {
+            let sc = mc.state[1]
+            if sc >= 0 && sc < 64 {
+                mc.staged[sc] = dep_dir
+                mc.state[1] = sc + 1
+            }
+        }
+        let gerr = pkg_git_clone_pinned(dep_val, dep_rev, dep_dir, dep_name)
+        if str_len(gerr) > 0 { return gerr }
+        source = safe_cat4("git+", dep_val, "#", dep_rev)
+    }
+    let dm = pkg_parse_manifest(safe_cat(dep_dir, "/kerb.toml"))
+    if str_len(dm[3]) > 0 { return dm[3] }
+    let mut sub_cnt = parse_uint_dec(dm[4])
+    if sub_cnt > 64 { sub_cnt = 64 }
+    if vtop < 64 {
+        mc.visiting[vtop] = dep_name
+        let mut si = 0
+        while si < sub_cnt && si < 64
+            invariant si >= 0 && si <= 64 && dm.len >= 264 && mc.rows.len >= 512 && mc.state.len >= 8 && mc.visiting.len >= 64 && mc.staged.len >= 64
+            decreases 64 - si
+        {
+            let b = 8 + si * 4
+            let serr = pkg_resolve_rec_sub(mc, dep_dir, dm[b], dm[b + 1], dm[b + 2], dm[b + 3], pkg_cache, vtop + 1, dual, z3bin, c5bin, depth + 1)
+            if str_len(serr) > 0 { return serr }
+            si = si + 1
+        }
+    }
+    let verr = pkg_verify_dir(dep_dir, dep_name, dual, z3bin, c5bin)
+    if str_len(verr) > 0 { return verr }
+    let tsha = pkg_tree_sha256(dep_dir)
+    let csha = pkg_contracts_sha256(dep_dir)
+    if str_len(tsha) != 64 || str_len(csha) != 64 {
+        return safe_cat3("[PKG ERROR] failed to compute SHA-256 hashes for package '", dep_name, "'")
+    }
+    let idx = mc.state[0]
+    if idx < 0 || idx >= 64 { return "[PKG ERROR] locked package limit exceeded (max 64)" }
+    let mut solver_tag = "z3 (kerbc 2.4.0)"
+    if dual { solver_tag = "z3+cvc5 (kerbc 2.4.0)" }
+    mc.rows[idx * 7] = dep_name
+    mc.rows[idx * 7 + 1] = dm[1]
+    mc.rows[idx * 7 + 2] = source
+    mc.rows[idx * 7 + 3] = dm[2]
+    mc.rows[idx * 7 + 4] = tsha
+    mc.rows[idx * 7 + 5] = csha
+    mc.rows[idx * 7 + 6] = solver_tag
+    mc.state[0] = idx + 1
+    return ""
+}
+
+fn pkg_cmd_install(dual bool, json_mode bool, z3bin str, c5bin str) int {
+    let root = pkg_abs_path(".")
+    let rows = slice_zeros_str(512)
+    let mf = pkg_parse_manifest(safe_cat(root, "/kerb.toml"))
+    if str_len(mf[3]) > 0 {
+        if json_mode { pkg_emit_json("failed", "install", rows, 0, mf[3], dual, "") } else { print(safe_cat(mf[3], "\n")) }
+        return 1
+    }
+    let pkg_cache = safe_cat(root, "/.kerb/pkg")
+    let had_kerb = pkg_is_dir(safe_cat(root, "/.kerb"))
+    let had_cache = pkg_is_dir(pkg_cache)
+    let mut vis = slice_zeros_str(64)
+    vis[0] = mf[0]
+    let ctx = PkgCtx { rows: rows, state: slice_zeros_int(8), visiting: vis, staged: slice_zeros_str(64) }
+    let mut dep_cnt = parse_uint_dec(mf[4])
+    if dep_cnt > 64 { dep_cnt = 64 }
+    let mut err_msg = ""
+    let mut di = 0
+    while di < dep_cnt && di < 64 && str_len(err_msg) == 0
+        invariant di >= 0 && di <= 64 && mf.len >= 264 && ctx.rows.len >= 512 && ctx.state.len >= 8 && ctx.visiting.len >= 64 && ctx.staged.len >= 64
+        decreases 64 - di
+    {
+        let b = 8 + di * 4
+        err_msg = pkg_resolve_rec(ctx, root, mf[b], mf[b + 1], mf[b + 2], mf[b + 3], pkg_cache, 1, dual, z3bin, c5bin, 0)
+        di = di + 1
+    }
+    if str_len(err_msg) > 0 {
+        let sc = ctx.state[1]
+        let mut si = 0
+        while si < sc && si < 64
+            invariant si >= 0 && si <= 64 && ctx.staged.len >= 64
+            decreases 64 - si
+        {
+            if str_len(ctx.staged[si]) > 0 { pkg_exec_status(safe_cat3("rm -rf '", ctx.staged[si], "'")) }
+            si = si + 1
+        }
+        if !had_cache && pkg_is_dir(pkg_cache) { pkg_exec_status(safe_cat3("rm -rf '", pkg_cache, "'")) }
+        if !had_kerb && pkg_is_dir(safe_cat(root, "/.kerb")) { pkg_exec_status(safe_cat3("rmdir '", safe_cat(root, "/.kerb"), "' 2>/dev/null")) }
+        if json_mode { pkg_emit_json("failed", "install", ctx.rows, 0, err_msg, dual, "") } else { print(safe_cat(err_msg, "\n")) }
+        return 1
+    }
+    let mut cnt = ctx.state[0]
+    if cnt < 0 { cnt = 0 }
+    if cnt > 64 { cnt = 64 }
+    let sorted = pkg_sort_rows(ctx.rows, cnt)
+    pkg_write_lock(safe_cat(root, "/kerb.lock"), sorted, cnt)
+    if json_mode {
+        pkg_emit_json("verified", "install", sorted, cnt, "", dual, "")
+    } else {
+        print(safe_cat3("[LOCKED] ", int_to_str(cnt), " package(s) verified and written to kerb.lock\n"))
+    }
+    return 0
+}
+
+fn pkg_cmd_verify(dual bool, json_mode bool, z3bin str, c5bin str) int {
+    let root = pkg_abs_path(".")
+    let empty = slice_zeros_str(512)
+    let mf = pkg_parse_manifest(safe_cat(root, "/kerb.toml"))
+    if str_len(mf[3]) > 0 {
+        if json_mode { pkg_emit_json("failed", "verify", empty, 0, mf[3], dual, "") } else { print(safe_cat(mf[3], "\n")) }
+        return 1
+    }
+    let lock_path = safe_cat(root, "/kerb.lock")
+    if str_len(lock_path) == 0 {
+        if json_mode { pkg_emit_json("failed", "verify", empty, 0, "[PKG ERROR] invalid kerb.lock path", dual, "") } else { print("[PKG ERROR] invalid kerb.lock path\n") }
+        return 1
+    }
+    let lr = fs_read(lock_path)
+    let mut lock_txt = ""
+    match lr {
+        ok(s) => { lock_txt = s }
+        err(e) => {
+            let msg = safe_cat3("[PKG ERROR] missing kerb.lock at ", lock_path, "; run 'kerbc pkg install' first")
+            if json_mode { pkg_emit_json("failed", "verify", empty, 0, msg, dual, "") } else { print(safe_cat(msg, "\n")) }
+            return 1
+        }
+    }
+    let loaded = pkg_load_all_lock(lock_txt)
+    let mut cnt = parse_uint_dec(loaded[512])
+    if cnt > 64 { cnt = 64 }
+    let mut dep_cnt = parse_uint_dec(mf[4])
+    if dep_cnt > 64 { dep_cnt = 64 }
+    let mut di = 0
+    while di < dep_cnt && di < 64
+        invariant di >= 0 && di <= 64 && mf.len >= 264 && loaded.len >= 516
+        decreases 64 - di
+    {
+        let want = mf[8 + di * 4]
+        let mut found = false
+        let mut li = 0
+        while li < cnt && li < 64
+            invariant li >= 0 && li <= 64 && loaded.len >= 516
+            decreases 64 - li
+        {
+            if loaded[li * 7] == want { found = true }
+            li = li + 1
+        }
+        if !found {
+            let msg = safe_cat3("[PKG ERROR] dependency '", want, "' from kerb.toml is missing from kerb.lock")
+            if json_mode { pkg_emit_json("failed", "verify", empty, 0, msg, dual, "") } else { print(safe_cat(msg, "\n")) }
+            return 1
+        }
+        di = di + 1
+    }
+    let mut i = 0
+    while i < cnt && i < 64
+        invariant i >= 0 && i <= 64 && loaded.len >= 516
+        decreases 64 - i
+    {
+        let b = i * 7
+        let pname = loaded[b]
+        let pdir = pkg_dir_for_source(root, pname, loaded[b + 2])
+        if str_len(pdir) == 0 || !pkg_is_dir(pdir) {
+            let msg = safe_cat4("[PKG ERROR] locked package '", pname, "' directory missing: ", pdir)
+            if json_mode { pkg_emit_json("failed", "verify", empty, 0, msg, dual, "") } else { print(safe_cat(msg, "\n")) }
+            return 1
+        }
+        let tsha = pkg_tree_sha256(pdir)
+        if tsha != loaded[b + 4] {
+            let msg = safe_cat4("[PKG ERROR] tree_sha256 mismatch for package '", pname, "' (expected ", safe_cat4(loaded[b + 4], ", got ", tsha, ")"))
+            if json_mode { pkg_emit_json("failed", "verify", empty, 0, msg, dual, "") } else { print(safe_cat(msg, "\n")) }
+            return 1
+        }
+        let csha = pkg_contracts_sha256(pdir)
+        if csha != loaded[b + 5] {
+            let msg = safe_cat4("[PKG ERROR] contracts_sha256 drift for package '", pname, "' (expected ", safe_cat4(loaded[b + 5], ", got ", csha, ")"))
+            if json_mode { pkg_emit_json("failed", "verify", empty, 0, msg, dual, "") } else { print(safe_cat(msg, "\n")) }
+            return 1
+        }
+        let verr = pkg_verify_dir(pdir, pname, dual, z3bin, c5bin)
+        if str_len(verr) > 0 {
+            if json_mode { pkg_emit_json("failed", "verify", empty, 0, verr, dual, "") } else { print(safe_cat(verr, "\n")) }
+            return 1
+        }
+        i = i + 1
+    }
+    let sorted = pkg_sort_rows(loaded, cnt)
+    if json_mode {
+        pkg_emit_json("verified", "verify", sorted, cnt, "", dual, "")
+    } else {
+        print(safe_cat3("[VERIFIED] ", int_to_str(cnt), " locked package(s)\n"))
+    }
+    return 0
+}
+
+fn pkg_cmd_list(json_mode bool) int {
+    let root = pkg_abs_path(".")
+    let lock_path = safe_cat(root, "/kerb.lock")
+    let empty = slice_zeros_str(512)
+    if str_len(lock_path) == 0 {
+        if json_mode { pkg_emit_json("failed", "list", empty, 0, "[PKG ERROR] invalid kerb.lock path", false, "") } else { print("[PKG ERROR] invalid kerb.lock path\n") }
+        return 1
+    }
+    let lr = fs_read(lock_path)
+    let mut lock_txt = ""
+    match lr {
+        ok(s) => { lock_txt = s }
+        err(e) => {
+            let msg = safe_cat3("[PKG ERROR] missing kerb.lock at ", lock_path, "; run 'kerbc pkg install' first")
+            if json_mode { pkg_emit_json("failed", "list", empty, 0, msg, false, "") } else { print(safe_cat(msg, "\n")) }
+            return 1
+        }
+    }
+    let loaded = pkg_load_all_lock(lock_txt)
+    let mut cnt = parse_uint_dec(loaded[512])
+    if cnt > 64 { cnt = 64 }
+    let sorted = pkg_sort_rows(loaded, cnt)
+    if json_mode {
+        pkg_emit_json("ok", "list", sorted, cnt, "", false, "")
+    } else {
+        let mut i = 0
+        while i < cnt && i < 64
+            invariant i >= 0 && i <= 64 && sorted.len >= 512
+            decreases 64 - i
+        {
+            let b = i * 7
+            let hpart = safe_cat4(" tree=", sorted[b + 4], " contracts=", safe_cat(sorted[b + 5], "\n"))
+            print(safe_cat4(sorted[b], " ", safe_cat4(sorted[b + 1], " (", sorted[b + 2], ")"), hpart))
+            i = i + 1
+        }
+    }
+    return 0
+}

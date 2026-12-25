@@ -1175,13 +1175,418 @@ fn build_cycle_msg(c Compiler, path str) str {
     return out
 }
 
+// Minimal package validators, TOML helpers & lockfile-verified import resolver
+
+fn pkg_trim_nl(s str) str {
+    let mut n = str_len(s)
+    while n > 0 && (str_byte_at(s, n - 1) == 10 || str_byte_at(s, n - 1) == 13)
+        invariant n >= 0 && n <= str_len(s)
+        decreases n
+    {
+        n = n - 1
+    }
+    return str_slice(s, 0, n)
+}
+
+fn pkg_trim(s str) str {
+    let n = str_len(s)
+    let mut a = 0
+    while a < n && (str_byte_at(s, a) == 32 || str_byte_at(s, a) == 9 || str_byte_at(s, a) == 13)
+        invariant a >= 0 && a <= n
+        decreases n - a
+    {
+        a = a + 1
+    }
+    let mut b = n
+    while b > a && (str_byte_at(s, b - 1) == 32 || str_byte_at(s, b - 1) == 9 || str_byte_at(s, b - 1) == 13)
+        invariant b >= a && b <= n
+        decreases b - a
+    {
+        b = b - 1
+    }
+    return str_slice(s, a, b)
+}
+
+fn pkg_has_bad_chars(s str, forbid_sp bool) bool {
+    let n = str_len(s)
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let ch = str_byte_at(s, i)
+        if ch == 59 || ch == 124 || ch == 38 || ch == 36 || ch == 96 || ch == 60 || ch == 62 || ch == 40 || ch == 41 || ch == 39 || ch == 34 || ch == 92 || ch == 10 || ch == 13 || ch == 0 {
+            return true
+        }
+        if forbid_sp && (ch == 32 || ch == 9) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn pkg_valid_name(s str) bool {
+    let n = str_len(s)
+    if n == 0 || n > 64 { return false }
+    let c0 = str_byte_at(s, 0)
+    if c0 < 97 || c0 > 122 { return false }
+    let mut i = 1
+    while i < n
+        invariant i >= 1 && i <= n
+        decreases n - i
+    {
+        let ch = str_byte_at(s, i)
+        if !((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn pkg_valid_hex40(s str) bool {
+    if str_len(s) != 40 { return false }
+    let mut i = 0
+    while i < 40
+        invariant i >= 0 && i <= 40
+        decreases 40 - i
+    {
+        let ch = str_byte_at(s, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102) || (ch >= 65 && ch <= 70)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn pkg_lower_hex(s str) str {
+    let n = str_len(s)
+    let mut out = ""
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let ch = str_byte_at(s, i)
+        if ch == 65 { out = safe_cat(out, "a") }
+        else if ch == 66 { out = safe_cat(out, "b") }
+        else if ch == 67 { out = safe_cat(out, "c") }
+        else if ch == 68 { out = safe_cat(out, "d") }
+        else if ch == 69 { out = safe_cat(out, "e") }
+        else if ch == 70 { out = safe_cat(out, "f") }
+        else { out = safe_cat(out, str_slice(s, i, i + 1)) }
+        i = i + 1
+    }
+    return out
+}
+
+fn pkg_valid_rel_segs(s str, forbid_sp bool) bool {
+    let n = str_len(s)
+    if n == 0 || pkg_has_bad_chars(s, forbid_sp) || str_byte_at(s, 0) == 47 { return false }
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let st = i
+        while i < n && str_byte_at(s, i) != 47
+            invariant i >= st && i <= n
+            decreases n - i
+        {
+            i = i + 1
+        }
+        let seg = str_slice(s, st, i)
+        if str_len(seg) == 0 || seg == "." || seg == ".." { return false }
+        if i < n {
+            i = i + 1
+            if i == n { return false }
+        }
+    }
+    return true
+}
+
+fn pkg_ends_with_krb(s str) bool {
+    let n = str_len(s)
+    return n >= 4 && str_slice(s, n - 4, n) == ".krb"
+}
+
+fn pkg_valid_entry(s str) bool {
+    return pkg_ends_with_krb(s) && pkg_valid_rel_segs(s, false)
+}
+
+fn is_pkg_import(s str) bool {
+    let n = str_len(s)
+    if n == 0 { return false }
+    if n >= 4 && str_slice(s, n - 4, n) == ".krb" { return false }
+    if n >= 5 && str_slice(s, n - 5, n) == ".kerb" { return false }
+    if str_byte_at(s, 0) == 47 { return false }
+    if n >= 2 && str_slice(s, 0, 2) == "./" { return false }
+    if n >= 3 && str_slice(s, 0, 3) == "../" { return false }
+    return true
+}
+
+fn pkg_strip_comment(line str) str {
+    let n = str_len(line)
+    let mut in_q = false
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let ch = str_byte_at(line, i)
+        if ch == 34 {
+            in_q = !in_q
+        } else if ch == 35 && !in_q {
+            return str_slice(line, 0, i)
+        }
+        i = i + 1
+    }
+    return line
+}
+
+fn pkg_find_byte(s str, b int) int
+    ensures result >= -1 && result < str_len(s)
+{
+    let n = str_len(s)
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        if str_byte_at(s, i) == b { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn pkg_find_last_byte(s str, b int) int
+    ensures result >= -1 && result < str_len(s)
+{
+    let mut i = str_len(s) - 1
+    while i >= 0
+        invariant i >= -1 && i < str_len(s)
+        decreases i + 1
+    {
+        if str_byte_at(s, i) == b { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fn pkg_parse_qstr(raw str) str {
+    let s = pkg_trim(raw)
+    let n = str_len(s)
+    if n < 2 || str_byte_at(s, 0) != 34 || str_byte_at(s, n - 1) != 34 { return "\n" }
+    let inner = str_slice(s, 1, n - 1)
+    if pkg_find_byte(inner, 34) >= 0 || pkg_find_byte(inner, 92) >= 0 || pkg_find_byte(inner, 10) >= 0 {
+        return "\n"
+    }
+    return inner
+}
+
+fn pkg_fs_exists(path str) bool {
+    if str_len(path) == 0 { return false }
+    let r = fs_read(path)
+    match r { ok(s) => { return true } err(e) => { return false } }
+}
+
+fn pkg_exec_status(cmd str) int {
+    if str_len(cmd) > 0 { return exec_cmd_status(cmd) }
+    return -1
+}
+
+fn pkg_exec_out(cmd str) str {
+    if str_len(cmd) > 0 {
+        let r = exec_cmd(cmd)
+        match r { ok(s) => { return s } err(e) => { return "" } }
+    }
+    return ""
+}
+
+fn pkg_is_dir(path str) bool {
+    if str_len(path) == 0 || pkg_has_bad_chars(path, false) { return false }
+    let cmd = safe_cat3("test -d '", path, "'")
+    return pkg_exec_status(cmd) == 0
+}
+
+fn pkg_abs_path(p str) str {
+    if str_len(p) > 0 && str_byte_at(p, 0) == 47 { return path_normalize(p) }
+    let pr = exec_cmd("pwd")
+    let mut cwd = "."
+    match pr { ok(s) => { cwd = pkg_trim_nl(s) } err(e) => {} }
+    if str_len(p) == 0 || p == "." { return cwd }
+    return path_normalize(safe_cat3(cwd, "/", p))
+}
+
+fn pkg_find_root(start_path str) str {
+    let ap = pkg_abs_path(start_path)
+    let mut cur = ap
+    if !pkg_is_dir(cur) { cur = path_dirname(cur) }
+    let mut steps = 0
+    while steps < 32
+        invariant steps >= 0 && steps <= 32
+        decreases 32 - steps
+    {
+        if pkg_fs_exists(safe_cat(cur, "/kerb.toml")) { return cur }
+        let par = path_dirname(cur)
+        if par == cur { return "" }
+        cur = par
+        steps = steps + 1
+    }
+    return ""
+}
+
+fn pkg_tree_sha256(pkg_dir str) str {
+    if str_len(pkg_dir) == 0 || pkg_has_bad_chars(pkg_dir, false) { return "" }
+    let cmd = safe_cat3("(cd '", pkg_dir, "' && find . \\( -name .git -o -name .kerb \\) -prune -o -type f \\( -name 'kerb.toml' -o -name '*.krb' \\) -print | sed 's|^\\./||' | LC_ALL=C sort | while IFS= read -r f; do sha256sum -- \"$f\"; done) | sha256sum | cut -d' ' -f1")
+    let h = pkg_trim_nl(pkg_exec_out(cmd))
+    if str_len(h) == 64 { return h }
+    return ""
+}
+
+fn pkg_dir_for_source(root str, name str, src str) str {
+    let sn = str_len(src)
+    if sn > 5 && str_slice(src, 0, 5) == "path:" {
+        let raw = str_slice(src, 5, sn)
+        if str_len(raw) > 0 && str_byte_at(raw, 0) == 47 { return path_normalize(raw) }
+        return path_normalize(safe_cat3(root, "/", raw))
+    }
+    if sn > 4 && str_slice(src, 0, 4) == "git+" {
+        let hi = pkg_find_last_byte(src, 35)
+        if hi >= 0 && hi < sn - 1 {
+            let rev = str_slice(src, hi + 1, sn)
+            return path_normalize(safe_cat4(root, "/.kerb/pkg/", name, safe_cat("@", rev)))
+        }
+    }
+    return ""
+}
+
+fn pkg_next_line_end(txt str, n int, pos int) int
+    requires n == str_len(txt) && pos >= 0 && pos <= n
+    ensures result >= pos && result <= n
+{
+    let mut j = pos
+    while j < n && str_byte_at(txt, j) != 10
+        invariant j >= pos && j <= n
+        decreases n - j
+    {
+        j = j + 1
+    }
+    return j
+}
+
+fn pkg_lookup_lock(lock_txt str, want_name str) Slice<str>
+    ensures result.len >= 7
+{
+    let n = str_len(lock_txt)
+    let mut p = 0
+    let mut cur = slice_zeros_str(7)
+    let mut in_pkg = false
+    while p < n
+        invariant p >= 0 && p <= n && cur.len >= 7
+        decreases n - p
+    {
+        let nl = pkg_next_line_end(lock_txt, n, p)
+        let line = pkg_trim(pkg_strip_comment(str_slice(lock_txt, p, nl)))
+        if line == "[[package]]" {
+            if in_pkg && cur[0] == want_name {
+                return cur
+            }
+            cur = slice_zeros_str(7)
+            in_pkg = true
+        } else if in_pkg && str_len(line) > 0 {
+            let eq = pkg_find_byte(line, 61)
+            if eq > 0 {
+                let key = pkg_trim(str_slice(line, 0, eq))
+                let val = pkg_parse_qstr(str_slice(line, eq + 1, str_len(line)))
+                if val != "\n" {
+                    if key == "name" { cur[0] = val }
+                    else if key == "version" { cur[1] = val }
+                    else if key == "source" { cur[2] = val }
+                    else if key == "entry" { cur[3] = val }
+                    else if key == "tree_sha256" { cur[4] = pkg_lower_hex(val) }
+                    else if key == "contracts_sha256" { cur[5] = pkg_lower_hex(val) }
+                    else if key == "verified_by" { cur[6] = val }
+                }
+            }
+        }
+        if nl < n { p = nl + 1 } else { p = n }
+    }
+    if in_pkg && cur[0] == want_name {
+        return cur
+    }
+    return slice_zeros_str(7)
+}
+
+fn pkg_resolve_import(c Compiler, importing_file str, imp_spec str) str {
+    let mut pkg_name = imp_spec
+    let mut sub = ""
+    let sl = pkg_find_byte(imp_spec, 47)
+    if sl >= 0 {
+        pkg_name = str_slice(imp_spec, 0, sl)
+        sub = str_slice(imp_spec, sl + 1, str_len(imp_spec))
+    }
+    if !pkg_valid_name(pkg_name) || (str_len(sub) > 0 && !pkg_valid_rel_segs(sub, true)) {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, imp_spec, safe_cat3("[PKG ERROR] invalid package import '", imp_spec, "'"))
+        return ""
+    }
+    let root = pkg_find_root(importing_file)
+    if str_len(root) == 0 {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, imp_spec, safe_cat3("[PKG ERROR] package import '", imp_spec, "' requires kerb.toml and kerb.lock in an enclosing directory"))
+        return ""
+    }
+    let lock_path = safe_cat(root, "/kerb.lock")
+    if str_len(lock_path) == 0 {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, "missing kerb.lock", "[PKG ERROR] invalid kerb.lock path")
+        return ""
+    }
+    let lr = fs_read(lock_path)
+    let mut lock_txt = ""
+    match lr {
+        ok(s) => { lock_txt = s }
+        err(e) => {
+            set_err(c, 1, importing_file, 1, 1, pkg_name, "missing kerb.lock", safe_cat3("[PKG ERROR] missing kerb.lock at ", lock_path, "; run 'kerbc pkg install' first"))
+            return ""
+        }
+    }
+    let ent = pkg_lookup_lock(lock_txt, pkg_name)
+    if ent[0] != pkg_name {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, "unlocked package", safe_cat4("[PKG ERROR] package '", pkg_name, "' is not locked in ", safe_cat(lock_path, "; run 'kerbc pkg install' first")))
+        return ""
+    }
+    let pdir = pkg_dir_for_source(root, pkg_name, ent[2])
+    if str_len(pdir) == 0 || !pkg_is_dir(pdir) {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, "missing package dir", safe_cat4("[PKG ERROR] locked package '", pkg_name, "' directory is missing: ", pdir))
+        return ""
+    }
+    let actual_tree = pkg_tree_sha256(pdir)
+    if actual_tree != ent[4] {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, "tree_sha256 mismatch", safe_cat4("[PKG ERROR] integrity check failed for package '", pkg_name, "': tree_sha256 mismatch (expected ", safe_cat4(ent[4], ", got ", actual_tree, ")")))
+        return ""
+    }
+    if str_len(sub) == 0 {
+        let ep = path_normalize(safe_cat3(pdir, "/", ent[3]))
+        if !pkg_fs_exists(ep) {
+            set_err(c, 1, importing_file, 1, 1, pkg_name, "missing entry", safe_cat4("[PKG ERROR] entry file missing for package '", pkg_name, "': ", ep))
+            return ""
+        }
+        return ep
+    }
+    let c1 = path_normalize(safe_cat4(pdir, "/src/", sub, ".krb"))
+    if pkg_fs_exists(c1) { return c1 }
+    let c2 = path_normalize(safe_cat4(pdir, "/", sub, ".krb"))
+    if pkg_fs_exists(c2) { return c2 }
+    set_err(c, 1, importing_file, 1, 1, pkg_name, "missing module", safe_cat4("[PKG ERROR] module '", imp_spec, "' not found in package '", safe_cat(pkg_name, "'")))
+    return ""
+}
+
 fn parse_import_target(c Compiler, path str, depth int) int
     requires depth >= 0 && depth <= 64
 {
-    return parse_module_rec(c, path, false, depth)
+    return parse_module_rec(c, path, false, depth, true)
 }
 
-fn parse_module_rec(c Compiler, path str, is_entry bool, depth int) int
+fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_imports bool) int
     requires depth >= 0 && depth <= 64
 {
     if has_err(c) { return 0 }
@@ -1221,8 +1626,18 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int) int
                         fail_tok(c, cur + 1, "string path after 'import'")
                         cur = end_tok
                     } else {
-                        let imp_path = resolve_import_path(path, tok_str(c, cur + 1))
-                        parse_import_target(c, imp_path, depth + 1)
+                        let raw_imp = tok_str(c, cur + 1)
+                        if follow_imports {
+                            let mut imp_path = ""
+                            if is_pkg_import(raw_imp) {
+                                imp_path = pkg_resolve_import(c, path, raw_imp)
+                            } else {
+                                imp_path = resolve_import_path(path, raw_imp)
+                            }
+                            if !has_err(c) && str_len(imp_path) > 0 {
+                                parse_import_target(c, imp_path, depth + 1)
+                            }
+                        }
                         cur = cur + 2
                     }
                 }
@@ -1277,5 +1692,9 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int) int
 }
 
 fn parse_program_file(c Compiler, entry_path str) int {
-    return parse_module_rec(c, path_normalize(entry_path), true, 0)
+    return parse_module_rec(c, path_normalize(entry_path), true, 0, true)
+}
+
+fn parse_single_file(c Compiler, file_path str) int {
+    return parse_module_rec(c, path_normalize(file_path), true, 0, false)
 }

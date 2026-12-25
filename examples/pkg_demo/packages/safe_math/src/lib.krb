@@ -1,0 +1,43 @@
+// Verified local package: safe_math (Kerb v2.4.0)
+
+spec fn clamp_spec(x int, lo int, hi int) int {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+spec fn abs_diff_spec(a int, b int) int {
+    if a >= b {
+        return a - b
+    }
+    return b - a
+}
+
+fn safe_clamp(x int, lo int, hi int) int
+    requires lo <= hi
+    ensures result == clamp_spec(x, lo, hi)
+{
+    let mut v = x
+    if v < lo {
+        v = lo
+    } else if v > hi {
+        v = hi
+    }
+    return v
+}
+
+fn safe_abs_diff(a int, b int) int
+    requires a >= -1000000000 && a <= 1000000000
+    requires b >= -1000000000 && b <= 1000000000
+    ensures result == abs_diff_spec(a, b)
+{
+    let d = a - b
+    if d < 0 {
+        return -d
+    }
+    return d
+}

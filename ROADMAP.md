@@ -1,4 +1,4 @@
-# Kerb (`.krb`) — v2.3 Implementation Roadmap
+# Kerb (`.krb`) — v2.4 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -304,14 +304,15 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v2.3.0 Roadmap (`v2.4`–`v2.5`, Planned)
+### `v2.4.0` — Verified Package Manager (`kerb.toml`, `kerb.lock`, `kerbc pkg`) ✅
+
+* **Manifest, Lockfile & Supply-Chain Integrity (`src/pkg.py`, `compiler/pkg.krb`, `parser.{py,krb}`):** Strict auditable `kerb.toml` subset (`[package]` + `[dependencies]` with path deps and pinned 40-hex `git+rev` deps, no hooks/scripts), deterministic `kerb.lock` with `tree_sha256` and `contracts_sha256`, and mandatory pre-Stage-3 lockfile integrity checks for package imports (`import "safe_math"`, `import "safe_math/ops"`). Zero network access during `check`/`build`/`run`; git cloning runs only in `kerbc pkg install` with `core.hooksPath=/dev/null` and cleans up `.kerb/pkg/` on any failure.
+* **CLI Parity & Capacity Expansion (`kerbc.py`, `compiler/kerbc_main.krb`, `compiler/typecheck.krb`):** Added `kerbc pkg {init,install,verify,list}` with `--json` and `--dual-solver`, expanded compiler function table from `512` to `1,024` slots, updated `benchmarks/run_benchmarks.py` to read compiler version dynamically, and added `examples/pkg_demo/` + `tests/test_pkg.py` (5 tests incl. local bare-repo `git+rev` & Python/native lockfile parity).
+* **Gate Metrics & Fixed-Point Bootstrap:** **360 tests passing** (`pytest tests/`), including `tests/test_soundness_fuzz.py` (**0 / 57 false accepts**: 44 Stage 3 + 4 `--freeze-contracts` + 5 Stage 6 ELF + 4 `kerbc pkg` supply-chain mutations); Stage 1 vs. Stage 2 C99 `sha256sum` match: `54b7785e71da923ea87bd017dab4bb1ae64c216da6a8cb28ea25b650d73bc1d8`; Stage 1 build `9:23.16` at `1,379,156 KiB` peak RSS; Stage 2 build `9:14.96` at `1,395,744 KiB` (`< 2.0 GB`) peak RSS; `compiler/*.krb` at `9,755` LOC, `runtime/kerb_kernels.c` at `1,043` LOC; `examples/pkg_demo/` verified end-to-end (`clamp=100 abs_diff=42`).
 
 ---
 
-### `v2.4.0` — Verified Package Manager (`kerb.toml` + `kerbc pkg`)
-
-* **Manifest & Lockfile:** Add a lightweight `kerb.toml` manifest and Git-tag + SHA-256 lockfile format for third-party `.krb` dependencies.
-* **Default Supply-Chain Verification:** `kerbc pkg install` automatically executes Stage 1–6 Z3 + `angr` verification on every resolved dependency before allowing any downstream project to import or link it.
+## Post-v2.4.0 Roadmap (`v2.5.0`, Planned)
 
 ---
 

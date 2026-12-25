@@ -1,6 +1,6 @@
-// Self-hosted Kerb v2.3.0 CLI Driver (Stages 1-6)
+// Self-hosted Kerb v2.4.0 CLI Driver (Stages 1-6 + kerbc pkg)
 
-import "verifier.krb"
+import "pkg.krb"
 import "codegen_c.krb"
 
 fn trim_end(s str) str {
@@ -21,26 +21,6 @@ fn file_readable(path str) bool {
         ok(s) => { return true }
         err(e) => { return false }
     }
-}
-
-fn json_escape(s str) str {
-    let n = str_len(s)
-    let mut out = "\""
-    let mut i = 0
-    while i < n
-        invariant i >= 0 && i <= n
-        decreases n - i
-    {
-        let b = str_byte_at(s, i)
-        if b == 34 { out = safe_cat(out, "\\\"") }
-        else if b == 92 { out = safe_cat(out, "\\\\") }
-        else if b == 10 { out = safe_cat(out, "\\n") }
-        else if b == 9 { out = safe_cat(out, "\\t") }
-        else if b == 13 { out = safe_cat(out, "\\r") }
-        else { out = safe_cat(out, str_slice(s, i, i + 1)) }
-        i = i + 1
-    }
-    return safe_cat(out, "\"")
 }
 
 fn json_opt_str(prefix str, val str) str {
@@ -343,115 +323,6 @@ fn check_freeze_structs(prog Compiler, rc Compiler, ref_path str) int {
     return 0
 }
 
-fn ast_expr_sig_sub(c Compiler, e int, depth int) str
-    requires depth >= 0 && depth <= 64
-{
-    return ast_expr_sig(c, e, depth)
-}
-
-fn ast_expr_sig(c Compiler, e int, depth int) str
-    requires depth >= 0 && depth <= 64
-{
-    if e < 0 || depth >= 64 { return "(?)" }
-    let k = node_kind(c, e)
-    if k == 130 { return safe_cat3("(i ", node_s(c, e), ")") }
-    if k == 131 { return safe_cat3("(f ", node_s(c, e), ")") }
-    if k == 132 { return safe_cat3("(b ", int_to_str(node_a(c, e)), ")") }
-    if k == 133 { return safe_cat3("(s ", json_escape(node_s(c, e)), ")") }
-    if k == 134 { return safe_cat3("(id ", node_s(c, e), ")") }
-    if k == 135 { return safe_cat4("(u ", node_s(c, e), " ", safe_cat(ast_expr_sig_sub(c, node_a(c, e), depth + 1), ")")) }
-    if k == 136 {
-        let lr = safe_cat4(ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", ast_expr_sig_sub(c, node_b(c, e), depth + 1), ")")
-        return safe_cat4("(bin ", node_s(c, e), " ", lr)
-    }
-    if k == 137 { return safe_cat4("(fld ", ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", safe_cat(node_s(c, e), ")")) }
-    if k == 138 {
-        return safe_cat4("(idx ", ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", safe_cat(ast_expr_sig_sub(c, node_b(c, e), depth + 1), ")"))
-    }
-    if k == 139 {
-        let mut out = safe_cat3("(call ", node_s(c, e), "")
-        let mut ac = node_a(c, e)
-        let mut steps = 0
-        while ac >= 0 && steps < 64
-            invariant steps >= 0 && steps <= 64
-            decreases 64 - steps
-        {
-            out = safe_cat3(out, " ", ast_expr_sig_sub(c, ls_val(c, ac), depth + 1))
-            ac = ls_next(c, ac)
-            steps = steps + 1
-        }
-        return safe_cat(out, ")")
-    }
-    if k == 140 {
-        let mut out = safe_cat3("(lit ", node_s(c, e), "")
-        let mut fc = node_a(c, e)
-        let mut steps = 0
-        while fc >= 0 && steps < 64
-            invariant steps >= 0 && steps <= 64
-            decreases 64 - steps
-        {
-            let fi = ls_val(c, fc)
-            out = safe_cat4(out, " (", node_s(c, fi), safe_cat3(" ", ast_expr_sig_sub(c, node_a(c, fi), depth + 1), ")"))
-            fc = ls_next(c, fc)
-            steps = steps + 1
-        }
-        return safe_cat(out, ")")
-    }
-    return "(?)"
-}
-
-fn ast_block_sig_sub(c Compiler, head int, depth int) str
-    requires depth >= 0 && depth <= 64
-{
-    return ast_block_sig(c, head, depth)
-}
-
-fn ast_stmt_sig(c Compiler, st int, depth int) str
-    requires depth >= 0 && depth <= 64
-{
-    if st < 0 || depth >= 64 { return "(?)" }
-    let k = node_kind(c, st)
-    if k == 120 {
-        let ty_s = format_type(c, nd_ty(c, st))
-        let mut ty_ann = ""
-        if node_a(c, st) >= 0 { ty_ann = ty_s }
-        return safe_cat4("(let ", node_s(c, st), safe_cat4(" ", int_to_str(node_c(c, st)), " ", ty_ann), safe_cat3(" ", ast_expr_sig(c, node_b(c, st), 0), ")"))
-    }
-    if k == 124 {
-        return safe_cat3("(ret ", ast_expr_sig(c, node_a(c, st), 0), ")")
-    }
-    if k == 126 {
-        let cs = ast_expr_sig(c, node_a(c, st), 0)
-        let ts = ast_block_sig_sub(c, node_b(c, st), depth + 1)
-        let mut es = "()"
-        if node_d(c, st) >= 0 {
-            let ec = list_cons(c, node_d(c, st), -1)
-            es = ast_block_sig_sub(c, ec, depth + 1)
-        } else if node_c(c, st) >= 0 {
-            es = ast_block_sig_sub(c, node_c(c, st), depth + 1)
-        }
-        return safe_cat4("(if ", cs, " ", safe_cat4(ts, " ", es, ")"))
-    }
-    return safe_cat3("(st ", int_to_str(k), ")")
-}
-
-fn ast_block_sig(c Compiler, head int, depth int) str
-    requires depth >= 0 && depth <= 64
-{
-    let mut out = "(blk"
-    let mut cell = head
-    let mut steps = 0
-    while cell >= 0 && steps < 512
-        invariant steps >= 0 && steps <= 512
-        decreases 512 - steps
-    {
-        out = safe_cat3(out, " ", ast_stmt_sig(c, ls_val(c, cell), depth))
-        cell = ls_next(c, cell)
-        steps = steps + 1
-    }
-    return safe_cat(out, ")")
-}
-
 fn check_freeze_spec_fn(prog Compiler, rc Compiler, rfnd int, tfnd int, fname str, ref_path str) int {
     let rret = format_type(rc, nd_ty(rc, rfnd))
     let tret = format_type(prog, nd_ty(prog, tfnd))
@@ -502,9 +373,9 @@ fn check_freeze_against(prog Compiler, ref_path str) int {
     if check_freeze_structs(prog, rc, ref_path) != 0 { return 1 }
     let mut rf = rc.meta[9]
     let mut rsteps = 0
-    while rf >= 0 && rsteps < 512 && !has_err(prog)
-        invariant rsteps >= 0 && rsteps <= 512 && prog.meta.len > 31 && rc.meta.len > 31
-        decreases 512 - rsteps
+    while rf >= 0 && rsteps < 1024 && !has_err(prog)
+        invariant rsteps >= 0 && rsteps <= 1024 && prog.meta.len > 31 && rc.meta.len > 31
+        decreases 1024 - rsteps
     {
         let rfnd = ls_val(rc, rf)
         let fname = node_s(rc, rfnd)
@@ -533,7 +404,7 @@ fn check_freeze_against(prog Compiler, ref_path str) int {
         rsteps = rsteps + 1
     }
     if rf >= 0 && !has_err(prog) {
-        set_err(prog, 1, ref_path, 1, 1, "<freeze>", "contract freeze limit", "contract freeze violation: reference file exceeded 512 functions")
+        set_err(prog, 1, ref_path, 1, 1, "<freeze>", "contract freeze limit", "contract freeze violation: reference file exceeded 1024 functions")
         return 1
     }
     return 0
@@ -601,15 +472,15 @@ fn run_cc_step(c Compiler, cmd str, err_file str) bool {
 }
 
 fn count_program_fns(c Compiler) int
-    ensures result >= -1 && result <= 512
+    ensures result >= -1 && result <= 1024
 {
     let mut fn_cnt = 0
     let mut fc = -1
     if c.meta.len > 9 { fc = c.meta[9] }
     let mut fsteps = 0
-    while fc >= 0 && fsteps < 512
-        invariant fsteps >= 0 && fsteps <= 512 && fn_cnt >= 0 && fn_cnt <= fsteps
-        decreases 512 - fsteps
+    while fc >= 0 && fsteps < 1024
+        invariant fsteps >= 0 && fsteps <= 1024 && fn_cnt >= 0 && fn_cnt <= fsteps
+        decreases 1024 - fsteps
     {
         if !fn_is_spec(c, ls_val(c, fc)) {
             fn_cnt = fn_cnt + 1
@@ -770,14 +641,39 @@ fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool
     return rc
 }
 
+fn run_cmd_pkg(pkg_sub str, pkg_name str, json_mode bool, dual_solver bool, allow_ov bool) int {
+    let kh = resolve_kerb_home(allow_ov)
+    let z3 = resolve_tool_bin("KERB_Z3", safe_cat(kh, "/.venv/bin/z3"), "z3", allow_ov)
+    let c5 = resolve_cvc5_bin(kh, allow_ov)
+    if pkg_sub == "init" {
+        if str_len(pkg_name) == 0 {
+            print("usage: kerbc pkg init <name> [--json]\n")
+            return 2
+        }
+        return pkg_cmd_init(pkg_name, json_mode)
+    }
+    if pkg_sub == "install" {
+        return pkg_cmd_install(dual_solver, json_mode, z3, c5)
+    }
+    if pkg_sub == "verify" {
+        return pkg_cmd_verify(dual_solver, json_mode, z3, c5)
+    }
+    if pkg_sub == "list" {
+        return pkg_cmd_list(json_mode)
+    }
+    print("usage: kerbc pkg {init <name>,install,verify,list} [--json] [--dual-solver]\n")
+    return 2
+}
+
 fn main() int {
     let ac = arg_count()
     if ac <= 1 {
-        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")
+        print("usage: kerbc [--version] {check,build,run,pkg} ...\n")
         return 2
     }
     let mut subcmd = ""
     let mut file_arg = ""
+    let mut extra_arg = ""
     let mut out_arg = ""
     let mut freeze_arg = ""
     let mut emit_c_arg = ""
@@ -796,7 +692,7 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.3.0\n")
+            print("kerbc 2.4.0\n")
             return 0
         }
         if a == "--json" {
@@ -818,8 +714,13 @@ fn main() int {
             subcmd = a
         } else if str_len(file_arg) == 0 {
             file_arg = a
+        } else if str_len(extra_arg) == 0 {
+            extra_arg = a
         }
         i = i + 1
+    }
+    if subcmd == "pkg" {
+        return run_cmd_pkg(file_arg, extra_arg, json_mode, dual_solver, allow_ov)
     }
     if (subcmd != "check" && subcmd != "build" && subcmd != "run") || str_len(file_arg) == 0 {
         print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")

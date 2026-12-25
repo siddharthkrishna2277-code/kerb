@@ -575,6 +575,84 @@ def test_stage6_elf_mutation_suite_rejects_and_deletes(tmp_path):
     assert not bad_spec_elf.exists()
 
 
+def test_pkg_supply_chain_mutation_suite_zero_false_accepts(tmp_path):
+    compiler = _compiler_cmd()
+
+    # 1. Unverified dependency (div-by-zero / broken spec fn) rejected by pkg install (no kerb.lock written)
+    p1 = tmp_path / "sc_unverified"
+    d1 = p1 / "packages" / "bad_dep"
+    (d1 / "src").mkdir(parents=True)
+    (d1 / "kerb.toml").write_text(
+        '[package]\nname = "bad_dep"\nversion = "0.1.0"\nentry = "src/lib.krb"\n\n[dependencies]\n',
+        encoding="utf-8",
+    )
+    (d1 / "src" / "lib.krb").write_text(
+        "spec fn s(x int) int { return x + 1 }\n"
+        "fn bad(x int) int requires x >= 0 && x <= 10 ensures result == s(x) { return x + 2 }\n",
+        encoding="utf-8",
+    )
+    (p1 / "kerb.toml").write_text(
+        '[package]\nname = "sc_unverified"\nversion = "0.1.0"\nentry = "src/main.krb"\n\n'
+        '[dependencies]\nbad_dep = { path = "packages/bad_dep" }\n',
+        encoding="utf-8",
+    )
+    r1 = subprocess.run([*compiler, "pkg", "install", "--json"], cwd=p1, capture_output=True, text=True, timeout=60)
+    assert r1.returncode == 1
+    assert not (p1 / "kerb.lock").exists()
+
+    # 2. Post-install 1-byte tamper of locked .krb rejected by both pkg verify and build
+    p2 = tmp_path / "sc_tamper"
+    d2 = p2 / "packages" / "good_dep"
+    (p2 / "src").mkdir(parents=True)
+    (d2 / "src").mkdir(parents=True)
+    (d2 / "kerb.toml").write_text(
+        '[package]\nname = "good_dep"\nversion = "0.1.0"\nentry = "src/lib.krb"\n\n[dependencies]\n',
+        encoding="utf-8",
+    )
+    lib2 = d2 / "src" / "lib.krb"
+    lib2.write_text("fn ok_fn(x int) int requires x >= 0 && x <= 10 { return x + 1 }\n", encoding="utf-8")
+    (p2 / "kerb.toml").write_text(
+        '[package]\nname = "sc_tamper"\nversion = "0.1.0"\nentry = "src/main.krb"\n\n'
+        '[dependencies]\ngood_dep = { path = "packages/good_dep" }\n',
+        encoding="utf-8",
+    )
+    (p2 / "src" / "main.krb").write_text('import "good_dep"\nfn main() int { return ok_fn(1) }\n', encoding="utf-8")
+    r2_ok = subprocess.run([*compiler, "pkg", "install"], cwd=p2, capture_output=True, text=True, timeout=60)
+    assert r2_ok.returncode == 0, r2_ok.stdout + r2_ok.stderr
+    lib2.write_text(lib2.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    r2_v = subprocess.run([*compiler, "pkg", "verify", "--json"], cwd=p2, capture_output=True, text=True, timeout=60)
+    assert r2_v.returncode == 1
+    out2 = tmp_path / "sc_tamper_bin"
+    r2_b = subprocess.run([*compiler, "build", "src/main.krb", "-o", str(out2)], cwd=p2, capture_output=True, text=True, timeout=60)
+    assert r2_b.returncode == 1
+    assert not out2.exists()
+
+    # 3. Unpinned git dependency (missing 40-hex rev) rejected by pkg install
+    p3 = tmp_path / "sc_unpinned_git"
+    p3.mkdir()
+    (p3 / "kerb.toml").write_text(
+        '[package]\nname = "sc_unpinned"\nversion = "0.1.0"\nentry = "src/main.krb"\n\n'
+        '[dependencies]\nfoo = { git = "https://example.invalid/foo.git" }\n',
+        encoding="utf-8",
+    )
+    r3 = subprocess.run([*compiler, "pkg", "install", "--json"], cwd=p3, capture_output=True, text=True, timeout=60)
+    assert r3.returncode == 1
+    assert not (p3 / "kerb.lock").exists()
+
+    # 4. Malicious package name (../escape or shell metacharacters) rejected by pkg install
+    for bad_name in ("../escape", "bad;rm"):
+        p4 = tmp_path / f"sc_mal_{abs(hash(bad_name))}"
+        p4.mkdir()
+        (p4 / "kerb.toml").write_text(
+            '[package]\nname = "sc_mal"\nversion = "0.1.0"\nentry = "src/main.krb"\n\n'
+            f'[dependencies]\n{bad_name} = {{ path = "packages/x" }}\n',
+            encoding="utf-8",
+        )
+        r4 = subprocess.run([*compiler, "pkg", "install", "--json"], cwd=p4, capture_output=True, text=True, timeout=60)
+        assert r4.returncode == 1
+        assert not (p4 / "kerb.lock").exists()
+
+
 def test_python_dual_solver_disagreement_and_missing_cvc5(tmp_path, monkeypatch):
     prog = parse(
         "fn inc(x int) int requires x >= 0 && x <= 10 ensures result == x + 1 { return x + 1 }\n"

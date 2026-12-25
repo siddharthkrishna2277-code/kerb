@@ -1,0 +1,10 @@
+import "safe_math"
+
+fn main() int {
+    let c = safe_clamp(142, 0, 100)
+    let d = safe_abs_diff(19, 61)
+    print(str_concat("clamp=", int_to_str(c)))
+    print(str_concat(" abs_diff=", int_to_str(d)))
+    print("\n")
+    return 0
+}
