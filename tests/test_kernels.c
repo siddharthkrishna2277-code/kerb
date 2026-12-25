@@ -1,5 +1,7 @@
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#endif
 
 #include "kerb_kernels.h"
 
@@ -7,7 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 static int failures = 0;
 
@@ -30,34 +36,71 @@ static KerbStr cstr(const char *text) {
     return result;
 }
 
-static int write_temp_file(char *path_template, const void *data, size_t len) {
-    int fd = mkstemp(path_template);
+static void remove_temp_file(const char *path) {
+#if defined(_WIN32)
+    DeleteFileA(path);
+#else
+    unlink(path);
+#endif
+}
+
+static int make_and_write_temp_file(char *out_path, size_t out_cap, const char *tag,
+                                    const void *data, size_t len) {
+#if defined(_WIN32)
+    char dir[MAX_PATH];
+    DWORD dlen = GetTempPathA((DWORD)sizeof(dir), dir);
+    FILE *fp;
+    if (dlen == 0 || dlen >= sizeof(dir)) {
+        return 0;
+    }
+    if (snprintf(out_path, out_cap, "%skerb_%s_%lu.tmp", dir, tag,
+                 (unsigned long)GetCurrentProcessId()) < 0) {
+        return 0;
+    }
+    fp = fopen(out_path, "wb");
+    if (fp == NULL) {
+        return 0;
+    }
+    if (len > 0 && fwrite(data, 1, len, fp) != len) {
+        fclose(fp);
+        DeleteFileA(out_path);
+        return 0;
+    }
+    fclose(fp);
+    return 1;
+#else
+    int fd;
+    if (snprintf(out_path, out_cap, "/tmp/kerb_kernels_%s_XXXXXX", tag) < 0) {
+        return 0;
+    }
+    fd = mkstemp(out_path);
     if (fd < 0) {
         return 0;
     }
     if (len > 0 && write(fd, data, len) != (ssize_t)len) {
         close(fd);
-        unlink(path_template);
+        unlink(out_path);
         return 0;
     }
     close(fd);
     return 1;
+#endif
 }
 
 static void test_weights(void) {
-    char path[] = "/tmp/kerb_kernels_weights_XXXXXX";
+    char path[512];
     float values[4] = {1.0f, 2.0f, 3.0f, 4.0f};
     KerbToolResultWeights opened;
     KerbTensor slice;
     const float *data;
-    char path2[] = "/tmp/kerb_kernels_q4_XXXXXX";
+    char path2[512];
     unsigned char packed[2] = {0x21u, 0x43u};
     KerbToolResultWeights q4w;
     KerbTensor dequant;
     const float *qdata;
     KerbToolResultWeights missing;
 
-    CHECK(write_temp_file(path, values, sizeof(values)));
+    CHECK(make_and_write_temp_file(path, sizeof(path), "weights", values, sizeof(values)));
     opened = kerb_weights_open(cstr(path));
     CHECK(opened.is_ok);
     CHECK(opened.value.size == (int64_t)sizeof(values));
@@ -72,9 +115,11 @@ static void test_weights(void) {
     CHECK(kerb_weights_slice_f32(opened.value, 8, 2, 2).id == -1);
     CHECK(kerb_weights_slice_f32(opened.value, 0, 0, 2).id == -1);
     CHECK(kerb_weights_slice_f32(opened.value, -4, 2, 2).id == -1);
-    unlink(path);
+    kerb_weights_close(opened.value);
+    CHECK(kerb_weights_slice_f32(opened.value, 0, 2, 2).id == -1);
+    remove_temp_file(path);
 
-    CHECK(write_temp_file(path2, packed, sizeof(packed)));
+    CHECK(make_and_write_temp_file(path2, sizeof(path2), "q4", packed, sizeof(packed)));
     q4w = kerb_weights_open(cstr(path2));
     CHECK(q4w.is_ok);
     dequant = kerb_weights_dequant_q4(q4w.value, 0, 2, 2);
@@ -87,7 +132,8 @@ static void test_weights(void) {
         CHECK(close_to(qdata[2], 3.0f) && close_to(qdata[3], 4.0f));
     }
     CHECK(kerb_weights_dequant_q4(q4w.value, 0, 1, 3).id == -1);
-    unlink(path2);
+    kerb_weights_close(q4w.value);
+    remove_temp_file(path2);
 
     missing = kerb_weights_open(cstr("/tmp/kerb_kernels_no_such_file.bin"));
     CHECK(!missing.is_ok);
@@ -165,17 +211,13 @@ static void test_tensor_math(void) {
 }
 
 static void test_tools(void) {
-    char path[] = "/tmp/kerb_kernels_text_XXXXXX";
-    int fd = mkstemp(path);
+    char path[512];
     KerbToolResultBool written;
     KerbToolResultStr read_back;
     KerbToolResultStr missing;
     KerbToolResultStr executed;
     KerbToolResultStr failed_cmd;
-    CHECK(fd >= 0);
-    if (fd >= 0) {
-        close(fd);
-    }
+    CHECK(make_and_write_temp_file(path, sizeof(path), "text", "", 0));
     written = kerb_fs_write(cstr(path), cstr("verified "));
     CHECK(written.is_ok && written.value);
     CHECK(kerb_fs_append(cstr(path), cstr("by kerb")).is_ok);
@@ -185,19 +227,24 @@ static void test_tools(void) {
     CHECK(read_back.value.data != NULL &&
           memcmp(read_back.value.data, "verified by kerb", 16) == 0);
     free((void *)read_back.value.data);
-    unlink(path);
+    remove_temp_file(path);
 
     missing = kerb_fs_read(cstr("/tmp/kerb_kernels_no_such_file.txt"));
     CHECK(!missing.is_ok && missing.err.len > 0);
 
+#if defined(_WIN32)
+    executed = kerb_exec_cmd(cstr("cmd /c echo|set /p=hello"));
+    failed_cmd = kerb_exec_cmd(cstr("cmd /c exit /b 1"));
+#else
     executed = kerb_exec_cmd(cstr("printf hello"));
+    failed_cmd = kerb_exec_cmd(cstr("false"));
+#endif
     CHECK(executed.is_ok);
     CHECK(executed.value.len == 5);
     CHECK(executed.value.data != NULL &&
           memcmp(executed.value.data, "hello", 5) == 0);
     free((void *)executed.value.data);
 
-    failed_cmd = kerb_exec_cmd(cstr("false"));
     CHECK(!failed_cmd.is_ok && failed_cmd.err.len > 0);
 
     CHECK(kerb_print(cstr("kernel print\n")) == 0);
@@ -211,17 +258,23 @@ static void test_sandbox_predicates(void) {
 
     CHECK(kerb_path_safe(cstr("workspace"), cstr("workspace/out.txt")));
     CHECK(!kerb_path_safe(cstr("workspace"), cstr("file.txt")));
+#if defined(_WIN32)
+    CHECK(!kerb_path_safe(cstr("C:/srv/ws"), cstr("C:/srv/ws2/out.txt")));
+    CHECK(kerb_path_safe(cstr("C:/srv/ws"), cstr("c:/srv/ws/out.txt")));
+    CHECK(!kerb_path_safe(cstr("workspace"), cstr("..\\escape.txt")));
+#else
     CHECK(!kerb_path_safe(cstr("/app/sandbox"), cstr("escape.txt")));
     CHECK(kerb_path_safe(cstr("/srv/ws"), cstr("/srv/ws/out.txt")));
     CHECK(kerb_path_safe(cstr("/srv/ws/"), cstr("/srv/ws/out.txt")));
     CHECK(kerb_path_safe(cstr("/"), cstr("/etc/hosts")));
+    CHECK(!kerb_path_safe(cstr("/srv/ws"), cstr("/srv/ws2/out.txt")));
+    CHECK(!kerb_path_safe(cstr("/srv/ws"), cstr("/etc/passwd")));
+#endif
     CHECK(!kerb_path_safe(cstr("workspace"), cstr("../escape.txt")));
     CHECK(!kerb_path_safe(cstr("workspace"), cstr("a/../../escape.txt")));
     CHECK(!kerb_path_safe(cstr("workspace"), cstr("..")));
     CHECK(!kerb_path_safe(cstr(""), cstr("file.txt")));
     CHECK(!kerb_path_safe(cstr("workspace"), cstr("")));
-    CHECK(!kerb_path_safe(cstr("/srv/ws"), cstr("/srv/ws2/out.txt")));
-    CHECK(!kerb_path_safe(cstr("/srv/ws"), cstr("/etc/passwd")));
     CHECK(!kerb_path_safe(cstr("workspace"), nul_path));
     CHECK(!kerb_path_safe(nul_path, cstr("file.txt")));
 
@@ -313,17 +366,25 @@ static void test_stdlib_v14(void) {
     zero_s = kerb_int_to_str(0);
     CHECK(zero_s.len == 1 && memcmp(zero_s.data, "0", 1) == 0);
 
+#if defined(_WIN32)
+    _putenv_s("KERB_TEST_VAR", "ok_env");
+#else
     setenv("KERB_TEST_VAR", "ok_env", 1);
+#endif
     present_env = kerb_env_get(cstr("KERB_TEST_VAR"));
     CHECK(present_env.is_ok && present_env.value.len == 6 &&
           memcmp(present_env.value.data, "ok_env", 6) == 0);
+#if defined(_WIN32)
+    _putenv_s("KERB_TEST_VAR", "");
+#else
     unsetenv("KERB_TEST_VAR");
+#endif
     missing_env = kerb_env_get(cstr("KERB_TEST_VAR"));
     CHECK(!missing_env.is_ok && missing_env.err.len > 0);
 }
 
 static void test_tensor_4d_and_openmp(void) {
-    char path[] = "/tmp/kerb_kernels_4d_XXXXXX";
+    char path[512];
     float wdata[32];
     KerbToolResultWeights w;
     KerbTensor t3, q, k, kt, scores, scaled, attn;
@@ -333,7 +394,7 @@ static void test_tensor_4d_and_openmp(void) {
     for (i = 0; i < 32; i++) {
         wdata[i] = (float)(i + 1) * 0.25f;
     }
-    CHECK(write_temp_file(path, wdata, sizeof(wdata)));
+    CHECK(make_and_write_temp_file(path, sizeof(path), "4d", wdata, sizeof(wdata)));
     w = kerb_weights_open(cstr(path));
     CHECK(w.is_ok);
     t3 = kerb_weights_slice_f32_3d(w.value, 0, 2, 2, 4);
@@ -358,7 +419,8 @@ static void test_tensor_4d_and_openmp(void) {
         CHECK(close_to(adata[6] + adata[7], 1.0f));
     }
     CHECK(kerb_tensor_print_4d_f32(attn) == 0);
-    unlink(path);
+    kerb_weights_close(w.value);
+    remove_temp_file(path);
 }
 
 static void test_v16_primitives(void) {
@@ -388,8 +450,13 @@ static void test_v16_primitives(void) {
     elem1 = kerb_slice_get_str(ss, 1);
     CHECK(elem1.len == 4 && memcmp(elem1.data, "main", 4) == 0);
 
+#if defined(_WIN32)
+    CHECK(kerb_exec_cmd_status(cstr("cmd /c exit 0")) == 0);
+    CHECK(kerb_exec_cmd_status(cstr("cmd /c exit 7")) == 7);
+#else
     CHECK(kerb_exec_cmd_status(cstr("true")) == 0);
     CHECK(kerb_exec_cmd_status(cstr("exit 7")) == 7);
+#endif
 }
 
 int main(void) {

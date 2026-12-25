@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux x86-64 (AVX2 + Scalar + Frontend/Verifier)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install z3-solver cvc5 angr pytest
+      - name: Compile and run Plane B kernel tests (AVX2+FMA+OpenMP)
+        run: |
+          gcc -std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -Iruntime runtime/kerb_kernels.c tests/test_kernels.c -lm -o /tmp/test_kernels_avx2
+          /tmp/test_kernels_avx2
+      - name: Compile and run Plane B kernel tests (Scalar + No OpenMP)
+        run: |
+          gcc -std=c99 -O3 -DKERB_FORCE_SCALAR -mno-avx2 -mno-fma -Wall -Werror -Iruntime runtime/kerb_kernels.c tests/test_kernels.c -lm -o /tmp/test_kernels_scalar
+          /tmp/test_kernels_scalar
+      - name: Verify toolchain
+        run: bash scripts/verify_toolchain.sh
+      - name: Run Python frontend, verifier, and cross-platform tests
+        run: python -m pytest tests/test_cross_platform.py tests/test_pkg.py tests/test_soundness_fuzz.py
+
+  macos-arm64:
+    name: macOS ARM64 (NEON + Scalar Plane B)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run Plane B kernel tests (ARM NEON, no OpenMP)
+        run: |
+          cc -std=c99 -O3 -Wall -Werror -Iruntime runtime/kerb_kernels.c tests/test_kernels.c -lm -o /tmp/test_kernels_neon
+          /tmp/test_kernels_neon
+      - name: Compile and run Plane B kernel tests (Scalar, no OpenMP)
+        run: |
+          cc -std=c99 -O3 -DKERB_FORCE_SCALAR -Wall -Werror -Iruntime runtime/kerb_kernels.c tests/test_kernels.c -lm -o /tmp/test_kernels_scalar
+          /tmp/test_kernels_scalar
+
+  windows-mingw:
+    name: Windows MinGW (_WIN32 Plane B)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run Plane B kernel tests (x86-64 AVX2+FMA)
+        run: |
+          gcc -std=c99 -O3 -mavx2 -mfma -Wall -Werror -Iruntime runtime/kerb_kernels.c tests/test_kernels.c -lm -o test_kernels_win_avx2.exe
+          ./test_kernels_win_avx2.exe
+      - name: Compile and run Plane B kernel tests (Scalar)
+        run: |
+          gcc -std=c99 -O3 -DKERB_FORCE_SCALAR -mno-avx2 -mno-fma -Wall -Werror -Iruntime runtime/kerb_kernels.c tests/test_kernels.c -lm -o test_kernels_win_scalar.exe
+          ./test_kernels_win_scalar.exe

@@ -136,12 +136,15 @@ Once Stage 3 succeeds for every function:
 
 ### Stage 5: Native Build (`backend.py` + system `cc`)
 
-1. Split compilation keeps compute kernels maximally optimized while preserving clean control-flow structure for Stage 6 (tested with GCC 13.3.0; `clang` untested):
-   * **Plane B (`runtime/kerb_kernels.c`):** compiled with `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c` (parallelizing 4D batch/head loops and large outer matmul rows under OpenMP with a work-threshold guard so tiny matrices skip thread-pool overhead).
+1. Split compilation keeps compute kernels maximally optimized while preserving clean control-flow structure for Stage 6 (locally tested with GCC 13.3.0 on Linux x86-64; `clang`, `x86_64-w64-mingw32-gcc`, and `aarch64-linux-gnu-gcc` are not installed locally):
+   * **Plane B (`runtime/kerb_kernels.c`):** OS/arch-selected flags via `select_flags()` (`src/backend.py`) and host detection (`compiler/kerbc_main.krb`):
+     * Linux x86-64: `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c`, link `-fopenmp -lm`.
+     * Linux ARM64: `-std=c99 -O3 -fopenmp -Wall -Werror -c` (NEON active), link `-fopenmp -lm`.
+     * macOS (`darwin` ARM64 / x86-64): `-std=c99 -O3` (plus `-mavx2 -mfma` on x86-64), omitting `-fopenmp` unless OpenMP is probed; link `-lm`.
+     * Windows MinGW (`win32` x86-64 / other): `-std=c99 -O3` (plus `-mavx2 -mfma` on x86-64), omitting `-fopenmp` unless probed; appends `.exe` via `resolve_output_path()`.
    * **Plane A (generated Kerb C99):** compiled with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c` so `angr` can verify `while` loops cleanly without `-O3` loop-unrolling mangling.
-   * Both object files are linked together with `-fopenmp -lm` into a standalone x86-64 Linux ELF binary.
 2. Any compiler warning is an error (`-Werror`); a failed build produces no surviving binary.
-3. The binary is written to a temporary build path first — it only becomes the requested output after Stage 6 passes.
+3. The binary is written to a temporary build path first — it only becomes the requested output after Stage 6 passes. Stage 6 (`src/verify_binary.py`) checks ELF magic (`\x7fELF`) first and fails closed (deleting the binary) on any non-ELF target binary.
 
 ### Stage 6: Machine-Code Confirmation (`verify_binary.py` + `angr`)
 
@@ -174,9 +177,9 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 
 ### Plane B: The Audited Compute & OS Kernel Plane (`runtime/kerb_kernels.c`)
 
-* **What runs here:** A fixed, minimal, zero-dependency C99 + AVX2/FMA + OpenMP library whose functions the generated C99 calls directly:
-  * **Weights:** `kerb_weights_open` (`mmap` read-only), `kerb_weights_slice_f32` (2D), `kerb_weights_slice_f32_3d`, `kerb_weights_slice_f32_4d`, `kerb_weights_dequant_q4`.
-  * **Tensor Compute (AVX2/FMA + OpenMP):** 2D (`kerb_matmul_f32`, `kerb_tensor_add_f32`, `kerb_relu_f32`, `kerb_softmax_f32`, `kerb_tensor_print_f32`) and 4D batched (`kerb_matmul_batched_4d_f32`, `kerb_transpose_4d_last2_f32`, `kerb_scale_4d_f32`, `kerb_softmax_4d_f32`, `kerb_tensor_print_4d_f32`).
+* **What runs here:** A fixed, minimal, zero-dependency portable C99 library (`#ifdef _WIN32` / POSIX guards, optional `#ifdef _OPENMP`, SIMD dispatch `AVX2+FMA` → `ARM NEON` → scalar C99 via `-DKERB_FORCE_SCALAR`) whose functions the generated C99 calls directly:
+  * **Weights:** `kerb_weights_open` (`mmap` on POSIX, `CreateFileMappingA`/`MapViewOfFile` on `_WIN32`), `kerb_weights_close` (`munmap` / `UnmapViewOfFile` + `CloseHandle`), `kerb_weights_slice_f32` (2D), `kerb_weights_slice_f32_3d`, `kerb_weights_slice_f32_4d`, `kerb_weights_dequant_q4`.
+  * **Tensor Compute (`AVX2+FMA` / `ARM NEON` / Scalar + optional OpenMP):** 2D (`kerb_matmul_f32`, `kerb_tensor_add_f32`, `kerb_relu_f32`, `kerb_softmax_f32`, `kerb_tensor_print_f32`) and 4D batched (`kerb_matmul_batched_4d_f32`, `kerb_transpose_4d_last2_f32`, `kerb_scale_4d_f32`, `kerb_softmax_4d_f32`, `kerb_tensor_print_4d_f32`). (Note: `rms_norm` is not a built-in Plane B kernel.)
   * **AI Tool I/O:** `kerb_fs_read`, `kerb_fs_write`, `kerb_fs_append`, `kerb_exec_cmd`, `kerb_exec_cmd_status`, `kerb_print`.
   * **Verified Slices:** `kerb_slice_zeros_{int,f32,bool,str}` and `kerb_slice_clone_{i64,f32,bool,str}` in `kerb_kernels.c`, branch-free `static inline` `kerb_slice_{get,set}_{int,f32,bool,str}_unchecked` over `g_kerb_slice_ptrs` in `kerb_kernels.h` (plus bounds-checked `kerb_slice_{get,set}_{int,f32,bool,str}` retained in `kerb_kernels.c`) for `KerbSlice { int64_t id; int64_t len; }`.
   * **Everyday Stdlib, CLI & String Scanning:** `kerb_init_args` (invoked in C `main(argc, argv)`), `kerb_arg_count`, `kerb_arg_at`, `kerb_str_concat`, `kerb_int_to_str`, `kerb_env_get`, `kerb_str_byte_at`, `kerb_str_slice`, `kerb_getpid`.
@@ -190,12 +193,13 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v2.4 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.4.0 & planned v2.5.0)
+├── SPEC.md                   # Formal v2.5 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.5.0 & hardware-gated GPU future work)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
 ├── SKILL.md                  # Coding-agent guide (contracts, spec fn, kerbc pkg, --json, --freeze-contracts)
-├── kerbc.py                  # Python bootstrap CLI driver (v2.4.0)
-├── compiler/                 # Self-hosted Kerb v2.4.0 compiler written in Kerb
+├── kerbc.py                  # Python bootstrap CLI driver (v2.5.0)
+├── .github/workflows/ci.yml  # Cross-platform CI matrix (ubuntu-latest, macos-latest, windows-latest)
+├── compiler/                 # Self-hosted Kerb v2.5.0 compiler written in Kerb
 │   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state (131,072 tokens)
 │   ├── parser.krb            # Recursive-descent parser, module loader & lockfile-verified pkg imports
 │   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker (1,024 fns)
@@ -243,9 +247,10 @@ kerb/
     ├── test_verifier.py
     ├── test_kernels.c
     ├── test_e2e.py           # Full .krb -> twice-verified ELF execution tests
-    ├── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0–v2.4)
+    ├── test_self_host.py     # Fixed-point bootstrap & native kerbc parity tests (v2.0–v2.5)
     ├── test_spec_fn.py       # Pure/ghost/acyclic/freeze/erasure spec fn tests (v2.3)
     ├── test_pkg.py           # kerbc pkg init/install/verify/list, git+rev, lockfile parity tests (v2.4)
+    ├── test_cross_platform.py # Scalar/no-OpenMP, AVX2-vs-scalar parity, OS/arch flags, non-ELF fail-closed (v2.5)
     └── test_soundness_fuzz.py # 57-mutation soundness fuzzing suite across Stages 1/3/6 & pkg (v2.1–v2.4)
 ```
 
@@ -266,7 +271,7 @@ Kerb is transparent about what is machine-checked versus what is trusted in v2.2
 
 ---
 
-## 7. Planned Architecture Extensions (`v2.5.0`, Post-`v2.4`)
+## 7. Hardware-Gated Future Work (Post-`v2.5.0`)
 
-The following architectural seam remains planned on top of `v2.4.0`:
-* **Cross-Platform & Hardware-Gated GPU Plane B Seams (`v2.5.0`):** Platform-specific Plane B system calls (`kerb_weights_open` via `mmap` vs. Win32 file mapping, `kerb_exec_cmd` / `kerb_exec_cmd_status`, `kerb_env_get`) isolate OS differences behind `#ifdef _WIN32` / `#ifdef __APPLE__` guards in `runtime/kerb_kernels.c`. Optional `dlopen`-loaded CUDA/ROCm tensor kernels plug into Plane B behind the `KerbTensor` handle ABI and remain strictly **hardware-gated** until real NVIDIA/AMD GPUs are available to verify `< 1e-5` numerical parity against CPU AVX2/OpenMP.
+With `v2.5.0`, cross-platform Plane B (`_WIN32` / POSIX, optional `_OPENMP`, `AVX2+FMA` → `ARM NEON` → scalar C99) and host OS/arch flag selection are implemented, with Linux x86-64 (`AVX2+FMA+OpenMP` and scalar no-OpenMP fallback, parity `< 1e-6`) **locally verified** and macOS ARM64 (`NEON` + scalar) / Windows MinGW (`_WIN32` `AVX2+FMA` + scalar) wired into `.github/workflows/ci.yml`. The remaining future seam is explicitly hardware-gated:
+* **Hardware-Gated GPU Plane B Seams (`dlopen` CUDA + ROCm):** Optional `dlopen`-loaded CUDA and ROCm tensor kernels behind the `KerbTensor` handle ABI remain strictly **hardware-gated** (unimplemented) until real NVIDIA/AMD GPUs are available to verify `< 1e-5` numerical parity against CPU AVX2/OpenMP.

@@ -50,12 +50,14 @@ typedef struct {
 /* On success-with-allocation (kerb_fs_read, kerb_exec_cmd), value.data is
  * malloc-owned by the caller. err.data on failure points to a string
  * literal and must not be freed. Tensor/weights arena entries are owned
- * by the runtime for the lifetime of the process. Requires -mavx2 -mfma
- * for the AVX2 kernels (a portable scalar path is used otherwise). */
+ * by the runtime for the lifetime of the process. SIMD dispatch selects
+ * AVX2+FMA -> ARM NEON -> portable scalar C99 (override with -DKERB_FORCE_SCALAR). */
 
 /* weights_open: requires path.len > 0.
- * Ensures ok -> value.size is the file size; err -> err.len > 0. */
+ * Ensures ok -> value.size is the file size; err -> err.len > 0.
+ * weights_close releases the mapping (UnmapViewOfFile on _WIN32, munmap on POSIX). */
 KerbToolResultWeights kerb_weights_open(KerbStr path);
+void kerb_weights_close(KerbWeights w);
 
 /* weights_slice_f32: requires offset >= 0, rows > 0, cols > 0, and
  * offset + rows * cols * 4 <= w.size.

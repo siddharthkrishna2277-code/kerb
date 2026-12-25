@@ -1,12 +1,12 @@
 # Kerb (`.krb`)
 
-![Status: v2.4.0](https://img.shields.io/badge/Status-v2.4.0-blue)
+![Status: v2.5.0](https://img.shields.io/badge/Status-v2.5.0-blue)
 
-> **Status: v2.4.0 — verified package manager (`kerb.toml`, `kerb.lock`, `kerbc pkg`) with SHA-256 lockfile integrity and pinned `git+rev` dependencies on top of `spec fn` dual-solver self-hosted `kerbc` (`kerbc --version`)**
+> **Status: v2.5.0 — cross-platform Plane B (`_WIN32` / POSIX, optional OpenMP, `AVX2+FMA` → `ARM NEON` → portable scalar C99) on top of verified packages (`kerb.toml`, `kerb.lock`, `kerbc pkg`), `spec fn` equivalence proofs, and dual-solver self-hosted `kerbc` (`kerbc --version`)**
 
 A fast, auditable, formally verified Go-lite programming language built for AI-assisted software development (any project) — with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives. Contracts are proven before codegen, and machine code is confirmed before delivery.
 
-> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3** (and optional **CVC5** via `--dual-solver` consensus) and **`angr`**, proves implementations equivalent to pure erased `spec fn` reference specs (`v2.3`), verifies and locks dependencies via `kerbc pkg` (`v2.4`), eliminates proven runtime bounds checks cleanly (**2.83x** faster than bounds-checked C `-O3` on a 40M-op slice pipeline), delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 false accepts** on a curated adversarial mutation/regression suite (`tests/test_soundness_fuzz.py`), and follows an active [roadmap](ROADMAP.md) toward cross-platform + hardware-gated GPU backends (`v2.5`).
+> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3** (and optional **CVC5** via `--dual-solver` consensus) and **`angr`**, proves implementations equivalent to pure erased `spec fn` reference specs (`v2.3`), verifies and locks dependencies via `kerbc pkg` (`v2.4`), runs a portable Plane B runtime across Linux/macOS/Windows with scalar fallback (`v2.5`), eliminates proven runtime bounds checks cleanly (**2.75x** faster than bounds-checked C `-O3` on a 40M-op slice pipeline), delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 false accepts** on a curated adversarial mutation/regression suite (`tests/test_soundness_fuzz.py`), and keeps CUDA/ROCm GPU backends parked as hardware-gated future work in [ROADMAP.md](ROADMAP.md).
 
 ## Overview
 
@@ -54,20 +54,22 @@ Coding agents: see [SKILL.md](SKILL.md) for contract-writing rules, the
 `--json` schema, `--freeze-contracts`, and how to fix counter-examples
 without weakening contracts.
 
-## Verified metrics (v2.4.0)
+## Verified metrics (v2.5.0)
 
-- **360 tests passing** (`python -m pytest tests/`), including `tests/test_soundness_fuzz.py`
+- **366 tests passing** (`python -m pytest tests/`), including `tests/test_soundness_fuzz.py`
   (**0 / 57** false accepts across 44 Stage 3 mutations in single + `--dual-solver`
   modes, 4 `--freeze-contracts` mutations incl. `spec fn` body edit, 5 Stage 6 ELF mutations,
   and 4 `kerbc pkg` supply-chain mutations: unverified dep, 1-byte tamper, unpinned git rev, malicious pkg name),
+  `tests/test_cross_platform.py` (6 tests: scalar no-OpenMP `tests/test_kernels.c`, AVX2+FMA+OpenMP vs. scalar `< 1e-6` parity, 5-target flag selection, `.exe` output naming, fail-closed non-ELF Stage 6 rejection),
   `tests/test_pkg.py` (5 tests incl. local bare-repo `git+rev` and Python/native lockfile parity),
   `tests/test_spec_fn.py` (14 tests across Python & native),
   `tests/test_hardening_v22.py` (9 regression tests covering every Part B audit finding),
   `tests/test_self_host.py`, and ASan+UBSan C kernel tests.
 - **Fixed-point self-hosting (`stage1` vs `stage2` C99 `sha256sum` match):**
-  `54b7785e71da923ea87bd017dab4bb1ae64c216da6a8cb28ea25b650d73bc1d8` (`9:14.96` wall, `1,395,744 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `9:23.16` wall, `1,379,156 KiB` peak RSS).
-- **`compiler/*.krb`: 9,755 LOC** (`lexer.krb` 547, `parser.krb` 1700, `typecheck.krb` 2029, `verifier.krb` 2548, `pkg.krb` 1104, `codegen_c.krb` 1087, `kerbc_main.krb` 740).
-- **`runtime/kerb_kernels.c`: 1,043 LOC** (plus `runtime/kerb_kernels.h` branch-free `static inline` unchecked slice accessors and `kerb_slice_clone_*`).
+  `8373ed2c4996c614cb56333100a85f3e9e893d7e7c88c757da132772bee022f0` (`9:22.75` wall, `1,423,880 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `9:19.68` wall, `1,395,088 KiB` peak RSS).
+- **`compiler/*.krb`: 9,821 LOC** (`lexer.krb` 547, `parser.krb` 1700, `typecheck.krb` 2029, `verifier.krb` 2548, `pkg.krb` 1104, `codegen_c.krb` 1087, `kerbc_main.krb` 806).
+- **`runtime/kerb_kernels.c`: 1,212 LOC** (within `<= 1,350` cap; plus `runtime/kerb_kernels.h` branch-free `static inline` unchecked slice accessors and `kerb_slice_clone_*`).
+- **Platform verification scope:** Linux x86-64 (`AVX2+FMA+OpenMP` & portable scalar no-OpenMP fallback) is **locally verified** with GCC 13.3.0; macOS ARM64 (`NEON` + scalar) and Windows MinGW (`_WIN32` `AVX2+FMA` + scalar) run via `.github/workflows/ci.yml`. CUDA/ROCm GPU backends remain unimplemented and hardware-gated.
 - **`examples/pkg_demo/`:** `pkg install --dual-solver` → `pkg verify --dual-solver` → `build --dual-solver` → `clamp=100 abs_diff=42` (identical `kerb.lock` across Python & native).
 - **`build/kerbc-stage2` and output binaries link only `libc`/`libm`/`libgomp.so.1`** (plus vdso/ld) — zero
   Python, `libz3`, or `angr` linked at runtime.
@@ -76,10 +78,10 @@ without weakening contracts.
 
 | Implementation | Median (ms) | vs Bounds-Checked C | vs Python 3 |
 | :--- | ---: | ---: | ---: |
-| **Kerb v2.4.0 (`z3`+`cvc5`+`angr`, unchecked)** | **135.13** | **2.79x** | **35.65x** |
-| Unproven bounds-checked C (`-O3`) | 377.10 | 1.00x | 12.77x |
-| Unproven raw pointer C (`-O3`) | 177.49 | 2.12x | 27.14x |
-| Python 3.12 | 4816.67 | 0.08x | 1.00x |
+| **Kerb v2.5.0 (`z3`+`cvc5`+`angr`, unchecked)** | **134.27** | **2.75x** | **36.63x** |
+| Unproven bounds-checked C (`-O3`) | 368.92 | 1.00x | 13.33x |
+| Unproven raw pointer C (`-O3`) | 177.73 | 2.08x | 27.67x |
+| Python 3.12 | 4918.04 | 0.08x | 1.00x |
 
 Verified identical output across all 4 variants: `checksum=167733 final_sum=812957`.
 
@@ -91,20 +93,28 @@ Verified identical output across all 4 variants: `checksum=167733 final_sum=8129
   predicates are *assumed as uninterpreted pure functions* in Z3, so
   guarded/required call sites are proven; their string semantics themselves live
   in Plane B.
-- **Plane B (trusted, manually audited):** `runtime/kerb_kernels.c` — AVX2/FMA +
-  OpenMP tensor math (2D and 3D/4D batched), `mmap` weights, verified
-  `KerbSlice` storage (`int`/`f32`/`bool`/`str`), CLI/env/string/process stdlib
-  (`str_byte_at`, zero-copy `str_slice`, `fs_append`, `exec_cmd_status`, `getpid`), OS I/O,
-  and the canonicalized `kerb_path_safe` / word-boundary `kerb_cmd_allowed` implementations,
-  behind fixed-capacity handle arenas (64 weights / 1024 tensors / 65,536
-  slices / 1,048,576 allocated strings). **OOM and fixed arena exhaustion for slices and strings fail closed via immediate `abort()`** with a diagnostic on `stderr` rather than returning invalid handles or empty strings. Stage 6 trusts Plane B by hooking its calls as contracts. Runtime kernels currently execute `f32` (`Tensor<i8>` is parsed at the type level only; `weights_dequant_q4` unpacks `q4` into `f32`). Tested with system `cc` (GCC 13.3.0); `clang` is currently untested.
+- **Plane B (trusted, manually audited):** `runtime/kerb_kernels.c` — portable
+  C99 (`_WIN32` / POSIX, optional OpenMP, `AVX2+FMA` → `ARM NEON` → scalar via
+  `-DKERB_FORCE_SCALAR`) tensor math (2D and 3D/4D batched), `mmap`/Win32 weights
+  (+ `kerb_weights_close`), verified `KerbSlice` storage (`int`/`f32`/`bool`/`str`),
+  CLI/env/string/process stdlib (`str_byte_at`, zero-copy `str_slice`, `fs_append`,
+  `exec_cmd_status`, `getpid`), OS I/O, and the canonicalized `kerb_path_safe` /
+  word-boundary `kerb_cmd_allowed` implementations, behind fixed-capacity handle
+  arenas (64 weights / 1024 tensors / 65,536 slices / 1,048,576 allocated strings).
+  **OOM and fixed arena exhaustion for slices and strings fail closed via immediate `abort()`**
+  with a diagnostic on `stderr` rather than returning invalid handles or empty strings.
+  Stage 6 trusts Plane B by hooking its calls as contracts (and fails closed on non-ELF
+  binaries). Runtime kernels currently execute `f32` (`Tensor<i8>` is parsed at the
+  type level only; `weights_dequant_q4` unpacks `q4` into `f32`). Locally verified
+  with system `cc` (GCC 13.3.0 on Linux x86-64, both AVX2+OpenMP and scalar no-OpenMP);
+  macOS ARM64 NEON and Windows MinGW run in `.github/workflows/ci.yml`.
 
 ## Documentation
 
 | Document | Contents |
 | :--- | :--- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design: 6-stage pipeline, self-hosted `compiler/*.krb`, dual-plane runtime, repository layout, and trusted computing base |
-| [SPEC.md](SPEC.md) | v2.4 language specification: grammar, `spec fn`, `kerb.toml`/`kerb.lock`, `kerbc pkg`, structs, slices, 2D/3D/4D tensors, and contracts |
+| [SPEC.md](SPEC.md) | v2.5 language specification: grammar, `spec fn`, `kerb.toml`/`kerb.lock`, `kerbc pkg`, cross-platform Plane B, structs, slices, 2D/3D/4D tensors, and contracts |
 | [ROADMAP.md](ROADMAP.md) | Phased implementation plan (Phase 0–6 & v1.1–v2.5) with deliverables and hard gates |
 | [SKILL.md](SKILL.md) | Coding-agent guide: contracts, `--json`, `--freeze-contracts`, counter-example fixes |
 

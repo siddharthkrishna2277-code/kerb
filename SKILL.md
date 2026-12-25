@@ -25,10 +25,11 @@ cannot prove them, nothing is compiled.
    lower to zero-cost branch-free `kerb_slice_{get,set}_*_unchecked` inline
    accessors (already proven in bounds by Stage 3); `while` loops emit
    `kerb_loop_cutpoint` markers.
-5. **Native build** — Plane B (`kerb_kernels.c`) with
-   `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c`; Plane A (generated
-   C99) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`; linked with
-   `-fopenmp -lm`.
+5. **Native build** — Plane B (`kerb_kernels.c`) with OS/arch-selected flags
+   (`AVX2+FMA` → `ARM NEON` → scalar C99, optional `-fopenmp`; Linux x86-64:
+   `-std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -c`, link `-fopenmp -lm`);
+   Plane A (generated C99) with `-std=c99 -O1 -fno-unroll-loops -Wall -Werror -c`.
+   Override SIMD with `-DKERB_FORCE_SCALAR` for portable scalar builds.
 6. **angr confirmation** — the real ELF is symbolically executed against the
    same contracts and loop cut-points; failure deletes the binary.
 
@@ -43,14 +44,14 @@ kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
 kerbc run <file.krb>                             # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.krb> <file.krb>
 kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
-kerbc --version                                  # kerbc 2.4.0
+kerbc --version                                  # kerbc 2.5.0
 kerbc pkg init <name>                            # scaffold kerb.toml + src/main.krb
 kerbc pkg install --dual-solver                  # verify (Stages 1-3) & lock deps in kerb.lock
 kerbc pkg verify --dual-solver                   # re-hash & re-verify locked deps
 kerbc pkg list --json                            # inspect locked packages & SHA-256 hashes
 ```
 
-Stage 3 (`z3`), Stage 5 (`cc`, tested with GCC 13.3.0; `clang` untested), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) run by default. Tool environment overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are disabled unless `--allow-tool-overrides` is passed. `--dual-solver` and `--freeze-contracts` (which locks both `struct` definitions and `fn` contracts) are opt-in on `check`, `build`, and `run`. Note: `f32` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are forbidden inside contracts, `weights_slice_f32*` require `offset % 4 == 0`, and OOM/arena exhaustion for slices and strings aborts fail-closed.
+Stage 3 (`z3`), Stage 5 (`cc`, locally tested with GCC 13.3.0 on Linux x86-64; `clang`/MinGW/`aarch64` cross-compilers not installed locally — macOS ARM64 NEON and Windows MinGW run in `.github/workflows/ci.yml`), and Stage 6 (`angr` with SHA-256 + function-count handshake, strict rejection of unexpected `unconstrained`/`deadended` paths, and fail-closed rejection of non-ELF binaries) run by default. Tool environment overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are disabled unless `--allow-tool-overrides` is passed. `--dual-solver` and `--freeze-contracts` (which locks both `struct` definitions and `fn` contracts) are opt-in on `check`, `build`, and `run`. Note: `f32` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are forbidden inside contracts, `weights_slice_f32*` require `offset % 4 == 0`, and OOM/arena exhaustion for slices and strings aborts fail-closed.
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
 `status` (`verified`/`failed`), `stage` (1–6), `file`, `line`, `function`,

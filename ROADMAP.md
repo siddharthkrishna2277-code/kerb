@@ -312,11 +312,17 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v2.4.0 Roadmap (`v2.5.0`, Planned)
+### `v2.5.0` — Cross-Platform Plane B (Linux, macOS, Windows + Scalar & ARM NEON Fallback) ✅
+
+* **Portable Plane B Runtime (`runtime/kerb_kernels.{h,c}`, `1,212 LOC`):** Isolated OS differences behind `#if defined(_WIN32)` / POSIX guards (`CreateFileA`/`CreateFileMappingA`/`MapViewOfFile` + `kerb_weights_close`, `_getpid`, `_fullpath` sandbox normalization with case-insensitive root-prefix checks, `_popen`/`_pclose`, and `#if defined(_OPENMP)` guards so compilers without `libgomp` build cleanly). Added SIMD dispatch (`AVX2+FMA` → `ARM NEON` → portable C99 scalar fallback via `-DKERB_FORCE_SCALAR`) and vectorized `kerb_tensor_add_f32` and `kerb_relu_f32` alongside `kerb_matmul_row`. (Note: `rms_norm` is not a built-in Plane B kernel.)
+* **Automatic OS/Arch Build Flags & Stage 6 Honesty (`src/backend.py`, `compiler/kerbc_main.krb`, `src/verify_binary.py`):** Added `select_flags()` and `resolve_output_path()` (`.exe` on `win32`) plus `uname -s`/`uname -m` + OpenMP probing in `compiler/kerbc_main.krb`, preserving exact Linux x86-64 flags. Added explicit `\x7fELF` header validation in `src/verify_binary.py` so non-ELF targets fail closed and delete the binary instead of silently skipping Stage 6.
+* **Verification Scope & CI Matrix (`tests/test_cross_platform.py`, `.github/workflows/ci.yml`, `tests/test_kernels.c`):**
+  * **Locally verified (Linux x86-64, GCC 13.3.0):** AVX2+FMA+OpenMP and scalar no-OpenMP (`-DKERB_FORCE_SCALAR -mno-avx2 -mno-fma`) `tests/test_kernels.c` both pass cleanly with `-Wall -Werror`; AVX2+FMA+OpenMP vs. scalar numerical parity max error `< 1e-6` across `matmul`, `tensor_add`, `relu`, `softmax`, `transpose_4d`, `scale_4d`, `softmax_4d`, and multi-head attention. (`clang`, `x86_64-w64-mingw32-gcc`, and `aarch64-linux-gnu-gcc` are not installed locally.)
+  * **GitHub Actions CI targets (`.github/workflows/ci.yml`):** `ubuntu-latest` (AVX2 + scalar + Python frontend/verifier), `macos-latest` ARM64 (NEON + scalar, no OpenMP), and `windows-latest` MinGW (`_WIN32` AVX2+FMA + scalar).
+* **Gate Metrics & Fixed-Point Bootstrap:** **366 tests passing** (`pytest tests/`), including `tests/test_soundness_fuzz.py` (**0 / 57 false accepts**) and `tests/test_cross_platform.py` (6 tests); Stage 1 vs. Stage 2 C99 `sha256sum` match: `8373ed2c4996c614cb56333100a85f3e9e893d7e7c88c757da132772bee022f0`; Stage 1 build `9:19.68` at `1,395,088 KiB` peak RSS; Stage 2 build `9:22.75` at `1,423,880 KiB` (`< 2.0 GB`) peak RSS; `compiler/*.krb` at `9,821` LOC, `runtime/kerb_kernels.c` at `1,212` LOC (`<= 1,350` budget); `slice_pipeline` benchmark `134.27 ms` (**2.75x** vs bounds-checked C `-O3`, **36.63x** vs Python 3.12, `checksum=167733 final_sum=812957`).
 
 ---
 
-### `v2.5.0` — Cross-Platform Targets (Linux, macOS, Windows) & Hardware-Gated GPU Backends (CUDA + ROCm)
+## Hardware-Gated Future Work
 
-* **Platform-Guarded Plane B Runtime:** Abstract OS-specific Plane B primitives (`mmap`, `exec_cmd` / `exec_cmd_status`, `env_get`) behind clean `#ifdef _WIN32` / `#ifdef __APPLE__` / POSIX guards to support macOS and Windows alongside Linux x86-64.
-* **Hardware-Gated GPU Compute (`dlopen` CUDA + ROCm):** Define optional `dlopen`-loaded CUDA and ROCm tensor compute backends inside Plane B behind the `KerbTensor` seam; GPU execution remains explicitly **hardware-gated** until real NVIDIA/AMD hardware is available to run end-to-end `< 1e-5` numerical parity verification against CPU AVX2/OpenMP.
+* **Optional `dlopen` GPU Compute Backends (CUDA + ROCm):** Unimplemented and explicitly **hardware-gated** behind the `KerbTensor` handle ABI until real NVIDIA/AMD hardware is available to run end-to-end `< 1e-5` numerical parity verification against CPU AVX2/OpenMP.

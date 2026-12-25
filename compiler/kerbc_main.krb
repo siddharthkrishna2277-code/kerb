@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.4.0 CLI Driver (Stages 1-6 + kerbc pkg)
+// Self-hosted Kerb v2.5.0 CLI Driver (Stages 1-6 + kerbc pkg)
 
 import "pkg.krb"
 import "codegen_c.krb"
@@ -524,6 +524,60 @@ fn verify_stage6_handshake(c Compiler, entry_path str, bin_p str, v_out str, v_e
     return false
 }
 
+fn str_starts_with(s str, p str) bool {
+    let sn = str_len(s)
+    let pn = str_len(p)
+    if pn == 0 { return true }
+    if sn < pn { return false }
+    return str_slice(s, 0, pn) == p
+}
+
+fn detect_host_os() str {
+    let res = exec_cmd("uname -s 2>/dev/null")
+    match res {
+        ok(s) => {
+            let t = trim_end(s)
+            if t == "Darwin" { return "darwin" }
+            if str_starts_with(t, "MINGW") || str_starts_with(t, "MSYS") || str_starts_with(t, "CYGWIN") {
+                return "win32"
+            }
+            if t == "Linux" { return "linux" }
+            return t
+        }
+        err(e) => { return "linux" }
+    }
+}
+
+fn detect_host_arch() str {
+    let res = exec_cmd("uname -m 2>/dev/null")
+    match res {
+        ok(s) => {
+            let t = trim_end(s)
+            if t == "x86_64" || t == "amd64" || t == "AMD64" { return "x86_64" }
+            if t == "aarch64" || t == "arm64" { return "arm64" }
+            return t
+        }
+        err(e) => { return "x86_64" }
+    }
+}
+
+fn probe_openmp(cc str, td str) bool {
+    if str_len(cc) == 0 || str_len(td) == 0 { return false }
+    let src = safe_cat(td, "/omp_probe.c")
+    let out = safe_cat(td, "/omp_probe")
+    if str_len(src) == 0 || str_len(out) == 0 { return false }
+    let wr = fs_write(src, "#include <omp.h>\nint main(void) { return omp_get_max_threads() > 0 ? 0 : 1; }\n")
+    match wr {
+        ok(v) => {
+            if !v { return false }
+        }
+        err(e) => { return false }
+    }
+    let cmd = safe_cat4(cc, " -std=c99 -fopenmp ", src, safe_cat3(" -o ", out, " >/dev/null 2>&1"))
+    if str_len(cmd) == 0 { return false }
+    return exec_cmd_status(cmd) == 0
+}
+
 fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
     let c_path = safe_cat(td, "/gen.c")
     let a_obj = safe_cat(td, "/plane_a.o")
@@ -545,11 +599,23 @@ fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
         ok(v) => { if str_len(v) > 0 { cc = v } }
         err(e) => {}
     }
+    let host_os = detect_host_os()
+    let host_arch = detect_host_arch()
+    let mut simd_flags = ""
+    if host_arch == "x86_64" { simd_flags = " -mavx2 -mfma" }
+    let mut use_omp = host_os == "linux"
+    if host_os == "darwin" || host_os == "win32" {
+        use_omp = probe_openmp(cc, td)
+    }
+    let mut omp_flag = ""
+    if use_omp { omp_flag = " -fopenmp" }
     let cmd_a = safe_cat4(cc, " -std=c99 -O1 -fno-unroll-loops -Wall -Werror -I", rt_dir, safe_cat4(" -c ", c_path, " -o ", a_obj))
     if !run_cc_step(c, cmd_a, err_f) { return "" }
-    let cmd_b = safe_cat4(cc, " -std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -I", rt_dir, safe_cat4(" -c ", kern_c, " -o ", b_obj))
+    let pb_flags = safe_cat4(" -std=c99 -O3", simd_flags, omp_flag, " -Wall -Werror -I")
+    let cmd_b = safe_cat4(cc, pb_flags, rt_dir, safe_cat4(" -c ", kern_c, " -o ", b_obj))
     if !run_cc_step(c, cmd_b, err_f) { return "" }
-    let cmd_l = safe_cat4(cc, " ", a_obj, safe_cat4(" ", b_obj, " -fopenmp -lm -o ", bin_p))
+    let link_tail = safe_cat(omp_flag, " -lm -o ")
+    let cmd_l = safe_cat4(cc, " ", a_obj, safe_cat4(" ", b_obj, link_tail, bin_p))
     if !run_cc_step(c, cmd_l, err_f) { return "" }
 
     let py = c.diag[9]
@@ -692,7 +758,7 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.4.0\n")
+            print("kerbc 2.5.0\n")
             return 0
         }
         if a == "--json" {

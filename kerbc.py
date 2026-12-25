@@ -14,7 +14,7 @@ from src.pkg import PackageError, pkg_init, pkg_install, pkg_list, pkg_verify
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 _PIPELINE_ERRORS = (LexError, ParseError, PackageError, TypeCheckError, VerificationError, OSError)
 

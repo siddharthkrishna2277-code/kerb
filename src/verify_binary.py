@@ -1880,6 +1880,14 @@ class BinaryVerifier:
         raise AssertionError(type_)
 
     def confirm(self):
+        with self.binary_path.open("rb") as fh:
+            magic = fh.read(4)
+        if magic != b"\x7fELF":
+            self.fail(
+                "<module>",
+                f"unsupported non-ELF target binary (magic {magic!r}); "
+                "Stage 6 angr binary confirmation currently supports x86-64 ELF only (fail-closed)",
+            )
         self.project = angr.Project(str(self.binary_path), auto_load_libs=False)
         if self.project.arch.name not in ("AMD64", "x86_64"):
             self.fail("<module>", f"expected x86-64 ELF, got arch {self.project.arch.name}")

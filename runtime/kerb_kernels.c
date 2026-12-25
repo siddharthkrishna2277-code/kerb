@@ -1,27 +1,51 @@
+#if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#endif
 
 #include "kerb_kernels.h"
 
-#include <fcntl.h>
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <direct.h>
+#include <process.h>
+#include <windows.h>
+#ifndef PATH_MAX
+#define PATH_MAX MAX_PATH
+#endif
+#define kerb_popen _popen
+#define kerb_pclose _pclose
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#define kerb_popen popen
+#define kerb_pclose pclose
+#endif
 
 static void kerb_fatal(const char *msg) {
     fprintf(stderr, "kerb runtime fatal: %s\n", msg);
     abort();
 }
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if !defined(KERB_FORCE_SCALAR) && defined(__AVX2__) && defined(__FMA__)
+#define KERB_SIMD_AVX2 1
 #include <immintrin.h>
+#elif !defined(KERB_FORCE_SCALAR) && defined(__ARM_NEON)
+#define KERB_SIMD_NEON 1
+#include <arm_neon.h>
+#else
+#define KERB_SIMD_SCALAR 1
 #endif
 #if defined(_OPENMP)
 #include <omp.h>
@@ -35,6 +59,10 @@ typedef struct {
     bool in_use;
     const void *map;
     int64_t size;
+#if defined(_WIN32)
+    HANDLE file_handle;
+    HANDLE map_handle;
+#endif
 } WeightsEntry;
 
 typedef struct {
@@ -210,16 +238,57 @@ static KerbTensor kerb_view_tensor_dims(KerbWeights w, int64_t offset, int64_t r
 KerbToolResultWeights kerb_weights_open(KerbStr path) {
     KerbToolResultWeights result;
     char *path_c = kerb_dup_cstr(path);
-    int fd;
     int64_t slot;
-    struct stat st;
     const void *map = NULL;
+    int64_t file_size = 0;
     result.is_ok = false;
     result.value = kerb_weights_handle(-1, 0);
     result.err = kerb_str_literal("weights_open: cannot open file");
     if (path_c == NULL) {
         return result;
     }
+#if defined(_WIN32)
+    HANDLE fh = CreateFileA(path_c, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(path_c);
+    if (fh == INVALID_HANDLE_VALUE) {
+        return result;
+    }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(fh, &li) || li.QuadPart < 0) {
+        CloseHandle(fh);
+        return result;
+    }
+    file_size = (int64_t)li.QuadPart;
+    slot = kerb_free_weights_slot();
+    if (slot < 0) {
+        CloseHandle(fh);
+        result.err = kerb_str_literal("weights_open: out of weight slots");
+        return result;
+    }
+    HANDLE mh = NULL;
+    if (file_size > 0) {
+        mh = CreateFileMappingA(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (mh == NULL) {
+            CloseHandle(fh);
+            result.err = kerb_str_literal("weights_open: cannot map file");
+            return result;
+        }
+        map = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        if (map == NULL) {
+            CloseHandle(mh);
+            CloseHandle(fh);
+            result.err = kerb_str_literal("weights_open: cannot map file");
+            return result;
+        }
+    }
+    kerb_weights_table[slot].in_use = true;
+    kerb_weights_table[slot].map = map;
+    kerb_weights_table[slot].size = file_size;
+    kerb_weights_table[slot].file_handle = fh;
+    kerb_weights_table[slot].map_handle = mh;
+#else
+    int fd;
+    struct stat st;
     fd = open(path_c, O_RDONLY);
     free(path_c);
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -228,14 +297,15 @@ KerbToolResultWeights kerb_weights_open(KerbStr path) {
         }
         return result;
     }
+    file_size = (int64_t)st.st_size;
     slot = kerb_free_weights_slot();
     if (slot < 0) {
         close(fd);
         result.err = kerb_str_literal("weights_open: out of weight slots");
         return result;
     }
-    if (st.st_size > 0) {
-        map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (file_size > 0) {
+        map = mmap(NULL, (size_t)file_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (map == MAP_FAILED) {
             close(fd);
             result.err = kerb_str_literal("weights_open: cannot map file");
@@ -245,12 +315,34 @@ KerbToolResultWeights kerb_weights_open(KerbStr path) {
     close(fd);
     kerb_weights_table[slot].in_use = true;
     kerb_weights_table[slot].map = map;
-    kerb_weights_table[slot].size = (int64_t)st.st_size;
+    kerb_weights_table[slot].size = file_size;
+#endif
     result.is_ok = true;
-    result.value = kerb_weights_handle(slot, (int64_t)st.st_size);
+    result.value = kerb_weights_handle(slot, file_size);
     result.err.data = NULL;
     result.err.len = 0;
     return result;
+}
+
+void kerb_weights_close(KerbWeights handle) {
+    WeightsEntry *entry = kerb_weights_entry(handle);
+    if (entry == NULL) {
+        return;
+    }
+#if defined(_WIN32)
+    if (entry->map != NULL) UnmapViewOfFile(entry->map);
+    if (entry->map_handle != NULL) CloseHandle(entry->map_handle);
+    if (entry->file_handle != NULL && entry->file_handle != INVALID_HANDLE_VALUE) CloseHandle(entry->file_handle);
+    entry->file_handle = NULL;
+    entry->map_handle = NULL;
+#else
+    if (entry->map != NULL && entry->size > 0) {
+        (void)munmap((void *)entry->map, (size_t)entry->size);
+    }
+#endif
+    entry->map = NULL;
+    entry->size = 0;
+    entry->in_use = false;
 }
 
 KerbTensor kerb_weights_slice_f32(KerbWeights w, int64_t offset, int64_t rows, int64_t cols) {
@@ -337,12 +429,23 @@ static void kerb_matmul_row(const float *arow, const float *bmat, float *orow, i
     for (k = 0; k < K; k++) {
         int64_t j = 0;
         float aik = arow[k];
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(KERB_SIMD_AVX2)
         __m256 av = _mm256_set1_ps(aik);
         for (; j + 8 <= N; j += 8) {
             __m256 bv = _mm256_loadu_ps(bmat + k * N + j);
             __m256 cv = _mm256_loadu_ps(orow + j);
             _mm256_storeu_ps(orow + j, _mm256_fmadd_ps(av, bv, cv));
+        }
+#elif defined(KERB_SIMD_NEON)
+        float32x4_t av = vdupq_n_f32(aik);
+        for (; j + 4 <= N; j += 4) {
+            float32x4_t bv = vld1q_f32(bmat + k * N + j);
+            float32x4_t cv = vld1q_f32(orow + j);
+#if defined(__aarch64__)
+            vst1q_f32(orow + j, vfmaq_f32(cv, av, bv));
+#else
+            vst1q_f32(orow + j, vmlaq_f32(cv, av, bv));
+#endif
         }
 #endif
         for (; j < N; j++) {
@@ -485,7 +588,7 @@ KerbTensor kerb_tensor_add_f32(KerbTensor a, KerbTensor b) {
     float *out = NULL;
     KerbTensor result;
     uint64_t elements = 0;
-    uint64_t i;
+    uint64_t i = 0;
     if (ea == NULL || eb == NULL || a.rank != 2 || b.rank != 2 ||
         a.dims[0] != b.dims[0] || a.dims[1] != b.dims[1]) {
         return kerb_invalid_tensor_dims(2, a.dims);
@@ -495,7 +598,16 @@ KerbTensor kerb_tensor_add_f32(KerbTensor a, KerbTensor b) {
         return result;
     }
     (void)kerb_element_count_dims(2, a.dims, &elements);
-    for (i = 0; i < elements; i++) {
+#if defined(KERB_SIMD_AVX2)
+    for (; i + 8 <= elements; i += 8) {
+        _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_loadu_ps(ea->data + i), _mm256_loadu_ps(eb->data + i)));
+    }
+#elif defined(KERB_SIMD_NEON)
+    for (; i + 4 <= elements; i += 4) {
+        vst1q_f32(out + i, vaddq_f32(vld1q_f32(ea->data + i), vld1q_f32(eb->data + i)));
+    }
+#endif
+    for (; i < elements; i++) {
         out[i] = ea->data[i] + eb->data[i];
     }
     return result;
@@ -506,7 +618,7 @@ KerbTensor kerb_relu_f32(KerbTensor x) {
     float *out = NULL;
     KerbTensor result;
     uint64_t elements = 0;
-    uint64_t i;
+    uint64_t i = 0;
     if (ex == NULL || x.rank != 2) {
         return kerb_invalid_tensor_dims(2, x.dims);
     }
@@ -515,7 +627,18 @@ KerbTensor kerb_relu_f32(KerbTensor x) {
         return result;
     }
     (void)kerb_element_count_dims(2, x.dims, &elements);
-    for (i = 0; i < elements; i++) {
+#if defined(KERB_SIMD_AVX2)
+    __m256 zv = _mm256_setzero_ps();
+    for (; i + 8 <= elements; i += 8) {
+        _mm256_storeu_ps(out + i, _mm256_max_ps(_mm256_loadu_ps(ex->data + i), zv));
+    }
+#elif defined(KERB_SIMD_NEON)
+    float32x4_t zv = vdupq_n_f32(0.0f);
+    for (; i + 4 <= elements; i += 4) {
+        vst1q_f32(out + i, vmaxq_f32(vld1q_f32(ex->data + i), zv));
+    }
+#endif
+    for (; i < elements; i++) {
         out[i] = ex->data[i] > 0.0f ? ex->data[i] : 0.0f;
     }
     return result;
@@ -736,13 +859,13 @@ KerbToolResultStr kerb_exec_cmd(KerbStr cmd) {
     if (cmd_c == NULL) {
         return result;
     }
-    stream = popen(cmd_c, "r");
+    stream = kerb_popen(cmd_c, "r");
     free(cmd_c);
     if (stream == NULL) {
         return result;
     }
     buffer = kerb_read_all(stream, &len);
-    status = pclose(stream);
+    status = kerb_pclose(stream);
     if (buffer == NULL || status != 0) {
         free(buffer);
         return result;
@@ -759,7 +882,11 @@ static int kerb_has_dotdot_segment(KerbStr text) {
     int64_t i = 0;
     while (i < text.len) {
         int64_t j = i;
-        while (j < text.len && text.data[j] != '/') {
+        while (j < text.len && text.data[j] != '/'
+#if defined(_WIN32)
+               && text.data[j] != '\\'
+#endif
+        ) {
             j++;
         }
         if (j - i == 2 && text.data[i] == '.' && text.data[i + 1] == '.') {
@@ -770,6 +897,28 @@ static int kerb_has_dotdot_segment(KerbStr text) {
     return 0;
 }
 
+#if defined(_WIN32)
+static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
+    char *copy = kerb_dup_cstr(raw);
+    if (copy == NULL || raw.len <= 0 || memchr(raw.data, '\0', (size_t)raw.len) != NULL) {
+        free(copy);
+        return false;
+    }
+    if (_fullpath(out, copy, PATH_MAX) == NULL) {
+        free(copy);
+        return false;
+    }
+    free(copy);
+    for (char *p = out; *p != '\0'; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    size_t len = strlen(out);
+    while (len > 3 && out[len - 1] == '/') {
+        out[--len] = '\0';
+    }
+    return true;
+}
+#else
 static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
     char buf[PATH_MAX], base[PATH_MAX], tail[PATH_MAX];
     size_t tail_len = 0, blen;
@@ -814,6 +963,7 @@ static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
     memcpy(out + blen, tail, tail_len + 1u);
     return true;
 }
+#endif
 
 bool kerb_path_safe(KerbStr root, KerbStr target) {
     char rbuf[PATH_MAX], tbuf[PATH_MAX];
@@ -823,9 +973,18 @@ bool kerb_path_safe(KerbStr root, KerbStr target) {
     if (kerb_has_dotdot_segment(target)) return false;
     if (!kerb_resolve_nearest(root, rbuf) || !kerb_resolve_nearest(target, tbuf)) return false;
     size_t rlen = strlen(rbuf), tlen = strlen(tbuf);
+#if defined(_WIN32)
+    if (tlen < rlen) return false;
+    for (size_t i = 0; i < rlen; i++) {
+        if (tolower((unsigned char)tbuf[i]) != tolower((unsigned char)rbuf[i])) return false;
+    }
+    if (rlen == 3 && rbuf[1] == ':' && rbuf[2] == '/') return true;
+    return tlen == rlen || tbuf[rlen] == '/';
+#else
     if (rlen == 1 && rbuf[0] == '/') return tlen >= 1 && tbuf[0] == '/';
     if (tlen < rlen || memcmp(tbuf, rbuf, rlen) != 0) return false;
     return tlen == rlen || tbuf[rlen] == '/';
+#endif
 }
 
 bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd) {
@@ -1031,6 +1190,9 @@ int64_t kerb_exec_cmd_status(KerbStr cmd) {
     if (status == -1) {
         return -1;
     }
+#if defined(_WIN32)
+    return status >= 0 ? (int64_t)status : -1;
+#else
     if (WIFEXITED(status)) {
         return (int64_t)WEXITSTATUS(status);
     }
@@ -1038,6 +1200,13 @@ int64_t kerb_exec_cmd_status(KerbStr cmd) {
         return (int64_t)(128 + WTERMSIG(status));
     }
     return -1;
+#endif
 }
 
-int64_t kerb_getpid(void) { return (int64_t)getpid(); }
+int64_t kerb_getpid(void) {
+#if defined(_WIN32)
+    return (int64_t)_getpid();
+#else
+    return (int64_t)getpid();
+#endif
+}
