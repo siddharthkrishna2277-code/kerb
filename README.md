@@ -8,6 +8,31 @@ A fast, auditable, formally verified Go-lite programming language built for AI-a
 
 > **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3** (and optional **CVC5** via `--dual-solver` consensus) and **`angr`**, proves implementations equivalent to pure erased `spec fn` reference specs (`v2.3`), verifies and locks dependencies via `kerbc pkg` (`v2.4`), runs a portable Plane B runtime across Linux/macOS/Windows with scalar fallback (`v2.5`), eliminates proven runtime bounds checks cleanly (**2.75x** faster than bounds-checked C `-O3` on a 40M-op slice pipeline), delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 false accepts** on a curated adversarial mutation/regression suite (`tests/test_soundness_fuzz.py`), and keeps CUDA/ROCm GPU backends parked as hardware-gated future work in [ROADMAP.md](ROADMAP.md).
 
+## Quick Install (1 Command)
+
+**Linux & macOS:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/siddharthkrishna2277-code/kerb/main/scripts/install.sh | bash
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/siddharthkrishna2277-code/kerb/main/scripts/install.ps1 | iex
+```
+
+**Uninstall (Linux & macOS):**
+```sh
+curl -fsSL https://raw.githubusercontent.com/siddharthkrishna2277-code/kerb/main/scripts/uninstall.sh | bash -s -- --yes
+```
+
+End users running compiled Kerb binaries need zero Python, Z3, or `angr` runtime dependencies.
+
+### Start Building with an AI Agent
+
+Point any AI coding agent at the installed guide and CLI:
+
+> *"Read `~/.kerb/SKILL.md`, run `kerbc pkg init my_app`, and build a verified app using `kerbc build --json --dual-solver`."*
+
 ## Overview
 
 Kerb (`.krb`) is a standalone, statically typed language engineered so AI coding agents and developers can ship provably safe native software across general-purpose systems (`struct`s, bounds-checked `Slice<T>`, verified `while` loops, `int64_t` overflow proofs) as well as AI inference (`Tensor`, `Weights`) and sandboxed agent tools (`ToolResult<T>`, `path_safe`, `cmd_allowed`).

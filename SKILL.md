@@ -1,5 +1,7 @@
 # Kerb — Agent Skill Guide
 
+> **Installed location:** `~/.kerb/SKILL.md` (with `kerbc` available on `PATH` after running `scripts/install.sh` / `scripts/install.ps1`). Check `kerbc --version` first; if missing, add `~/.local/bin` (Linux/macOS) or `%USERPROFILE%\.kerb\bin` (Windows) to `PATH`.
+
 Kerb (`.krb`; legacy `.kerb` CLI alias accepted) is a fast, auditable, Go-derived, statically typed language
 built for AI-assisted software development (any project) — with first-class AI
 model (`Tensor`/`Weights`) and coding-agent sandbox primitives — and a
