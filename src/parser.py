@@ -101,6 +101,8 @@ class Parser:
         while not self.check("EOF"):
             if self.check("STRUCT"):
                 structs.append(self.parse_struct_decl())
+            elif self.check("SPEC"):
+                functions.append(self.parse_spec_function_decl())
             else:
                 functions.append(self.parse_function_decl())
         return Program(tuple(functions), start, structs=tuple(structs), imports=tuple(imports))
@@ -124,6 +126,31 @@ class Parser:
             self.match(",")
         self.expect("}", "'}'")
         return StructDecl(name_token.value, tuple(fields), struct_token.span)
+
+    def parse_spec_function_decl(self) -> FunctionDecl:
+        spec_token = self.expect("SPEC", "'spec'")
+        self.expect("FN", "'fn'")
+        name_token = self.expect("IDENT", "spec function name")
+        if name_token.value == "main":
+            raise ParseError(name_token.span, "'spec fn' cannot be named 'main'")
+        self.expect("(", "'('")
+        params: list[Param] = []
+        if not self.check(")"):
+            params.append(self.parse_param())
+            while self.match(","):
+                params.append(self.parse_param())
+        self.expect(")", "')'")
+        return_type = self.parse_type()
+        body = self.parse_block()
+        return FunctionDecl(
+            name_token.value,
+            tuple(params),
+            return_type,
+            (),
+            tuple(body),
+            spec_token.span,
+            is_spec=True,
+        )
 
     def parse_function_decl(self) -> FunctionDecl:
         fn_token = self.expect("FN", "'fn'")

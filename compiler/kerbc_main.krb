@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.2.0 CLI Driver (Stages 1-6)
+// Self-hosted Kerb v2.3.0 CLI Driver (Stages 1-6)
 
 import "verifier.krb"
 import "codegen_c.krb"
@@ -343,6 +343,149 @@ fn check_freeze_structs(prog Compiler, rc Compiler, ref_path str) int {
     return 0
 }
 
+fn ast_expr_sig_sub(c Compiler, e int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    return ast_expr_sig(c, e, depth)
+}
+
+fn ast_expr_sig(c Compiler, e int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    if e < 0 || depth >= 64 { return "(?)" }
+    let k = node_kind(c, e)
+    if k == 130 { return safe_cat3("(i ", node_s(c, e), ")") }
+    if k == 131 { return safe_cat3("(f ", node_s(c, e), ")") }
+    if k == 132 { return safe_cat3("(b ", int_to_str(node_a(c, e)), ")") }
+    if k == 133 { return safe_cat3("(s ", json_escape(node_s(c, e)), ")") }
+    if k == 134 { return safe_cat3("(id ", node_s(c, e), ")") }
+    if k == 135 { return safe_cat4("(u ", node_s(c, e), " ", safe_cat(ast_expr_sig_sub(c, node_a(c, e), depth + 1), ")")) }
+    if k == 136 {
+        let lr = safe_cat4(ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", ast_expr_sig_sub(c, node_b(c, e), depth + 1), ")")
+        return safe_cat4("(bin ", node_s(c, e), " ", lr)
+    }
+    if k == 137 { return safe_cat4("(fld ", ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", safe_cat(node_s(c, e), ")")) }
+    if k == 138 {
+        return safe_cat4("(idx ", ast_expr_sig_sub(c, node_a(c, e), depth + 1), " ", safe_cat(ast_expr_sig_sub(c, node_b(c, e), depth + 1), ")"))
+    }
+    if k == 139 {
+        let mut out = safe_cat3("(call ", node_s(c, e), "")
+        let mut ac = node_a(c, e)
+        let mut steps = 0
+        while ac >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            out = safe_cat3(out, " ", ast_expr_sig_sub(c, ls_val(c, ac), depth + 1))
+            ac = ls_next(c, ac)
+            steps = steps + 1
+        }
+        return safe_cat(out, ")")
+    }
+    if k == 140 {
+        let mut out = safe_cat3("(lit ", node_s(c, e), "")
+        let mut fc = node_a(c, e)
+        let mut steps = 0
+        while fc >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fi = ls_val(c, fc)
+            out = safe_cat4(out, " (", node_s(c, fi), safe_cat3(" ", ast_expr_sig_sub(c, node_a(c, fi), depth + 1), ")"))
+            fc = ls_next(c, fc)
+            steps = steps + 1
+        }
+        return safe_cat(out, ")")
+    }
+    return "(?)"
+}
+
+fn ast_block_sig_sub(c Compiler, head int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    return ast_block_sig(c, head, depth)
+}
+
+fn ast_stmt_sig(c Compiler, st int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    if st < 0 || depth >= 64 { return "(?)" }
+    let k = node_kind(c, st)
+    if k == 120 {
+        let ty_s = format_type(c, nd_ty(c, st))
+        let mut ty_ann = ""
+        if node_a(c, st) >= 0 { ty_ann = ty_s }
+        return safe_cat4("(let ", node_s(c, st), safe_cat4(" ", int_to_str(node_c(c, st)), " ", ty_ann), safe_cat3(" ", ast_expr_sig(c, node_b(c, st), 0), ")"))
+    }
+    if k == 124 {
+        return safe_cat3("(ret ", ast_expr_sig(c, node_a(c, st), 0), ")")
+    }
+    if k == 126 {
+        let cs = ast_expr_sig(c, node_a(c, st), 0)
+        let ts = ast_block_sig_sub(c, node_b(c, st), depth + 1)
+        let mut es = "()"
+        if node_d(c, st) >= 0 {
+            let ec = list_cons(c, node_d(c, st), -1)
+            es = ast_block_sig_sub(c, ec, depth + 1)
+        } else if node_c(c, st) >= 0 {
+            es = ast_block_sig_sub(c, node_c(c, st), depth + 1)
+        }
+        return safe_cat4("(if ", cs, " ", safe_cat4(ts, " ", es, ")"))
+    }
+    return safe_cat3("(st ", int_to_str(k), ")")
+}
+
+fn ast_block_sig(c Compiler, head int, depth int) str
+    requires depth >= 0 && depth <= 64
+{
+    let mut out = "(blk"
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 512
+        invariant steps >= 0 && steps <= 512
+        decreases 512 - steps
+    {
+        out = safe_cat3(out, " ", ast_stmt_sig(c, ls_val(c, cell), depth))
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return safe_cat(out, ")")
+}
+
+fn check_freeze_spec_fn(prog Compiler, rc Compiler, rfnd int, tfnd int, fname str, ref_path str) int {
+    let rret = format_type(rc, nd_ty(rc, rfnd))
+    let tret = format_type(prog, nd_ty(prog, tfnd))
+    let mut mismatch = rret != tret
+    let mut rpc = node_a(rc, rfnd)
+    let mut tpc = node_a(prog, tfnd)
+    let mut psteps = 0
+    while rpc >= 0 && tpc >= 0 && psteps < 64 && !mismatch
+        invariant psteps >= 0 && psteps <= 64
+        decreases 64 - psteps
+    {
+        let rp = ls_val(rc, rpc)
+        let tp = ls_val(prog, tpc)
+        if node_s(rc, rp) != node_s(prog, tp) || format_type(rc, nd_ty(rc, rp)) != format_type(prog, nd_ty(prog, tp)) {
+            mismatch = true
+        }
+        rpc = ls_next(rc, rpc)
+        tpc = ls_next(prog, tpc)
+        psteps = psteps + 1
+    }
+    if rpc >= 0 || tpc >= 0 { mismatch = true }
+    if !mismatch {
+        if ast_block_sig(rc, node_d(rc, rfnd), 0) != ast_block_sig(prog, node_d(prog, tfnd), 0) {
+            mismatch = true
+        }
+    }
+    if mismatch {
+        let msg = safe_cat3("contract freeze violation: spec fn '", fname, "' signature or body was modified")
+        set_err(prog, 1, ref_path, 1, 1, fname, safe_cat3("spec fn ", fname, " modified"), msg)
+        return 1
+    }
+    return 0
+}
+
 fn check_freeze_against(prog Compiler, ref_path str) int {
     let rc = new_compiler()
     parse_program_file(rc, ref_path)
@@ -367,11 +510,24 @@ fn check_freeze_against(prog Compiler, ref_path str) int {
         let fname = node_s(rc, rfnd)
         let tfi = find_fn_idx(prog, fname)
         if tfi < 0 {
-            set_err(prog, 1, ref_path, 1, 1, fname, safe_cat(fname, " missing"), safe_cat3("contract freeze violation: function '", fname, "' from the reference file is missing"))
+            let mut kind_lbl = "function '"
+            if fn_is_spec(rc, rfnd) { kind_lbl = "spec fn '" }
+            set_err(prog, 1, ref_path, 1, 1, fname, safe_cat(fname, " missing"), safe_cat4("contract freeze violation: ", kind_lbl, fname, "' from the reference file is missing"))
             return 1
         }
-        if check_freeze_fn_clauses(prog, rc, rfnd, fn_ast(prog, tfi), fname, ref_path) != 0 {
+        let tfnd = fn_ast(prog, tfi)
+        if fn_is_spec(rc, rfnd) != fn_is_spec(prog, tfnd) {
+            set_err(prog, 1, ref_path, 1, 1, fname, safe_cat3("spec fn ", fname, " modified"), safe_cat3("contract freeze violation: '", fname, "' spec/runtime modifier was modified"))
             return 1
+        }
+        if fn_is_spec(rc, rfnd) {
+            if check_freeze_spec_fn(prog, rc, rfnd, tfnd, fname, ref_path) != 0 {
+                return 1
+            }
+        } else {
+            if check_freeze_fn_clauses(prog, rc, rfnd, tfnd, fname, ref_path) != 0 {
+                return 1
+            }
         }
         rf = ls_next(rc, rf)
         rsteps = rsteps + 1
@@ -452,10 +608,12 @@ fn count_program_fns(c Compiler) int
     if c.meta.len > 9 { fc = c.meta[9] }
     let mut fsteps = 0
     while fc >= 0 && fsteps < 512
-        invariant fsteps >= 0 && fsteps <= 512 && fn_cnt == fsteps
+        invariant fsteps >= 0 && fsteps <= 512 && fn_cnt >= 0 && fn_cnt <= fsteps
         decreases 512 - fsteps
     {
-        fn_cnt = fn_cnt + 1
+        if !fn_is_spec(c, ls_val(c, fc)) {
+            fn_cnt = fn_cnt + 1
+        }
         fc = ls_next(c, fc)
         fsteps = fsteps + 1
     }
@@ -638,7 +796,7 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.2.0\n")
+            print("kerbc 2.3.0\n")
             return 0
         }
         if a == "--json" {

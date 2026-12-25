@@ -24,6 +24,7 @@ from .ast_nodes import (
     LetStmt,
     MatchStmt,
     Program,
+    ReturnStmt,
     ScalarType,
     SliceType,
     Span,
@@ -1452,10 +1453,105 @@ class BinaryVerifier:
                         state, expr.name, args[0].data, args[0].length, args[1].data, args[1].length
                     )
                 )
+            spec_decl = self.functions.get(expr.name)
+            if spec_decl is not None and spec_decl.is_spec:
+                args = [self.eval_binary_expr(arg, env, result_sym, function, state) for arg in expr.args]
+                return self.eval_binary_spec_fn(spec_decl, args, function, state)
             self.fail(function, f"call '{expr.name}' in contract cannot be evaluated at binary level")
         if isinstance(expr, BinaryOp):
             return self.eval_binary_op(expr, env, result_sym, function, state)
         raise AssertionError(expr)
+
+    def _ite_bin_sym(self, cond, then_sym: BinSym, else_sym: BinSym) -> BinSym:
+        if isinstance(then_sym, BinInt):
+            assert isinstance(else_sym, BinInt)
+            return BinInt(claripy.If(cond, then_sym.value, else_sym.value))
+        if isinstance(then_sym, BinBool):
+            assert isinstance(else_sym, BinBool)
+            return BinBool(claripy.If(cond, then_sym.value, else_sym.value))
+        if isinstance(then_sym, BinFloat):
+            assert isinstance(else_sym, BinFloat)
+            return BinFloat(claripy.If(cond, then_sym.value, else_sym.value))
+        if isinstance(then_sym, BinStr):
+            assert isinstance(else_sym, BinStr)
+            return BinStr(
+                claripy.If(cond, then_sym.data, else_sym.data),
+                claripy.If(cond, then_sym.length, else_sym.length),
+            )
+        if isinstance(then_sym, BinWeights):
+            assert isinstance(else_sym, BinWeights)
+            return BinWeights(
+                claripy.If(cond, then_sym.id, else_sym.id),
+                claripy.If(cond, then_sym.size, else_sym.size),
+            )
+        if isinstance(then_sym, BinTensor):
+            assert isinstance(else_sym, BinTensor)
+            return BinTensor(
+                claripy.If(cond, then_sym.id, else_sym.id),
+                claripy.If(cond, then_sym.rank, else_sym.rank),
+                tuple(claripy.If(cond, td, ed) for td, ed in zip(then_sym.dims, else_sym.dims)),
+            )
+        if isinstance(then_sym, BinSlice):
+            assert isinstance(else_sym, BinSlice)
+            return BinSlice(
+                claripy.If(cond, then_sym.id, else_sym.id),
+                claripy.If(cond, then_sym.length, else_sym.length),
+            )
+        if isinstance(then_sym, BinStruct):
+            assert isinstance(else_sym, BinStruct)
+            return BinStruct(
+                then_sym.type_name,
+                tuple(
+                    (fname, self._ite_bin_sym(cond, ts, es))
+                    for (fname, ts), (_, es) in zip(then_sym.fields, else_sym.fields)
+                ),
+            )
+        if isinstance(then_sym, BinToolResult):
+            assert isinstance(else_sym, BinToolResult)
+            err = self._ite_bin_sym(cond, then_sym.err, else_sym.err)
+            assert isinstance(err, BinStr)
+            return BinToolResult(
+                claripy.If(cond, then_sym.is_ok, else_sym.is_ok),
+                self._ite_bin_sym(cond, then_sym.value, else_sym.value),
+                err,
+            )
+        raise AssertionError(f"unknown BinSym {then_sym!r}")
+
+    def _eval_binary_spec_seq(self, stmts, env: dict[str, BinSym], cont, function: str, state, depth: int) -> BinSym:
+        if depth > 64:
+            self.fail(function, "spec fn unfolding depth exceeded at binary level")
+        if not stmts:
+            if not cont:
+                self.fail(function, "spec fn path fell through without returning at binary level")
+            next_stmts, next_env = cont[0]
+            return self._eval_binary_spec_seq(next_stmts, next_env, cont[1:], function, state, depth)
+        stmt = stmts[0]
+        rest = stmts[1:]
+        if isinstance(stmt, LetStmt):
+            val = self.eval_binary_expr(stmt.value, env, None, function, state)
+            next_env = dict(env)
+            next_env[stmt.name] = val
+            return self._eval_binary_spec_seq(rest, next_env, cont, function, state, depth)
+        if isinstance(stmt, ReturnStmt):
+            return self.eval_binary_expr(stmt.expr, env, None, function, state)
+        if isinstance(stmt, IfStmt):
+            cond = self.condition_of(
+                self.eval_binary_expr(stmt.cond, env, None, function, state), function
+            )
+            rest_cont = ((rest, env),) + cont
+            then_val = self._eval_binary_spec_seq(stmt.then_body, env, rest_cont, function, state, depth + 1)
+            if isinstance(stmt.else_body, IfStmt):
+                else_val = self._eval_binary_spec_seq((stmt.else_body,), env, rest_cont, function, state, depth + 1)
+            elif stmt.else_body is not None:
+                else_val = self._eval_binary_spec_seq(stmt.else_body, env, rest_cont, function, state, depth + 1)
+            else:
+                else_val = self._eval_binary_spec_seq(rest, env, cont, function, state, depth + 1)
+            return self._ite_bin_sym(cond, then_val, else_val)
+        self.fail(function, f"unsupported statement in spec fn at binary level: {stmt!r}")
+
+    def eval_binary_spec_fn(self, decl: FunctionDecl, arg_syms: list[BinSym], function: str, state=None) -> BinSym:
+        local_env = {param.name: sym for param, sym in zip(decl.params, arg_syms)}
+        return self._eval_binary_spec_seq(decl.body, local_env, (), function, state, 0)
 
     def _bool_to_bv(self, condition):
         return claripy.If(condition, claripy.BVV(1, 64), claripy.BVV(0, 64))
@@ -1525,6 +1621,8 @@ class BinaryVerifier:
         if symbol is None:
             self.fail(function.name, f"symbol '{_c_name(function.name)}' not found in binary")
         for other in self.program.functions:
+            if other.is_spec:
+                continue
             other_sym = main_object.get_symbol(_c_name(other.name))
             if other_sym is None:
                 continue
@@ -1787,6 +1885,8 @@ class BinaryVerifier:
             self.fail("<module>", f"expected x86-64 ELF, got arch {self.project.arch.name}")
         self.install_hooks()
         for function in self.program.functions:
+            if function.is_spec:
+                continue
             self.verify_function(function)
 
 
@@ -1836,7 +1936,7 @@ if __name__ == "__main__":
         typecheck(prog)
         confirm_binary(bin_path, prog)
         digest = hashlib.sha256(bin_path.read_bytes()).hexdigest()
-        fn_count = len(prog.functions)
+        fn_count = sum(1 for f in prog.functions if not f.is_spec)
         handshake = f"KERB_STAGE6_VERIFIED:{digest}:{fn_count}"
         if ns.json:
             print(json.dumps({

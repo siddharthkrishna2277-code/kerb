@@ -186,7 +186,7 @@ fn fail_tok(c Compiler, p int, expected str) int {
 }
 
 fn expect_tok(c Compiler, p int, limit int, kind int, expected str) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p < limit && tok_kind(c, p) == kind {
@@ -201,7 +201,7 @@ fn is_type_start(kind int) bool {
 }
 
 fn parse_dim(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p < limit {
@@ -220,14 +220,14 @@ fn parse_dim(c Compiler, p int, limit int) int
 }
 
 fn parse_type_sub(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     return parse_type_node(c, p, limit)
 }
 
 fn parse_tensor_type(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p >= limit {
@@ -273,7 +273,7 @@ fn parse_tensor_type(c Compiler, p int, limit int) int
 }
 
 fn parse_type_node(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p >= limit {
@@ -325,14 +325,14 @@ fn parse_type_node(c Compiler, p int, limit int) int
 // Expressions (lowest to highest precedence)
 
 fn parse_expr_mode(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     return parse_or(c, p, limit, allow_struct)
 }
 
 fn parse_struct_lit(c Compiler, p int, limit int, name str, file str, line int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = expect_tok(c, p, limit, 12, "'{'")
@@ -382,7 +382,7 @@ fn parse_struct_lit(c Compiler, p int, limit int, name str, file str, line int) 
 }
 
 fn parse_primary(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p >= limit {
@@ -435,7 +435,7 @@ fn parse_primary(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_call_args(c Compiler, p int, limit int, fn_name str, file str, line int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = expect_tok(c, p, limit, 10, "'('")
@@ -465,7 +465,7 @@ fn parse_call_args(c Compiler, p int, limit int, fn_name str, file str, line int
 }
 
 fn parse_postfix(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = parse_primary(c, p, limit, allow_struct)
@@ -511,14 +511,14 @@ fn parse_postfix(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_unary_sub(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     return parse_unary(c, p, limit, allow_struct)
 }
 
 fn parse_unary(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p < limit {
@@ -535,7 +535,7 @@ fn parse_unary(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_mul(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = parse_unary(c, p, limit, allow_struct)
@@ -555,7 +555,7 @@ fn parse_mul(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_add(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = parse_mul(c, p, limit, allow_struct)
@@ -575,7 +575,7 @@ fn parse_add(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_rel(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = parse_add(c, p, limit, allow_struct)
@@ -595,7 +595,7 @@ fn parse_rel(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_eq(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = parse_rel(c, p, limit, allow_struct)
@@ -615,7 +615,7 @@ fn parse_eq(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_and(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = parse_eq(c, p, limit, allow_struct)
@@ -634,7 +634,7 @@ fn parse_and(c Compiler, p int, limit int, allow_struct bool) int
 }
 
 fn parse_or(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = parse_and(c, p, limit, allow_struct)
@@ -655,7 +655,7 @@ fn parse_or(c Compiler, p int, limit int, allow_struct bool) int
 // Statements & Blocks
 
 fn parse_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p >= limit {
@@ -747,7 +747,7 @@ fn parse_stmt(c Compiler, p int, limit int) int
 }
 
 fn parse_block(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let mut cur = expect_tok(c, p, limit, 12, "'{'")
@@ -778,14 +778,14 @@ fn parse_block(c Compiler, p int, limit int) int
 }
 
 fn parse_else_if(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     return parse_if_stmt(c, p, limit)
 }
 
 fn parse_if_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p >= limit {
@@ -817,7 +817,7 @@ fn parse_if_stmt(c Compiler, p int, limit int) int
 }
 
 fn parse_while_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p >= limit {
@@ -857,7 +857,7 @@ fn parse_while_stmt(c Compiler, p int, limit int) int
 }
 
 fn parse_match_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     if p >= limit {
@@ -902,7 +902,7 @@ fn parse_match_stmt(c Compiler, p int, limit int) int
 // Top-level Declarations & Multi-file Imports
 
 fn parse_struct_decl(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 65536
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let file = tok_file(c, p)
@@ -946,8 +946,8 @@ fn parse_struct_decl(c Compiler, p int, limit int) int
     return cur
 }
 
-fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool) int
-    requires p >= 0 && p <= limit && limit <= 65536
+fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool, is_spec bool) int
+    requires p >= 0 && p <= limit && limit <= 131072
     ensures  result >= p && result <= limit
 {
     let file = tok_file(c, p)
@@ -957,6 +957,10 @@ fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool) int
         return limit
     }
     let fname = tok_str(c, p + 1)
+    if is_spec && fname == "main" {
+        set_err(c, 1, file, line, tok_col(c, p + 1), "", "", "'spec fn' cannot be named 'main'")
+        return limit
+    }
     if fname == "main" && !is_entry {
         set_err(c, 1, file, line, tok_col(c, p + 1), "", "", "'main' can only be defined in the entry file")
         return limit
@@ -992,22 +996,26 @@ fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool) int
     if has_err(c) { return limit }
     let mut chd = -1
     let mut ctl = -1
-    while cur < limit && (tok_kind(c, cur) == 51 || tok_kind(c, cur) == 52) && !has_err(c)
-        invariant cur >= p && cur <= limit
-        decreases limit - cur
-    {
-        let ckind = tok_str(c, cur)
-        let cline = tok_line(c, cur)
-        let nx = parse_expr_mode(c, cur + 1, limit, false)
-        if has_err(c) || nx <= cur + 1 { return limit }
-        let cnd = new_node(c, 114, last_node(c), 0, 0, 0, ckind, "", file, cline)
-        ctl = list_append_tail(c, ctl, cnd)
-        if chd < 0 { chd = ctl }
-        cur = nx
+    if !is_spec {
+        while cur < limit && (tok_kind(c, cur) == 51 || tok_kind(c, cur) == 52) && !has_err(c)
+            invariant cur >= p && cur <= limit
+            decreases limit - cur
+        {
+            let ckind = tok_str(c, cur)
+            let cline = tok_line(c, cur)
+            let nx = parse_expr_mode(c, cur + 1, limit, false)
+            if has_err(c) || nx <= cur + 1 { return limit }
+            let cnd = new_node(c, 114, last_node(c), 0, 0, 0, ckind, "", file, cline)
+            ctl = list_append_tail(c, ctl, cnd)
+            if chd < 0 { chd = ctl }
+            cur = nx
+        }
     }
     cur = parse_block(c, cur, limit)
     let body = last_node(c)
-    let fnode = new_node(c, 112, phd, ret_ty, chd, body, fname, "", file, line)
+    let mut s2_tag = ""
+    if is_spec { s2_tag = "spec" }
+    let fnode = new_node(c, 112, phd, ret_ty, chd, body, fname, s2_tag, file, line)
     add_top_fn(c, fnode)
     return cur
 }
@@ -1203,7 +1211,7 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int) int
             let start_tok = st.meta[0]
             tokenize_src(c, src, path)
             let end_tok = st.meta[0]
-            if !has_err(c) && start_tok >= 0 && end_tok >= start_tok && end_tok <= 65536 {
+            if !has_err(c) && start_tok >= 0 && end_tok >= start_tok && end_tok <= 131072 {
                 let mut cur = start_tok
                 while cur < end_tok && tok_kind(c, cur) == 42 && !has_err(c)
                     invariant cur >= start_tok && cur <= end_tok
@@ -1228,11 +1236,21 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int) int
                         if nx <= cur { cur = end_tok } else { cur = nx }
                     } else {
                         if tk == 40 {
-                            let nx = parse_fn_decl(c, cur, end_tok, is_entry)
+                            let nx = parse_fn_decl(c, cur, end_tok, is_entry, false)
                             if nx <= cur { cur = end_tok } else { cur = nx }
                         } else {
-                            fail_tok(c, cur, "top-level 'fn', 'struct', or 'import' declaration")
-                            cur = end_tok
+                            if tk == 67 {
+                                if cur + 1 >= end_tok || tok_kind(c, cur + 1) != 40 {
+                                    fail_tok(c, cur + 1, "'fn' after 'spec'")
+                                    cur = end_tok
+                                } else {
+                                    let nx = parse_fn_decl(c, cur + 1, end_tok, is_entry, true)
+                                    if nx <= cur + 1 { cur = end_tok } else { cur = nx }
+                                }
+                            } else {
+                                fail_tok(c, cur, "top-level 'fn', 'spec fn', 'struct', or 'import' declaration")
+                                cur = end_tok
+                            }
                         }
                     }
                 }

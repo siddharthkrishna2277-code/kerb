@@ -1,0 +1,90 @@
+// Flagship v2.3.0 Example: Reference-Spec Equivalence Checking (spec fn)
+// Auditors review only the short, pure, ghost-only spec fns below.
+// Stage 3 (z3 + cvc5) proves every implementation mathematically equivalent
+// across all inputs, Stage 4 erases every spec fn completely (zero C emitted),
+// and Stage 6 (angr) confirms the compiled x86-64 ELF obeys the same specs.
+
+spec fn clamp_spec(x int, lo int, hi int) int {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+spec fn abs_diff_spec(a int, b int) int {
+    if a >= b {
+        return a - b
+    }
+    return b - a
+}
+
+spec fn piecewise_budget_spec(usage int, limit int) int {
+    return clamp_spec(limit - usage, 0, limit)
+}
+
+spec fn tile_offset_spec(row int, col int, stride int) int {
+    return row * stride + col
+}
+
+fn clamp_fast(x int, lo int, hi int) int
+    requires lo <= hi
+    ensures result == clamp_spec(x, lo, hi)
+{
+    let mut v = x
+    if v < lo {
+        v = lo
+    } else if v > hi {
+        v = hi
+    }
+    return v
+}
+
+fn abs_diff_impl(a int, b int) int
+    requires a >= -1000000000 && a <= 1000000000
+    requires b >= -1000000000 && b <= 1000000000
+    ensures result == abs_diff_spec(a, b)
+{
+    let d = a - b
+    if d < 0 {
+        return -d
+    }
+    return d
+}
+
+fn remaining_budget_fast(usage int, limit int) int
+    requires limit >= 0 && limit <= 1000000
+    requires usage >= 0 && usage <= 10000000
+    ensures result == piecewise_budget_spec(usage, limit)
+{
+    if usage >= limit {
+        return 0
+    }
+    return limit - usage
+}
+
+fn tile_offset_fast(row int, col int, stride int) int
+    requires row >= 0 && row <= 1024
+    requires col >= 0 && col <= 1024
+    requires stride > 0 && stride <= 1024
+    requires col < stride
+    ensures result == tile_offset_spec(row, col, stride)
+{
+    let next_row = (row + 1) * stride
+    return next_row - (stride - col)
+}
+
+fn main() int {
+    let c = clamp_fast(150, 0, 100)
+    let d = abs_diff_impl(12, 47)
+    let b = remaining_budget_fast(320, 500)
+    let o = tile_offset_fast(7, 13, 64)
+    print(str_concat("clamp=", int_to_str(c)))
+    print(str_concat(" abs_diff=", int_to_str(d)))
+    print(str_concat(" budget=", int_to_str(b)))
+    print(str_concat(" offset=", int_to_str(o)))
+    print("\n")
+    return 0
+}

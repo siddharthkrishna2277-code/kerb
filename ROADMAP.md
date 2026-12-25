@@ -1,4 +1,4 @@
-# Kerb (`.krb`) — v2.2 Implementation Roadmap
+# Kerb (`.krb`) — v2.3 Implementation Roadmap
 
 ## 1. Execution Rules & Constraints
 
@@ -295,13 +295,16 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
-## Post-v2.2.0 Roadmap (`v2.3`–`v2.5`, Planned)
+### `v2.3.0` — Reference-Spec Equivalence Checking (`spec fn`) ✅
+
+* **Language & Frontend (`lexer.{py,krb}`, `parser.{py,krb}`, `ast_nodes.py`):** Added `spec` keyword (token `67`) and top-level `spec fn name(params...) Type { body }` declarations (`is_spec = True`, `node_s2 == "spec"`), expanded the self-hosted compiler token arena to `131,072` slots (`compiler/lexer.krb`, `compiler/parser.krb`, `compiler/typecheck.krb`) without moving any existing arena offsets.
+* **Purity, Recursion, Ghost-Only & Freeze (`typecheck.{py,krb}`, `kerbc.py`, `compiler/kerbc_main.krb`):** Enforced pure, non-recursive `spec fn` bodies (no I/O, no `let mut`, no assignments, no `while`, no `match`, no bare expression statements, no slice indexing, no runtime-only calls, DFS cycle detection for direct/mutual recursion), forbade calling `spec fn` from runtime executable bodies, and extended `--freeze-contracts` with canonical S-expression AST signatures to lock `spec fn` signatures and bodies alongside `struct`s and `fn` contracts.
+* **Stage 3 Unfolding, Stage 4 Erasure & Stage 6 `angr` (`verifier.{py,krb}`, `codegen_c.{py,krb}`, `src/verify_binary.py`):** Unfolded `spec fn` calls into exact portable SMT-LIB2 `(set-logic ALL)` `ite` expressions under both `z3` and `--dual-solver` (`z3` + `cvc5`), erased `spec fn` completely in Stage 4 (zero C emitted), and evaluated `spec fn` bodies symbolically in `eval_binary_expr` in Stage 6 (`angr`), counting only non-spec runtime functions in the Stage 6 handshake.
+* **Flagship Example, Tests & Fixed-Point Bootstrap:** Added `examples/spec_equivalence.krb`, `tests/test_spec_fn.py` (14 tests across Python & native), and expanded `tests/test_soundness_fuzz.py` (**0 / 53 false accepts**: 44 Stage 3 + 4 `--freeze-contracts` + 5 Stage 6 ELF mutations); **354 tests passing** (`pytest tests/`); Stage 1 vs. Stage 2 C99 `sha256sum` match: `528b7188657694d9260cf4ce325a23b21b1a4020ebffa89ce4c838bcf427b777`; Stage 1 build `6:14.62` at `843,276 KiB` peak RSS; Stage 2 build `6:27.52` at `1,216,064 KiB` (< 2.0 GB) peak RSS; `./build/kerbc-stage2 build --dual-solver examples/spec_equivalence.krb` in `3.17s` at `193,568 KiB` peak RSS (`clamp=100 abs_diff=35 budget=180 offset=461`); `compiler/*.krb` at `8,331` LOC, `runtime/kerb_kernels.c` at `1,043` LOC.
 
 ---
 
-### `v2.3.0` — Reference-Spec Equivalence Checking (`spec fn`)
-
-* **Pure Reference Specifications:** Introduce pure `spec fn` declarations usable in contract expressions (`ensures result == ref_spec(...)`), allowing AI coding agents to write aggressively optimized or low-level implementations while human reviewers audit only a short, obviously-correct reference spec.
+## Post-v2.3.0 Roadmap (`v2.4`–`v2.5`, Planned)
 
 ---
 

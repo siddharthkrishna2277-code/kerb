@@ -644,6 +644,8 @@ class Verifier:
             self.cvc5_bin = self._resolve_cvc5_bin()
             self._probe_cvc5_sanity(self.cvc5_bin)
         for function in self.program.functions:
+            if function.is_spec:
+                continue
             self.verify_function(function)
 
     def verify_function(self, function: FunctionDecl):
@@ -1331,6 +1333,8 @@ class Verifier:
 
         decl = self.functions[expr.name]
         arg_syms = [self.eval_expr(arg) for arg in expr.args]
+        if decl.is_spec:
+            return self.eval_spec_fn(decl, arg_syms, expr.span)
         param_syms = {param.name: sym for param, sym in zip(decl.params, arg_syms)}
 
         requires = [c for c in decl.contracts if c.kind == "requires"]
@@ -1402,6 +1406,79 @@ class Verifier:
             for condition in self.translate_contracts(decl, ensures, param_syms, result_sym, check_safety=False):
                 self.add_fact(condition)
         return result_sym
+
+    def _eval_expr_with_env(self, expr: Expr, env: dict[str, Sym]) -> Sym:
+        saved_env = self.env
+        self.env = [env]
+        try:
+            return self.eval_expr(expr)
+        finally:
+            self.env = saved_env
+
+    def _eval_spec_seq(self, stmts, env: dict[str, Sym], cont, depth: int) -> Sym:
+        if depth > 64:
+            raise AssertionError("spec fn unfolding depth exceeded")
+        if not stmts:
+            assert cont, "spec fn path fell through without returning"
+            next_stmts, next_env = cont[0]
+            return self._eval_spec_seq(next_stmts, next_env, cont[1:], depth)
+        stmt = stmts[0]
+        rest = stmts[1:]
+        if isinstance(stmt, LetStmt):
+            val = self._eval_expr_with_env(stmt.value, env)
+            next_env = dict(env)
+            next_env[stmt.name] = val
+            return self._eval_spec_seq(rest, next_env, cont, depth)
+        if isinstance(stmt, ReturnStmt):
+            return self._eval_expr_with_env(stmt.expr, env)
+        if isinstance(stmt, IfStmt):
+            cond = self._eval_expr_with_env(stmt.cond, env)
+            assert isinstance(cond, SymBool)
+            rest_cont = ((rest, env),) + cont
+            if self.solver is not None and self.check_obligations:
+                self.solver.push()
+                self.solver.add(cond.value)
+                self._guard_facts.append([])
+                try:
+                    then_val = self._eval_spec_seq(stmt.then_body, env, rest_cont, depth + 1)
+                finally:
+                    self._guard_facts.pop()
+                    self.solver.pop()
+                self.solver.push()
+                self.solver.add(z3.Not(cond.value))
+                self._guard_facts.append([])
+                try:
+                    if isinstance(stmt.else_body, IfStmt):
+                        else_val = self._eval_spec_seq((stmt.else_body,), env, rest_cont, depth + 1)
+                    elif stmt.else_body is not None:
+                        else_val = self._eval_spec_seq(stmt.else_body, env, rest_cont, depth + 1)
+                    else:
+                        else_val = self._eval_spec_seq(rest, env, cont, depth + 1)
+                finally:
+                    self._guard_facts.pop()
+                    self.solver.pop()
+            else:
+                then_val = self._eval_spec_seq(stmt.then_body, env, rest_cont, depth + 1)
+                if isinstance(stmt.else_body, IfStmt):
+                    else_val = self._eval_spec_seq((stmt.else_body,), env, rest_cont, depth + 1)
+                elif stmt.else_body is not None:
+                    else_val = self._eval_spec_seq(stmt.else_body, env, rest_cont, depth + 1)
+                else:
+                    else_val = self._eval_spec_seq(rest, env, cont, depth + 1)
+            return self.ite_sym(cond.value, then_val, else_val)
+        raise AssertionError(f"unsupported statement in spec fn: {stmt!r}")
+
+    def eval_spec_fn(self, decl: FunctionDecl, arg_syms: list[Sym], call_span: Span) -> Sym:
+        outer_in_contract = self.in_contract
+        outer_result = self.result_sym
+        self.in_contract = True
+        self.result_sym = None
+        local_env = {param.name: sym for param, sym in zip(decl.params, arg_syms)}
+        try:
+            return self._eval_spec_seq(decl.body, local_env, (), 0)
+        finally:
+            self.in_contract = outer_in_contract
+            self.result_sym = outer_result
 
 
 def verify(

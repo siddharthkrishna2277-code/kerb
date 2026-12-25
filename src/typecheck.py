@@ -501,6 +501,8 @@ class TypeChecker:
         self.symbolic_dims: set[str] = set()
         self.return_type: Type | None = None
         self.allow_result = False
+        self.in_spec_fn = False
+        self.in_contract = False
 
     def fail(self, span: Span, message: str):
         raise TypeCheckError(span, message)
@@ -621,8 +623,82 @@ class TypeChecker:
             if function.name in self.functions:
                 self.fail(function.span, f"duplicate function '{function.name}'")
             self.functions[function.name] = function
+        self._check_spec_recursion()
         for function in self.program.functions:
             self.check_function(function)
+
+    def _collect_stmt_calls(self, stmts) -> list[tuple[str, Span]]:
+        calls: list[tuple[str, Span]] = []
+
+        def visit_expr(expr: Expr):
+            if isinstance(expr, CallExpr):
+                calls.append((expr.name, expr.span))
+                for arg in expr.args:
+                    visit_expr(arg)
+            elif isinstance(expr, UnaryOp):
+                visit_expr(expr.operand)
+            elif isinstance(expr, BinaryOp):
+                visit_expr(expr.left)
+                visit_expr(expr.right)
+            elif isinstance(expr, FieldAccess):
+                visit_expr(expr.obj)
+            elif isinstance(expr, IndexExpr):
+                visit_expr(expr.obj)
+                visit_expr(expr.index)
+            elif isinstance(expr, StructLit):
+                for _, fval in expr.fields:
+                    visit_expr(fval)
+
+        for stmt in stmts:
+            if isinstance(stmt, LetStmt):
+                visit_expr(stmt.value)
+            elif isinstance(stmt, ReturnStmt):
+                visit_expr(stmt.expr)
+            elif isinstance(stmt, IfStmt):
+                visit_expr(stmt.cond)
+                calls.extend(self._collect_stmt_calls(stmt.then_body))
+                if isinstance(stmt.else_body, IfStmt):
+                    calls.extend(self._collect_stmt_calls((stmt.else_body,)))
+                elif stmt.else_body is not None:
+                    calls.extend(self._collect_stmt_calls(stmt.else_body))
+            elif isinstance(stmt, ExprStmt):
+                visit_expr(stmt.expr)
+            elif isinstance(stmt, AssignStmt):
+                visit_expr(stmt.value)
+            elif isinstance(stmt, FieldAssignStmt):
+                visit_expr(stmt.value)
+            elif isinstance(stmt, IndexAssignStmt):
+                visit_expr(stmt.index)
+                visit_expr(stmt.value)
+            elif isinstance(stmt, WhileStmt):
+                visit_expr(stmt.cond)
+                calls.extend(self._collect_stmt_calls(stmt.body))
+            elif isinstance(stmt, MatchStmt):
+                visit_expr(stmt.expr)
+                calls.extend(self._collect_stmt_calls(stmt.ok_body))
+                calls.extend(self._collect_stmt_calls(stmt.err_body))
+        return calls
+
+    def _check_spec_recursion(self):
+        state: dict[str, int] = {}
+
+        def dfs(name: str, call_span: Span):
+            decl = self.functions.get(name)
+            if decl is None or not decl.is_spec:
+                return
+            st = state.get(name, 0)
+            if st == 1:
+                self.fail(call_span, f"recursive spec fn call involving '{name}' (spec fns must be non-recursive)")
+            if st == 2:
+                return
+            state[name] = 1
+            for callee, span in self._collect_stmt_calls(decl.body):
+                dfs(callee, span)
+            state[name] = 2
+
+        for function in self.program.functions:
+            if function.is_spec:
+                dfs(function.name, function.span)
 
     def _check_struct_cycles(self):
         state: dict[str, int] = {}
@@ -667,12 +743,18 @@ class TypeChecker:
         self.validate_type(function.return_type, introduce_dims=False)
 
         self.return_type = function.return_type
+        self.in_spec_fn = False
+        self.in_contract = False
         for clause in function.contracts:
             self.check_contract(clause, function)
         self.allow_result = False
 
-        for stmt in function.body:
-            self.check_stmt(stmt)
+        self.in_spec_fn = function.is_spec
+        try:
+            for stmt in function.body:
+                self.check_stmt(stmt)
+        finally:
+            self.in_spec_fn = False
 
         self.return_type = None
         self.pop_scope()
@@ -683,13 +765,19 @@ class TypeChecker:
         kind = clause.kind
         self.check_purity(clause.expr, kind)
         self.allow_result = kind == "ensures"
-        expr_type = self.check_expr(clause.expr)
-        self.allow_result = False
+        self.in_contract = True
+        try:
+            expr_type = self.check_expr(clause.expr)
+        finally:
+            self.allow_result = False
+            self.in_contract = False
         if not _is_scalar(expr_type, "bool"):
             self.fail(clause.expr.span, f"'{kind}' clause must have type bool, got {format_type(expr_type)}")
 
     def check_purity(self, expr: Expr, kind: str):
         if isinstance(expr, CallExpr):
+            decl = self.functions.get(expr.name)
+            is_spec_call = decl is not None and decl.is_spec
             if expr.name not in (
                 "str_len",
                 "str_byte_at",
@@ -697,11 +785,11 @@ class TypeChecker:
                 "path_safe",
                 "cmd_allowed",
                 "arg_count",
-            ):
+            ) and not is_spec_call:
                 self.fail(
                     expr.span,
                     f"impure call '{expr.name}' in '{kind}' contract: only pure expressions, "
-                    "str_len, str_byte_at, str_slice, path_safe, cmd_allowed, and arg_count are permitted in contracts",
+                    "str_len, str_byte_at, str_slice, path_safe, cmd_allowed, arg_count, and spec fns are permitted in contracts",
                 )
             for arg in expr.args:
                 self.check_purity(arg, kind)
@@ -730,6 +818,17 @@ class TypeChecker:
         self.pop_scope()
 
     def check_stmt(self, stmt: Stmt):
+        if self.in_spec_fn:
+            if isinstance(stmt, LetStmt) and stmt.mutable:
+                self.fail(stmt.span, "'let mut' is not permitted in spec fn")
+            elif isinstance(stmt, (AssignStmt, FieldAssignStmt, IndexAssignStmt)):
+                self.fail(stmt.span, "mutation is not permitted in spec fn")
+            elif isinstance(stmt, WhileStmt):
+                self.fail(stmt.span, "'while' loop is not permitted in spec fn")
+            elif isinstance(stmt, MatchStmt):
+                self.fail(stmt.span, "'match' statement is not permitted in spec fn")
+            elif isinstance(stmt, ExprStmt):
+                self.fail(stmt.span, "expression statement is not permitted in spec fn")
         if isinstance(stmt, LetStmt):
             self.check_let(stmt)
         elif isinstance(stmt, AssignStmt):
@@ -892,11 +991,19 @@ class TypeChecker:
             self.fail(stmt.cond.span, f"'while' condition must be bool, got {format_type(cond_type)}")
         for inv in stmt.invariants:
             self.check_purity(inv, "invariant")
-            inv_type = self.check_expr(inv, toolresult="defer")
+            self.in_contract = True
+            try:
+                inv_type = self.check_expr(inv, toolresult="defer")
+            finally:
+                self.in_contract = False
             if not _is_scalar(inv_type, "bool"):
                 self.fail(inv.span, f"'invariant' clause must have type bool, got {format_type(inv_type)}")
         self.check_purity(stmt.decreases, "decreases")
-        dec_type = self.check_expr(stmt.decreases, toolresult="defer")
+        self.in_contract = True
+        try:
+            dec_type = self.check_expr(stmt.decreases, toolresult="defer")
+        finally:
+            self.in_contract = False
         if not _is_scalar(dec_type, "int"):
             self.fail(
                 stmt.decreases.span,
@@ -1095,6 +1202,8 @@ class TypeChecker:
         return StructType(expr.name, expr.span)
 
     def check_index(self, expr: IndexExpr) -> Type:
+        if self.in_spec_fn:
+            self.fail(expr.span, "slice indexing is not permitted in spec fn")
         obj_type = self.check_expr(expr.obj, toolresult="defer")
         if not isinstance(obj_type, SliceType):
             self.fail(expr.span, f"indexing requires Slice<T>, got {format_type(obj_type)}")
@@ -1107,6 +1216,26 @@ class TypeChecker:
         decl = self.functions.get(expr.name)
         if decl is None:
             self.fail(expr.span, f"call to undefined function '{expr.name}'")
+        pure_builtin = expr.name in (
+            "str_len",
+            "str_byte_at",
+            "str_slice",
+            "path_safe",
+            "cmd_allowed",
+            "arg_count",
+        )
+        if decl.is_spec and not (self.in_contract or self.in_spec_fn):
+            self.fail(
+                expr.span,
+                f"cannot call spec fn '{expr.name}' from runtime executable code "
+                "(callable only in requires, ensures, invariant, decreases, and other spec fns)",
+            )
+        if self.in_spec_fn and not decl.is_spec and not pure_builtin:
+            self.fail(
+                expr.span,
+                f"impure or runtime call '{expr.name}' in spec fn body: "
+                "only pure built-ins and other spec fns are permitted",
+            )
         if len(expr.args) != len(decl.params):
             self.fail(
                 expr.span,

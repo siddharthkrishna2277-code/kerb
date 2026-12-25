@@ -13,7 +13,7 @@ from src.parser import ParseError, parse_file
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 _PIPELINE_ERRORS = (LexError, ParseError, TypeCheckError, VerificationError, OSError)
 
@@ -62,11 +62,30 @@ def _check_freeze(ref_program, program) -> None:
     for ref_function in ref_program.functions:
         target = by_name.get(ref_function.name)
         if target is None:
+            kind_lbl = "spec fn" if ref_function.is_spec else "function"
             raise FreezeContractsError(
                 ref_function.name,
                 f"{ref_function.name} missing",
-                f"contract freeze violation: function '{ref_function.name}' from the reference file is missing",
+                f"contract freeze violation: {kind_lbl} '{ref_function.name}' from the reference file is missing",
             )
+        if ref_function.is_spec != target.is_spec:
+            raise FreezeContractsError(
+                ref_function.name,
+                f"spec fn {ref_function.name} modified",
+                f"contract freeze violation: '{ref_function.name}' spec/runtime modifier was modified",
+            )
+        if ref_function.is_spec:
+            if (
+                _normalize(ref_function.params) != _normalize(target.params)
+                or _normalize(ref_function.return_type) != _normalize(target.return_type)
+                or _normalize(ref_function.body) != _normalize(target.body)
+            ):
+                raise FreezeContractsError(
+                    ref_function.name,
+                    f"spec fn {ref_function.name} modified",
+                    f"contract freeze violation: spec fn '{ref_function.name}' signature or body was modified",
+                )
+            continue
         for kind in ("requires", "ensures"):
             ref_clauses = [c for c in ref_function.contracts if c.kind == kind]
             if not ref_clauses:

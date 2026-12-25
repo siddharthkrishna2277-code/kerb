@@ -1,12 +1,12 @@
 # Kerb (`.krb`)
 
-![Status: v2.2.0](https://img.shields.io/badge/Status-v2.2.0-blue)
+![Status: v2.3.0](https://img.shields.io/badge/Status-v2.3.0-blue)
 
-> **Status: v2.2.0 — canonical `.krb` extension, zero-cost proven-bounds elimination, Part B security/soundness hardening & 48-mutation adversarial suite on top of dual-solver self-hosted `kerbc` (`kerbc --version`)**
+> **Status: v2.3.0 — pure ghost-only `spec fn` reference-spec equivalence checking (Z3 + CVC5 + `angr`, frozen by `--freeze-contracts`) on top of dual-solver self-hosted `kerbc` (`kerbc --version`)**
 
 A fast, auditable, formally verified Go-lite programming language built for AI-assisted software development (any project) — with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives. Contracts are proven before codegen, and machine code is confirmed before delivery.
 
-> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3** (and optional **CVC5** via `--dual-solver` consensus) and **`angr`**, eliminates proven runtime bounds checks cleanly (**2.66x** faster than bounds-checked C `-O3` on a 40M-op slice pipeline), delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 false accepts** on a curated adversarial mutation/regression suite (`tests/test_soundness_fuzz.py`), and follows an active [roadmap](ROADMAP.md) toward `spec fn` equivalence proofs (`v2.3`), verified `kerb.toml` packages (`v2.4`), and cross-platform + hardware-gated GPU backends (`v2.5`).
+> **Why Kerb:** Instead of trusting unaudited custom proof checkers, Kerb composes battle-tested **Z3** (and optional **CVC5** via `--dual-solver` consensus) and **`angr`**, proves implementations equivalent to pure erased `spec fn` reference specs (`v2.3`), eliminates proven runtime bounds checks cleanly (**2.84x** faster than bounds-checked C `-O3` on a 40M-op slice pipeline), delivers fast **~3–9 s** verified builds at **~180–260 MB RAM** on modest laptops with **0 false accepts** on a curated adversarial mutation/regression suite (`tests/test_soundness_fuzz.py`), and follows an active [roadmap](ROADMAP.md) toward verified `kerb.toml` packages (`v2.4`) and cross-platform + hardware-gated GPU backends (`v2.5`).
 
 ## Overview
 
@@ -54,19 +54,21 @@ Coding agents: see [SKILL.md](SKILL.md) for contract-writing rules, the
 `--json` schema, `--freeze-contracts`, and how to fix counter-examples
 without weakening contracts.
 
-## Verified metrics (v2.2.0)
+## Verified metrics (v2.3.0)
 
-- **339 tests passing** (`pytest tests/`), including `tests/test_soundness_fuzz.py`
-  (**0 / 48** false accepts across 41 Stage 3 mutations in single + `--dual-solver`
-  modes, 3 `--freeze-contracts` mutations, and 4 Stage 6 ELF mutations incl. unchecked inline OOB slice access),
+- **354 tests passing** (`python -m pytest tests/`), including `tests/test_soundness_fuzz.py`
+  (**0 / 53** false accepts across 44 Stage 3 mutations in single + `--dual-solver`
+  modes, 4 `--freeze-contracts` mutations incl. `spec fn` body edit, and 5 Stage 6 ELF mutations
+  incl. unchecked inline OOB slice access and `spec fn` contract violation),
+  `tests/test_spec_fn.py` (14 tests across Python & native),
   `tests/test_hardening_v22.py` (9 regression tests covering every Part B audit finding),
   `tests/test_self_host.py`, and ASan+UBSan C kernel tests.
 - **Fixed-point self-hosting (`stage1` vs `stage2` C99 `sha256sum` match):**
-  `f00a9bdaa54690d9e795ca23d46cf99e25772e54f651765e18ad30a6f4428ccc` (`6:14.24` wall, `1,139,928 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `6:08.72` wall, `999,376 KiB` peak RSS).
-- **`compiler/*.krb`: 7,743 LOC** (`lexer.krb` 546, `parser.krb` 1263, `typecheck.krb` 1830, `verifier.krb` 2344, `codegen_c.krb` 1079, `kerbc_main.krb` 681).
+  `528b7188657694d9260cf4ce325a23b21b1a4020ebffa89ce4c838bcf427b777` (`6:27.52` wall, `1,216,064 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `6:14.62` wall, `843,276 KiB` peak RSS).
+- **`compiler/*.krb`: 8,331 LOC** (`lexer.krb` 547, `parser.krb` 1281, `typecheck.krb` 2029, `verifier.krb` 2548, `codegen_c.krb` 1087, `kerbc_main.krb` 839).
 - **`runtime/kerb_kernels.c`: 1,043 LOC** (plus `runtime/kerb_kernels.h` branch-free `static inline` unchecked slice accessors and `kerb_slice_clone_*`).
-- **`./build/kerbc-stage2 build --dual-solver benchmarks/slice_pipeline.krb`:
-  3.57 s wall, 222,720 KiB (≈218 MB) peak RSS** — well under the 2.0 GB budget.
+- **`./build/kerbc-stage2 build --dual-solver examples/spec_equivalence.krb`:
+  3.17 s wall, 193,568 KiB (≈189 MB) peak RSS** (`clamp=100 abs_diff=35 budget=180 offset=461`) — well under the 2.0 GB budget.
 - **`build/kerbc-stage2` and output binaries link only `libc`/`libm`/`libgomp.so.1`** (plus vdso/ld) — zero
   Python, `libz3`, or `angr` linked at runtime.
 
@@ -102,7 +104,7 @@ Verified identical output across all 4 variants: `checksum=167733 final_sum=8129
 | Document | Contents |
 | :--- | :--- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design: 6-stage pipeline, self-hosted `compiler/*.krb`, dual-plane runtime, repository layout, and trusted computing base |
-| [SPEC.md](SPEC.md) | v2.2 language specification: grammar, imports, stdlib, compiler primitives, structs, slices, 2D/3D/4D tensors, and contracts |
+| [SPEC.md](SPEC.md) | v2.3 language specification: grammar, `spec fn`, imports, stdlib, compiler primitives, structs, slices, 2D/3D/4D tensors, and contracts |
 | [ROADMAP.md](ROADMAP.md) | Phased implementation plan (Phase 0–6 & v1.1–v2.5) with deliverables and hard gates |
 | [SKILL.md](SKILL.md) | Coding-agent guide: contracts, `--json`, `--freeze-contracts`, counter-example fixes |
 

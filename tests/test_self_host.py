@@ -94,7 +94,7 @@ def test_stage2_runtime_dependencies_and_version(tmp_path):
         timeout=30,
     )
     assert ver.returncode == 0, ver.stderr
-    assert ver.stdout.strip() == "kerbc 2.2.0"
+    assert ver.stdout.strip() == "kerbc 2.3.0"
 
     ldd = subprocess.run(["ldd", str(stage2)], capture_output=True, text=True, timeout=30)
     assert ldd.returncode == 0, ldd.stderr
@@ -120,6 +120,7 @@ def test_stage2_runtime_dependencies_and_version(tmp_path):
         "cli_tool.krb",
         "multi_head_attention.krb",
         "mini_lexer.krb",
+        "spec_equivalence.krb",
     ],
 )
 def test_stage2_check_valid_examples(tmp_path, example):

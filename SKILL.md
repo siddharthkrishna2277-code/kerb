@@ -43,7 +43,7 @@ kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
 kerbc run <file.krb>                             # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.krb> <file.krb>
 kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
-kerbc --version                                  # kerbc 2.2.0
+kerbc --version                                  # kerbc 2.3.0
 ```
 
 Stage 3 (`z3`), Stage 5 (`cc`, tested with GCC 13.3.0; `clang` untested), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) run by default. Tool environment overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are disabled unless `--allow-tool-overrides` is passed. `--dual-solver` and `--freeze-contracts` (which locks both `struct` definitions and `fn` contracts) are opt-in on `check`, `build`, and `run`. Note: `f32` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are forbidden inside contracts, `weights_slice_f32*` require `offset % 4 == 0`, and OOM/arena exhaustion for slices and strings aborts fail-closed.
@@ -58,8 +58,16 @@ Exit code is `1` on any failure. With `--json` the single stdout object has
 - `requires` = caller obligations; `ensures` may use `result`. Contracts are
   pure: arithmetic, comparisons, field access (`.rows`/`.cols`/`.dim0`–`.dim3`/
   `.size`/`.len` and struct fields `s.field`), `str_len`, `str_byte_at`,
-  `str_slice`, `path_safe`, `cmd_allowed`, `arg_count` — no I/O calls or `s[i]`
-  indexing.
+  `str_slice`, `path_safe`, `cmd_allowed`, `arg_count`, and user-defined
+  `spec fn` calls — no I/O calls or `s[i]` indexing.
+- **Reference specs (`spec fn`, v2.3):** define short, pure, non-recursive,
+  ghost-only specs with `spec fn ref_spec(x int) int { ... }` (only immutable
+  `let`, `if`/`else`, `return`, pure built-ins, and other `spec fn`s — no I/O,
+  no `let mut`, no `while`, no recursion, and never callable from runtime code).
+  Prove optimized implementations equivalent with `ensures result == ref_spec(x)`.
+  `spec fn`s are unfolded symbolically in Stage 3 (`z3` + `cvc5`), completely
+  erased in Stage 4 (zero runtime overhead), evaluated symbolically in Stage 6
+  (`angr`), and locked by `--freeze-contracts`.
 - Prove call sites by carrying the callee's `requires` in your own
   `requires`, or by guarding with `if path_safe(root, target) { ... }` /
   `if cmd_allowed(prefix, cmd) { ... }`. Unguarded sandboxed calls fail at
@@ -177,9 +185,9 @@ by `--freeze-contracts` in review/CI:
 kerbc check --freeze-contracts <approved-ref.krb> <file.krb>
 ```
 
-This aborts (exit 1, before codegen) if any reference function's
-`requires`/`ensures` were removed, weakened, or modified (normalized AST
-comparison).
+This aborts (exit 1, before verification/codegen) if any reference `struct`,
+`spec fn` (signature or normalized body), or function `requires`/`ensures` was
+removed, weakened, or modified (normalized AST comparison).
 
 ## Sandbox predicates
 

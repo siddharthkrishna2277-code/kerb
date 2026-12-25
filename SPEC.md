@@ -1,10 +1,10 @@
-# Kerb (`.krb`) — v2.2 Language Specification
+# Kerb (`.krb`) — v2.3 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.2** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.3** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
-Kerb is self-hosted in `compiler/*.krb` (`lexer.krb`, `parser.krb`, `typecheck.krb`, `verifier.krb`, `codegen_c.krb`, `kerbc_main.krb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.krb` sources → Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations to native `z3` (and independently to `cvc5` when `--dual-solver` is enabled, proving all contracts before any C exists) → Stage 4 streams deterministic C99 with zero-cost proven-unchecked slice accessors → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF (including machine-level slice bounds checking). No binary survives a failed gate at any stage.
+Kerb is self-hosted in `compiler/*.krb` (`lexer.krb`, `parser.krb`, `typecheck.krb`, `verifier.krb`, `codegen_c.krb`, `kerbc_main.krb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.krb` sources (including pure, non-recursive, ghost-only `spec fn` declarations) → Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations to native `z3` (and independently to `cvc5` when `--dual-solver` is enabled, unfolding `spec fn` calls symbolically and proving all contracts before any C exists) → Stage 4 erases `spec fn`s completely and streams deterministic C99 with zero-cost proven-unchecked slice accessors → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF (evaluating `spec fn` bodies symbolically and verifying machine-level slice bounds checking). No binary survives a failed gate at any stage.
 
 ---
 
@@ -13,13 +13,13 @@ Kerb is self-hosted in `compiler/*.krb` (`lexer.krb`, `parser.krb`, `typecheck.k
 ### 2.1 File Format & Comments
 
 * **Extension:** `.krb` (UTF-8 encoded; `.kerb` is accepted as a backward-compatible legacy alias on the CLI).
-* **Line Comments:** `// ...` until newline. (No block comments in v1.0 to keep lexing unambiguous.)
+* **Line Comments:** `// ...` until newline. (No block comments to keep lexing unambiguous.)
 * **Statement Termination:** Newline-delimited (Go-style). Semicolons are not required. Newlines are ignored inside `(...)` and `[...]` (e.g., multi-line parameter lists and tensor dimension lists) and between `requires`/`ensures` clauses and the following block, matching multi-line signatures such as `examples/linear_layer.krb`.
 
 ### 2.2 Reserved Keywords
 
 ```text
-fn       struct   import   let      mut      if       else     while
+fn       spec     struct   import   let      mut      if       else     while
 invariant decreases return requires ensures  result
 true     false    match    ok       err
 int      f32      bool     str
@@ -50,7 +50,7 @@ Tensor   Weights  ToolResult Slice
 ## 3. Formal Grammar (EBNF)
 
 ```ebnf
-Program        ::= { ImportDecl } { StructDecl | FunctionDecl }
+Program        ::= { ImportDecl } { StructDecl | FunctionDecl | SpecFuncDecl }
 
 ImportDecl     ::= "import" StringLit
 StructDecl     ::= "struct" Ident "{" { FieldDecl } "}"
@@ -59,6 +59,8 @@ FieldDecl      ::= Ident Type
 FunctionDecl   ::= "fn" Ident "(" [ ParamList ] ")" Type
                    { ContractClause }
                    Block
+
+SpecFuncDecl   ::= "spec" "fn" Ident "(" [ ParamList ] ")" Type Block
 
 ParamList      ::= Param { "," Param }
 Param          ::= Ident Type
@@ -75,7 +77,7 @@ Type           ::= "int"
                  | "ToolResult" "<" Type ">"
                  | Ident
 
-SliceElem      ::= "int" | "f32" | "bool"
+SliceElem      ::= "int" | "f32" | "bool" | "str"
 DType          ::= "f32" | "i8" | "q4"
 DimList        ::= DimExpr { "," DimExpr }
 DimExpr        ::= Ident | IntLit
@@ -123,7 +125,7 @@ IndexExpr      ::= Expr "[" Expr "]"
 
 ## 4. Static Type System & Mutability
 
-Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
+Kerb v2.3 has **no implicit type conversions** and **no `null` / `nil`**.
 
 **Mutability rules (Stage 2):**
 
@@ -187,7 +189,19 @@ Kerb v1.2 has **no implicit type conversions** and **no `null` / `nil`**.
 * A function may have zero or more `requires` clauses (logically conjoined with `&&`).
 * A function may have zero or more `ensures` clauses (logically conjoined with `&&`).
 * Inside `ensures`, the reserved identifier `result` refers to the function's return value.
-* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `str_byte_at`, `str_slice`, `path_safe`, `cmd_allowed`, `arg_count`, `.rows`, `.cols`, `.dim0`–`.dim3`, `.size`, `.len`, and struct field access `s.field`) are permitted inside `requires`, `ensures`, `invariant`, and `decreases`. Slice indexing `s[i]` is not permitted inside contract clauses.
+* **Purity Rule:** Only pure expressions (arithmetic, comparisons, boolean logic, `str_len`, `str_byte_at`, `str_slice`, `path_safe`, `cmd_allowed`, `arg_count`, user-defined `spec fn` calls, `.rows`, `.cols`, `.dim0`–`.dim3`, `.size`, `.len`, and struct field access `s.field`) are permitted inside `requires`, `ensures`, `invariant`, and `decreases`. Slice indexing `s[i]` is not permitted inside contract clauses.
+
+### 5.1.1 Pure Reference Specifications (`spec fn`)
+
+`spec fn name(params...) ReturnType { body }` declares a **strictly pure, non-recursive, ghost-only** reference specification function (no `requires`/`ensures` clauses on `spec fn` itself; only `spec fn` cannot be named `main`):
+
+* **Body purity (Stage 2):** Only immutable `let` bindings, `if`/`else` (`else if`) branching, `return` statements, literals, field accesses, struct literals, and calls to pure built-ins (`str_len`, `str_byte_at`, `str_slice`, `path_safe`, `cmd_allowed`, `arg_count`) or other `spec fn`s are allowed. I/O calls, runtime-only function calls, `let mut`, assignments, `while` loops, `match`, bare expression statements, and slice indexing `s[i]` are rejected at Stage 2. Every path must return a value.
+* **No recursion (Stage 2):** Direct and mutual recursion among `spec fn`s is rejected at Stage 2 via DFS cycle detection so symbolic unfolding always terminates.
+* **Ghost-only visibility (Stage 2):** `spec fn`s may only be called inside `requires`, `ensures`, `invariant`, `decreases`, and other `spec fn` bodies. Calling a `spec fn` from executable runtime code is a Stage 2 error.
+* **Symbolic unfolding (Stage 3, `z3` + `cvc5`):** `spec fn`s are not verified standalone (since they carry no `requires`); instead, each call site unfolds/inlines the `spec fn` body into exact portable SMT-LIB2 `(set-logic ALL)` `ite` expressions under the caller's path conditions and `requires`, enforcing `int64_t` overflow and division-by-zero safety along taken branches.
+* **Complete ghost erasure (Stage 4):** Stage 4 emits zero C99 declarations, signatures, or bodies for `spec fn`s — zero runtime overhead.
+* **Symbolic binary confirmation (Stage 6, `angr`):** `eval_binary_expr` evaluates `spec fn` calls inside `requires`/`ensures` directly on symbolic `angr` values (inlining the pure AST body with `claripy.If`), confirming the compiled x86-64 ELF machine code satisfies `ensures result == ref_spec(...)`. The Stage 6 handshake counts only non-spec runtime functions.
+* **Freeze protection:** `--freeze-contracts <ref.krb>` locks every `spec fn` signature and normalized body alongside `struct` definitions and `fn` contracts so agents cannot cheat equivalence proofs by editing the specification.
 
 ### 5.2 Modular Verification Obligations
 
@@ -229,16 +243,18 @@ on successful build, else `null`), and `error` (human-readable message or
 `null`). Exit codes are unchanged (`0` verified, `1` any failure).
 
 Both commands also accept `--freeze-contracts <ref.krb>`: the reference
-file and the target file are parsed, and every function's `requires` and
+file and the target file are parsed, and every `struct`, every `spec fn`
+(signature and normalized body), and every function's `requires` and
 `ensures` clauses are compared by normalized AST equality (spans ignored).
-If any reference function is missing or had a contract clause removed,
-weakened, or modified, the command aborts with exit code `1` **before**
-typechecking, verification, code generation, or build (Stage 1 in `--json`
-output). `--freeze-contracts` composes with `--json`.
+If any reference `struct`, `spec fn`, or function is missing or had a
+specification body or contract clause removed, weakened, or modified, the
+command aborts with exit code `1` **before** verification, code generation,
+or build (Stage 1 in `--json` output). `--freeze-contracts` composes with
+`--json` and `--dual-solver`.
 
 ---
 
-## 6. Standard Built-in Primitives (v1.5)
+## 6. Standard Built-in Primitives
 
 All built-in primitives are implemented in `runtime/kerb_kernels.c`, carry built-in Z3 contracts enforced automatically at every call site in Stage 3, and are called directly from the generated C99 (Kerb code and kernels are both C — no glue layer). In Stage 6, `angr` hooks each kernel call as its contract instead of executing the kernel body.
 

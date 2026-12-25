@@ -265,6 +265,37 @@ STAGE3_MUTATIONS: list[tuple[str, str]] = [
         "spec_oob_str_byte_at",
         "fn f(s str) int requires str_len(s) == 1 ensures str_byte_at(s, 999) >= 0 { return 0 }\nfn main() int { return 0 }\n",
     ),
+    # --- 42..44: spec fn reference-spec equivalence violations ---
+    (
+        "spec_fn_off_by_one",
+        "spec fn inc_spec(x int) int { return x + 1 }\n"
+        "fn f(x int) int requires x >= 0 && x <= 100 ensures result == inc_spec(x) { return x + 2 }\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "spec_fn_wrong_branch",
+        "spec fn clamp_s(x int, lo int, hi int) int {\n"
+        "    if x < lo { return lo }\n"
+        "    if x > hi { return hi }\n"
+        "    return x\n"
+        "}\n"
+        "fn f(x int, lo int, hi int) int requires lo <= hi ensures result == clamp_s(x, lo, hi) {\n"
+        "    if x < lo { return lo }\n"
+        "    if x > hi { return lo }\n"
+        "    return x\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
+    (
+        "spec_fn_nested_wrong_diff",
+        "spec fn abs_d(a int, b int) int { if a >= b { return a - b }\n return b - a }\n"
+        "spec fn dist_plus1(a int, b int) int { return abs_d(a, b) + 1 }\n"
+        "fn f(a int, b int) int\n"
+        "    requires a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000\n"
+        "    ensures result == dist_plus1(a, b)\n"
+        "{ return a - b + 1 }\n"
+        "fn main() int { return 0 }\n",
+    ),
 ]
 
 
@@ -345,9 +376,10 @@ def test_freeze_contracts_mutation_suite_zero_false_accepts(tmp_path):
     compiler = _compiler_cmd()
     ref = tmp_path / "ref.krb"
     ref.write_text(
+        "spec fn ref_add(x int, y int) int { return x + y }\n"
         "fn guard_add(x int, y int) int\n"
         "    requires x >= 0 && x <= 100 && y >= 0 && y <= 100\n"
-        "    ensures result == x + y\n"
+        "    ensures result == ref_add(x, y)\n"
         "{ return x + y }\n"
         "fn main() int { return guard_add(1, 2) }\n",
         encoding="utf-8",
@@ -355,19 +387,32 @@ def test_freeze_contracts_mutation_suite_zero_false_accepts(tmp_path):
 
     mutations = {
         "removed_requires": (
+            "spec fn ref_add(x int, y int) int { return x + y }\n"
             "fn guard_add(x int, y int) int\n"
-            "    ensures result == x + y\n"
+            "    ensures result == ref_add(x, y)\n"
             "{ return 0 }\n"
             "fn main() int { return 0 }\n"
         ),
         "weakened_ensures": (
+            "spec fn ref_add(x int, y int) int { return x + y }\n"
             "fn guard_add(x int, y int) int\n"
             "    requires x >= 0 && x <= 100 && y >= 0 && y <= 100\n"
             "    ensures result >= x\n"
             "{ return x + y }\n"
             "fn main() int { return 0 }\n"
         ),
-        "dropped_function": "fn main() int { return 0 }\n",
+        "dropped_function": (
+            "spec fn ref_add(x int, y int) int { return x + y }\n"
+            "fn main() int { return 0 }\n"
+        ),
+        "edited_spec_fn_body": (
+            "spec fn ref_add(x int, y int) int { return x + y + 1 }\n"
+            "fn guard_add(x int, y int) int\n"
+            "    requires x >= 0 && x <= 100 && y >= 0 && y <= 100\n"
+            "    ensures result == ref_add(x, y)\n"
+            "{ return x + y + 1 }\n"
+            "fn main() int { return guard_add(1, 2) }\n"
+        ),
     }
 
     for mut_name, body in mutations.items():
@@ -504,6 +549,30 @@ def test_stage6_elf_mutation_suite_rejects_and_deletes(tmp_path):
         confirm_binary(oob_elf, spec_oob)
     assert "out of bounds" in str(exc_oob.value)
     assert not oob_elf.exists()
+
+    # 5. Hand-crafted ELF violating a spec fn ensures contract -> Stage 6 catches and deletes
+    spec_eq = parse(
+        "spec fn abs_s(x int) int { if x < 0 { return -x }\n return x }\n"
+        "fn fast_abs(x int) int\n"
+        "    requires x > -1000 && x < 1000\n"
+        "    ensures result == abs_s(x)\n"
+        "{ if x < 0 { return -x }\n return x }\n"
+        "fn main() int { return 0 }\n",
+        filename="mut_s6_spec_fn.krb",
+    )
+    typecheck(spec_eq)
+    bad_spec_c = tmp_path / "mut_s6_spec_fn.c"
+    bad_spec_c.write_text(
+        "#include <stdint.h>\n"
+        "int64_t fast_abs(int64_t x) { return x < 0 ? -x + 1 : x; }\n"
+        "int main(void) { return (int)fast_abs(0); }\n",
+        encoding="utf-8",
+    )
+    bad_spec_elf = tmp_path / "mut_s6_spec_fn_elf"
+    compile_c(bad_spec_c, bad_spec_elf)
+    with pytest.raises(BinaryVerificationError):
+        confirm_binary(bad_spec_elf, spec_eq)
+    assert not bad_spec_elf.exists()
 
 
 def test_python_dual_solver_disagreement_and_missing_cvc5(tmp_path, monkeypatch):

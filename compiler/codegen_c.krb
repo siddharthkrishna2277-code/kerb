@@ -1029,15 +1029,20 @@ fn emit_fn_signatures_and_bodies(c Compiler, cg CGState, out_path str, bodies_pa
     }
     let mut fc2 = c.meta[9]
     let mut fsteps = 0
+    let mut emitted_any = false
     while fc2 >= 0 && fsteps < 512
         invariant fsteps >= 0 && fsteps <= 512
         decreases 512 - fsteps
     {
-        cg_append_line(out_path, safe_cat(cg_signature(c, cg, ls_val(c, fc2)), ";"))
+        let fnd = ls_val(c, fc2)
+        if !fn_is_spec(c, fnd) {
+            cg_append_line(out_path, safe_cat(cg_signature(c, cg, fnd), ";"))
+            emitted_any = true
+        }
         fc2 = ls_next(c, fc2)
         fsteps = fsteps + 1
     }
-    if c.meta[9] >= 0 { cg_append(out_path, "\n") }
+    if emitted_any { cg_append(out_path, "\n") }
     if str_len(bodies_path) > 0 {
         let br = fs_read(bodies_path)
         match br {
@@ -1063,7 +1068,10 @@ fn generate_c_to_file(c Compiler, out_path str) int {
         invariant usteps >= 0 && usteps <= 512
         decreases 512 - usteps
     {
-        cg_gen_function(c, cg, ls_val(c, uc))
+        let fnd = ls_val(c, uc)
+        if !fn_is_spec(c, fnd) {
+            cg_gen_function(c, cg, fnd)
+        }
         uc = ls_next(c, uc)
         usteps = usteps + 1
     }

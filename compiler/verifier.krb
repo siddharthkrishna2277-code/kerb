@@ -1203,6 +1203,200 @@ fn eval_call_builtin(c Compiler, v VState, e int, fname str, args Slice<int>, ar
     return -1
 }
 
+fn pure_ite_str(cond str, tv str, ev str) str {
+    if tv == ev { return tv }
+    return safe_cat4("(ite ", cond, " ", safe_cat4(tv, " ", ev, ")"))
+}
+
+fn pure_ite_sym_sub(v VState, cond str, ts int, es int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    return pure_ite_sym(v, cond, ts, es, depth)
+}
+
+fn pure_ite_sym(v VState, cond str, ts int, es int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    if ts == es { return ts }
+    let sk = sym_kind(v, ts)
+    if sk == 1 || sk == 2 || sk == 3 || sk == 5 {
+        return new_sym(v, sk, 0, -1, -1, pure_ite_str(cond, sym_s1(v, ts), sym_s1(v, es)), "")
+    }
+    if sk == 4 {
+        let lv = pure_ite_str(cond, sym_s1(v, ts), sym_s1(v, es))
+        let iv = pure_ite_str(cond, sym_s2(v, ts), sym_s2(v, es))
+        return new_sym(v, 4, 0, -1, -1, lv, iv)
+    }
+    if sk == 6 {
+        let rank = sym_a(v, ts)
+        let ti = new_td_slot(v)
+        let t_td = sym_b(v, ts)
+        let e_td = sym_b(v, es)
+        let mut i = 0
+        while i < rank && i < 4
+            invariant i >= 0 && i <= 4
+            decreases 4 - i
+        {
+            td_set(v, ti, i, pure_ite_str(cond, td_get(v, t_td, i), td_get(v, e_td, i)))
+            i = i + 1
+        }
+        return new_sym(v, 6, rank, ti, -1, "", "")
+    }
+    if sk == 7 {
+        let elem_ty = sym_a(v, ts)
+        let lv = pure_ite_str(cond, sym_s1(v, ts), sym_s1(v, es))
+        let av = pure_ite_str(cond, sym_s2(v, ts), sym_s2(v, es))
+        let ti = new_td_slot(v)
+        if elem_ty == 4 {
+            td_set(v, ti, 0, pure_ite_str(cond, td_get(v, sym_b(v, ts), 0), td_get(v, sym_b(v, es), 0)))
+        }
+        return new_sym(v, 7, elem_ty, ti, -1, lv, av)
+    }
+    if sk == 8 && depth < 16 {
+        let mut head = -1
+        let mut tail = -1
+        let mut tc = sym_b(v, ts)
+        let mut ec = sym_b(v, es)
+        let mut steps = 0
+        while tc >= 0 && ec >= 0 && tc < 2048 && ec < 2048 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fn_name = vget_str(v, 8500 + tc)
+            let merged = pure_ite_sym_sub(v, cond, vget_int(v, 16500 + tc * 2), vget_int(v, 16500 + ec * 2), depth + 1)
+            let nc = fcell_push(v, fn_name, merged, -1)
+            if head < 0 { head = nc } else {
+                if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+            }
+            tail = nc
+            tc = vget_int(v, 16500 + tc * 2 + 1)
+            ec = vget_int(v, 16500 + ec * 2 + 1)
+            steps = steps + 1
+        }
+        return new_sym(v, 8, sym_a(v, ts), head, -1, "", "")
+    }
+    if sk == 9 && depth < 16 {
+        let okm = pure_ite_sym_sub(v, cond, sym_a(v, ts), sym_a(v, es), depth + 1)
+        let erm = pure_ite_sym_sub(v, cond, sym_b(v, ts), sym_b(v, es), depth + 1)
+        return new_sym(v, 9, okm, erm, -1, "", "")
+    }
+    return ts
+}
+
+fn eval_spec_seq_sub(c Compiler, v VState, cell int, ccells Slice<int>, cbinds Slice<int>, ctop int, expr_depth int, depth int) int
+    requires ccells.len >= 32 && cbinds.len >= 32 && ctop >= 0 && ctop <= 32 && expr_depth >= 0 && expr_depth < 128 && depth >= 0 && depth <= 64
+{
+    return eval_spec_seq(c, v, cell, ccells, cbinds, ctop, expr_depth, depth)
+}
+
+fn eval_spec_seq(c Compiler, v VState, cell int, ccells Slice<int>, cbinds Slice<int>, ctop int, expr_depth int, depth int) int
+    requires ccells.len >= 32 && cbinds.len >= 32 && ctop >= 0 && ctop <= 32 && expr_depth >= 0 && expr_depth < 128 && depth >= 0 && depth <= 64
+{
+    if depth >= 64 {
+        v_cap_fail(v, "spec fn unfolding depth exceeded")
+        return 0
+    }
+    if cell < 0 {
+        if ctop <= 0 { return 0 }
+        let ncell = ccells[ctop - 1]
+        let nbind = cbinds[ctop - 1]
+        vset_int(v, 2, nbind)
+        return eval_spec_seq_sub(c, v, ncell, ccells, cbinds, ctop - 1, expr_depth, depth + 1)
+    }
+    let st = ls_val(c, cell)
+    let rest = ls_next(c, cell)
+    let k = node_kind(c, st)
+    if k == 120 {
+        let vs = eval_expr_sub(c, v, node_b(c, st), expr_depth + 1)
+        venv_put(v, node_s(c, st), vs)
+        return eval_spec_seq_sub(c, v, rest, ccells, cbinds, ctop, expr_depth, depth + 1)
+    }
+    if k == 124 {
+        return eval_expr_sub(c, v, node_a(c, st), expr_depth + 1)
+    }
+    if k == 126 {
+        let cs = eval_expr_sub(c, v, node_a(c, st), expr_depth + 1)
+        let cv = sym_s1(v, cs)
+        let saved_b = vget_int(v, 2)
+        let mut mc = ccells
+        let mut mb = cbinds
+        let mut ntop = ctop
+        if rest >= 0 && ctop < 32 {
+            mc[ctop] = rest
+            mb[ctop] = saved_b
+            ntop = ctop + 1
+        } else if rest >= 0 {
+            v_cap_fail(v, "spec fn continuation depth exceeded")
+            return 0
+        }
+        let chk = vget_int(v, 7) != 0
+        if chk {
+            emit_body(v, "(push 1)")
+            emit_body(v, safe_cat3("(assert ", cv, ")"))
+            push_gf(v)
+        }
+        let tval = eval_spec_seq_sub(c, v, node_b(c, st), mc, mb, ntop, expr_depth, depth + 1)
+        if chk {
+            emit_body(v, "(pop 1)")
+            pop_gf_imply(v, cv, false)
+        }
+        vset_int(v, 2, saved_b)
+        if chk {
+            emit_body(v, "(push 1)")
+            emit_body(v, safe_cat3("(assert (not ", cv, "))"))
+            push_gf(v)
+        }
+        let mut eval_s = 0
+        if node_d(c, st) >= 0 {
+            let ec = list_cons(c, node_d(c, st), -1)
+            eval_s = eval_spec_seq_sub(c, v, ec, mc, mb, ntop, expr_depth, depth + 1)
+        } else {
+            if node_c(c, st) >= 0 {
+                eval_s = eval_spec_seq_sub(c, v, node_c(c, st), mc, mb, ntop, expr_depth, depth + 1)
+            } else {
+                eval_s = eval_spec_seq_sub(c, v, rest, ccells, cbinds, ctop, expr_depth, depth + 1)
+            }
+        }
+        if chk {
+            emit_body(v, "(pop 1)")
+            pop_gf_imply(v, safe_cat3("(not ", cv, ")"), false)
+        }
+        vset_int(v, 2, saved_b)
+        return pure_ite_sym(v, cv, tval, eval_s, 0)
+    }
+    return eval_spec_seq_sub(c, v, rest, ccells, cbinds, ctop, expr_depth, depth + 1)
+}
+
+fn eval_spec_fn(c Compiler, v VState, fnd int, arg_syms Slice<int>, argc int, depth int) int
+    requires arg_syms.len >= 64 && depth >= 0 && depth < 128
+{
+    let saved_b = vget_int(v, 2)
+    let saved_d = vget_int(v, 3)
+    let saved_res = vget_int(v, 9)
+    let saved_inc = vget_int(v, 17)
+    vset_int(v, 9, -1)
+    vset_int(v, 17, 1)
+    venv_push(v)
+    let mut pc = node_a(c, fnd)
+    let mut idx = 0
+    while pc >= 0 && idx < argc && idx < 64
+        invariant idx >= 0 && idx <= 64
+        decreases 64 - idx
+    {
+        venv_put(v, node_s(c, ls_val(c, pc)), arg_syms[idx])
+        pc = ls_next(c, pc)
+        idx = idx + 1
+    }
+    let cc = slice_zeros_int(32)
+    let cb = slice_zeros_int(32)
+    let out = eval_spec_seq(c, v, node_d(c, fnd), cc, cb, 0, depth, 0)
+    vset_int(v, 2, saved_b)
+    vset_int(v, 3, saved_d)
+    vset_int(v, 9, saved_res)
+    vset_int(v, 17, saved_inc)
+    return out
+}
+
 fn eval_call(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
 {
@@ -1230,6 +1424,13 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
     let fi = find_fn_idx(c, fname)
     if fi < 0 { return 0 }
     let fnd = fn_ast(c, fi)
+    if fn_is_spec(c, fnd) {
+        if depth + 1 >= 128 {
+            v_cap_fail(v, "spec fn call depth exceeded")
+            return 0
+        }
+        return eval_spec_fn(c, v, fnd, margs, argc, depth + 1)
+    }
     let req_c = translate_contract_conj(c, v, fnd, "requires", margs, argc, -1)
     if str_len(req_c) > 0 && vget_int(v, 7) != 0 {
         queue_obligation(v, req_c, node_file(c, e), node_line(c, e), contract_desc(c, fnd, "requires"))
@@ -2333,7 +2534,10 @@ fn verify_program(c Compiler) int {
         invariant steps >= 0 && steps <= 512 && c.meta.len > 9
         decreases 512 - steps
     {
-        verify_function_z3(c, ls_val(c, cell))
+        let fnd = ls_val(c, cell)
+        if !fn_is_spec(c, fnd) {
+            verify_function_z3(c, fnd)
+        }
         cell = ls_next(c, cell)
         steps = steps + 1
     }

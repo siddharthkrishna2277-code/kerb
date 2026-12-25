@@ -263,6 +263,7 @@ class FunctionDecl:
     contracts: tuple[ContractClause, ...]
     body: tuple[Stmt, ...]
     span: Span
+    is_spec: bool = False
 
 
 @dataclass(frozen=True)

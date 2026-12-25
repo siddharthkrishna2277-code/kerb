@@ -64,7 +64,7 @@ fn set_type_slot(c Compiler, ty int, kind int, a int, b int, name str) int
 
 fn init_types(c Compiler) int {
     let mut st = c
-    if st.meta.len <= 26 { return 0 }
+    if st.meta.len <= 30 { return 0 }
     st.meta[4] = 13
     st.meta[20] = 0
     st.meta[21] = 0
@@ -73,6 +73,8 @@ fn init_types(c Compiler) int {
     st.meta[24] = 0
     st.meta[25] = 0
     st.meta[26] = 0
+    st.meta[29] = 0
+    st.meta[30] = 0
     set_type_slot(c, 0, 0, 0, -1, "<invalid>")
     set_type_slot(c, 1, 1, 0, -1, "int")
     set_type_slot(c, 2, 2, 0, -1, "f32")
@@ -512,7 +514,7 @@ fn add_bc(c Compiler, fn_nd int, kind str, expr_src str) int {
     let t0 = c.meta[0]
     tokenize_src(c, expr_src, "<builtin>")
     let t1 = c.meta[0]
-    if has_err(c) || t0 < 0 || t1 <= t0 || t1 > 65536 { return 0 }
+    if has_err(c) || t0 < 0 || t1 <= t0 || t1 > 131072 { return 0 }
     let nx = parse_expr_mode(c, t0, t1, true)
     if has_err(c) || nx <= t0 { return 0 }
     let cl = new_node(c, 114, last_node(c), 0, 0, 0, kind, "", "<builtin>", 1)
@@ -814,8 +816,18 @@ fn resolve_type_rec(c Compiler, ty_nd int, intro_dims bool, param_names_before i
 
 // Purity & exhaustive returns
 
+fn fn_is_spec(c Compiler, fnd int) bool {
+    return node_s2(c, fnd) == "spec"
+}
+
 fn is_pure_builtin(name str) bool {
     return name == "str_len" || name == "str_byte_at" || name == "str_slice" || name == "path_safe" || name == "cmd_allowed" || name == "arg_count"
+}
+
+fn is_spec_fn_name(c Compiler, name str) bool {
+    let fi = find_fn_idx(c, name)
+    if fi < 0 { return false }
+    return fn_is_spec(c, fn_ast(c, fi))
 }
 
 fn check_purity_sub(c Compiler, expr int, kind str, depth int) int
@@ -835,8 +847,8 @@ fn check_purity_rec(c Compiler, expr int, kind str, depth int) int
     let k = node_kind(c, expr)
     if k == 139 {
         let cname = node_s(c, expr)
-        if !is_pure_builtin(cname) {
-            tc_fail_node(c, expr, safe_cat4("impure call '", cname, "' in '", safe_cat(kind, "' contract: only pure expressions, str_len, str_byte_at, str_slice, path_safe, cmd_allowed, and arg_count are permitted in contracts")))
+        if !is_pure_builtin(cname) && !is_spec_fn_name(c, cname) {
+            tc_fail_node(c, expr, safe_cat4("impure call '", cname, "' in '", safe_cat(kind, "' contract: only pure expressions, str_len, str_byte_at, str_slice, path_safe, cmd_allowed, arg_count, and spec fns are permitted in contracts")))
             return 0
         }
         let mut cell = node_a(c, expr)
@@ -1065,6 +1077,10 @@ fn tc_field(c Compiler, expr int, depth int) int
 fn tc_index(c Compiler, expr int, depth int) int
     requires depth >= 0 && depth < 128
 {
+    if c.meta.len > 29 && c.meta[29] != 0 {
+        tc_fail_node(c, expr, "slice indexing is not permitted in spec fn")
+        return 0
+    }
     let ot = check_expr(c, node_a(c, expr), 2, depth + 1)
     if has_err(c) { return 0 }
     if ty_kind(c, ot) != 6 {
@@ -1174,6 +1190,17 @@ fn tc_call(c Compiler, expr int, depth int) int
         return 0
     }
     let fnd = fn_ast(c, fi)
+    let target_spec = fn_is_spec(c, fnd)
+    let in_spec = c.meta.len > 29 && c.meta[29] != 0
+    let in_ctr = c.meta.len > 30 && c.meta[30] != 0
+    if target_spec && !in_spec && !in_ctr {
+        tc_fail_node(c, expr, safe_cat3("cannot call spec fn '", fname, "' from runtime executable code (callable only in requires, ensures, invariant, decreases, and other spec fns)"))
+        return 0
+    }
+    if in_spec && !target_spec && !is_pure_builtin(fname) {
+        tc_fail_node(c, expr, safe_cat3("impure or runtime call '", fname, "' in spec fn body: only pure built-ins and other spec fns are permitted"))
+        return 0
+    }
     let mut argc = 0
     let mut acell = node_a(c, expr)
     let mut s1 = 0
@@ -1263,6 +1290,10 @@ fn tc_let(c Compiler, st int, depth int) int
     let ty_nd = node_a(c, st)
     let val = node_b(c, st)
     let is_mut = node_c(c, st)
+    if is_mut != 0 && c.meta.len > 29 && c.meta[29] != 0 {
+        tc_fail_node(c, st, "'let mut' is not permitted in spec fn")
+        return 0
+    }
     let vt = check_expr(c, val, 1, depth + 1)
     if has_err(c) { return 0 }
     let mut bty = vt
@@ -1430,16 +1461,20 @@ fn tc_while(c Compiler, st int, depth int) int
         tc_fail_node(c, cond, safe_cat("'while' condition must be bool, got ", format_type(c, ct)))
         return 0
     }
+    let mut st_m = c
+    if st_m.meta.len <= 30 { return 0 }
     let mut icell = node_b(c, st)
     let mut steps = 0
     while icell >= 0 && steps < 64 && !has_err(c)
-        invariant steps >= 0 && steps <= 64
+        invariant steps >= 0 && steps <= 64 && st_m.meta.len > 30
         decreases 64 - steps
     {
         let inv = ls_val(c, icell)
         check_purity_rec(c, inv, "invariant", 0)
         if has_err(c) { return 0 }
+        st_m.meta[30] = 1
         let it = check_expr(c, inv, 2, depth + 1)
+        st_m.meta[30] = 0
         if has_err(c) { return 0 }
         if it != 3 {
             tc_fail_node(c, inv, safe_cat("'invariant' clause must have type bool, got ", format_type(c, it)))
@@ -1451,7 +1486,9 @@ fn tc_while(c Compiler, st int, depth int) int
     let dec = node_c(c, st)
     check_purity_rec(c, dec, "decreases", 0)
     if has_err(c) { return 0 }
+    st_m.meta[30] = 1
     let dt = check_expr(c, dec, 2, depth + 1)
+    st_m.meta[30] = 0
     if has_err(c) { return 0 }
     if dt != 1 {
         tc_fail_node(c, dec, safe_cat("'decreases' clause must have type int, got ", format_type(c, dt)))
@@ -1511,6 +1548,24 @@ fn check_stmt(c Compiler, st int, depth int) int
         return 0
     }
     let k = node_kind(c, st)
+    if c.meta.len > 29 && c.meta[29] != 0 {
+        if k == 121 || k == 122 || k == 123 {
+            tc_fail_node(c, st, "mutation is not permitted in spec fn")
+            return 0
+        }
+        if k == 127 {
+            tc_fail_node(c, st, "'while' loop is not permitted in spec fn")
+            return 0
+        }
+        if k == 128 {
+            tc_fail_node(c, st, "'match' statement is not permitted in spec fn")
+            return 0
+        }
+        if k == 125 {
+            tc_fail_node(c, st, "expression statement is not permitted in spec fn")
+            return 0
+        }
+    }
     if k == 120 { return tc_let(c, st, depth) }
     if k == 121 { return tc_assign(c, st, depth) }
     if k == 122 { return tc_field_assign(c, st, depth) }
@@ -1613,18 +1668,20 @@ fn check_struct_cycle_dfs(c Compiler, si int, file str, line int, depth int) int
 
 fn check_function_decl(c Compiler, fnd int) int {
     let mut st = c
-    if st.meta.len <= 26 || st.diag.len <= 7 { return 0 }
+    if st.meta.len <= 30 || st.diag.len <= 7 { return 0 }
     let fname = node_s(c, fnd)
     st.diag[7] = fname
     st.meta[24] = 0
     st.meta[22] = 0
     st.meta[23] = 0
+    st.meta[29] = 0
+    st.meta[30] = 0
     push_scope(c)
 
     let mut pcell = node_a(c, fnd)
     let mut psteps = 0
     while pcell >= 0 && psteps < 64 && !has_err(c)
-        invariant psteps >= 0 && psteps <= 64 && st.meta.len > 26 && st.diag.len > 7
+        invariant psteps >= 0 && psteps <= 64 && st.meta.len > 30 && st.diag.len > 7
         decreases 64 - psteps
     {
         let prm = ls_val(c, pcell)
@@ -1651,7 +1708,7 @@ fn check_function_decl(c Compiler, fnd int) int {
     let mut ccell = node_c(c, fnd)
     let mut csteps = 0
     while ccell >= 0 && csteps < 64 && !has_err(c)
-        invariant csteps >= 0 && csteps <= 64 && st.meta.len > 26 && st.diag.len > 7
+        invariant csteps >= 0 && csteps <= 64 && st.meta.len > 30 && st.diag.len > 7
         decreases 64 - csteps
     {
         let cl = ls_val(c, ccell)
@@ -1660,8 +1717,10 @@ fn check_function_decl(c Compiler, fnd int) int {
         check_purity_rec(c, cexpr, ckind, 0)
         if has_err(c) { return 0 }
         if ckind == "ensures" { st.meta[26] = 1 } else { st.meta[26] = 0 }
+        st.meta[30] = 1
         let ct = check_expr(c, cexpr, 0, 0)
         st.meta[26] = 0
+        st.meta[30] = 0
         if has_err(c) { return 0 }
         if ct != 3 {
             tc_fail_node(c, cexpr, safe_cat4("'", ckind, "' clause must have type bool, got ", format_type(c, ct)))
@@ -1672,21 +1731,159 @@ fn check_function_decl(c Compiler, fnd int) int {
     }
     if has_err(c) { return 0 }
 
+    if fn_is_spec(c, fnd) { st.meta[29] = 1 } else { st.meta[29] = 0 }
     let mut bcell = node_d(c, fnd)
     let mut bsteps = 0
     while bcell >= 0 && bsteps < 4096 && !has_err(c)
-        invariant bsteps >= 0 && bsteps <= 4096 && st.meta.len > 26 && st.diag.len > 7
+        invariant bsteps >= 0 && bsteps <= 4096 && st.meta.len > 30 && st.diag.len > 7
         decreases 4096 - bsteps
     {
         check_stmt(c, ls_val(c, bcell), 0)
         bcell = ls_next(c, bcell)
         bsteps = bsteps + 1
     }
+    st.meta[29] = 0
     if !has_err(c) { pop_scope(c, true) }
     if !has_err(c) && !block_returns(c, node_d(c, fnd), 0) {
         tc_fail_node(c, fnd, safe_cat3("function '", fname, "' may finish without returning a value"))
     }
     st.diag[7] = ""
+    return 0
+}
+
+fn check_spec_rec_dfs_sub(c Compiler, colors Slice<int>, fi int, file str, line int, depth int) int
+    requires colors.len >= 512 && depth >= 0 && depth <= 128
+{
+    return check_spec_rec_dfs(c, colors, fi, file, line, depth)
+}
+
+fn check_spec_rec_expr_sub(c Compiler, colors Slice<int>, expr int, depth int) int
+    requires colors.len >= 512 && depth >= 0 && depth <= 128
+{
+    return check_spec_rec_expr(c, colors, expr, depth)
+}
+
+fn check_spec_rec_expr(c Compiler, colors Slice<int>, expr int, depth int) int
+    requires colors.len >= 512 && depth >= 0 && depth <= 128
+{
+    if expr < 0 || has_err(c) || depth >= 128 { return 0 }
+    let k = node_kind(c, expr)
+    if k == 139 {
+        let cname = node_s(c, expr)
+        let cfi = find_fn_idx(c, cname)
+        if cfi >= 0 && cfi < 512 && fn_is_spec(c, fn_ast(c, cfi)) {
+            check_spec_rec_dfs_sub(c, colors, cfi, node_file(c, expr), node_line(c, expr), depth + 1)
+        }
+        let mut cell = node_a(c, expr)
+        let mut steps = 0
+        while cell >= 0 && steps < 64 && !has_err(c)
+            invariant steps >= 0 && steps <= 64 && colors.len >= 512
+            decreases 64 - steps
+        {
+            check_spec_rec_expr_sub(c, colors, ls_val(c, cell), depth + 1)
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+        return 0
+    }
+    if k == 135 || k == 137 {
+        return check_spec_rec_expr_sub(c, colors, node_a(c, expr), depth + 1)
+    }
+    if k == 136 || k == 138 {
+        check_spec_rec_expr_sub(c, colors, node_a(c, expr), depth + 1)
+        return check_spec_rec_expr_sub(c, colors, node_b(c, expr), depth + 1)
+    }
+    if k == 140 {
+        let mut cell = node_a(c, expr)
+        let mut steps = 0
+        while cell >= 0 && steps < 128 && !has_err(c)
+            invariant steps >= 0 && steps <= 128 && colors.len >= 512
+            decreases 128 - steps
+        {
+            check_spec_rec_expr_sub(c, colors, node_a(c, ls_val(c, cell)), depth + 1)
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+    }
+    return 0
+}
+
+fn check_spec_rec_block_sub(c Compiler, colors Slice<int>, head int, depth int) int
+    requires colors.len >= 512 && depth >= 0 && depth <= 128
+{
+    return check_spec_rec_block(c, colors, head, depth)
+}
+
+fn check_spec_rec_block(c Compiler, colors Slice<int>, head int, depth int) int
+    requires colors.len >= 512 && depth >= 0 && depth <= 128
+{
+    if depth >= 128 || has_err(c) { return 0 }
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 4096 && !has_err(c)
+        invariant steps >= 0 && steps <= 4096 && colors.len >= 512
+        decreases 4096 - steps
+    {
+        let st = ls_val(c, cell)
+        let k = node_kind(c, st)
+        if k == 120 { check_spec_rec_expr(c, colors, node_b(c, st), depth + 1) }
+        if k == 124 || k == 125 || k == 121 || k == 122 { check_spec_rec_expr(c, colors, node_a(c, st), depth + 1) }
+        if k == 126 {
+            check_spec_rec_expr(c, colors, node_a(c, st), depth + 1)
+            check_spec_rec_block_sub(c, colors, node_b(c, st), depth + 1)
+            if node_d(c, st) >= 0 {
+                let nc = list_cons(c, node_d(c, st), -1)
+                check_spec_rec_block_sub(c, colors, nc, depth + 1)
+            } else {
+                if node_c(c, st) >= 0 {
+                    check_spec_rec_block_sub(c, colors, node_c(c, st), depth + 1)
+                }
+            }
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return 0
+}
+
+fn check_spec_rec_dfs(c Compiler, colors Slice<int>, fi int, file str, line int, depth int) int
+    requires colors.len >= 512 && depth >= 0 && depth <= 128
+{
+    if fi < 0 || fi >= 512 || has_err(c) { return 0 }
+    let fnd = fn_ast(c, fi)
+    if !fn_is_spec(c, fnd) { return 0 }
+    if depth >= 128 {
+        tc_fail(c, file, line, "spec fn call depth exceeded")
+        return 0
+    }
+    let st = colors[fi]
+    if st == 1 {
+        tc_fail(c, file, line, safe_cat3("recursive spec fn call involving '", node_s(c, fnd), "' (spec fns must be non-recursive)"))
+        return 0
+    }
+    if st == 2 { return 0 }
+    let mut mc = colors
+    mc[fi] = 1
+    check_spec_rec_block(c, mc, node_d(c, fnd), depth + 1)
+    mc[fi] = 2
+    return 0
+}
+
+fn check_spec_recursion(c Compiler) int {
+    if c.meta.len <= 21 { return 0 }
+    let colors = slice_zeros_int(512)
+    let nf = c.meta[21]
+    let mut fi = 0
+    while fi < nf && fi < 512 && !has_err(c)
+        invariant fi >= 0 && colors.len >= 512
+        decreases nf - fi
+    {
+        let fnd = fn_ast(c, fi)
+        if fn_is_spec(c, fnd) {
+            check_spec_rec_dfs(c, colors, fi, node_file(c, fnd), node_line(c, fnd), 0)
+        }
+        fi = fi + 1
+    }
     return 0
 }
 
@@ -1814,6 +2011,8 @@ fn typecheck_program(c Compiler) int {
         fcell = ls_next(c, fcell)
         fsteps = fsteps + 1
     }
+    if has_err(c) { return 0 }
+    check_spec_recursion(c)
     if has_err(c) { return 0 }
 
     let mut ucell = c.meta[9]
