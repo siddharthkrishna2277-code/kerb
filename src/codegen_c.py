@@ -274,6 +274,23 @@ class CodeGen:
             clone_helpers_emitted = True
         if clone_helpers_emitted:
             lines.append("")
+        tr_clone_helpers_emitted = False
+        for name, type_ in sorted(emitted, key=lambda item: (_tool_result_depth(item[1]), item[0])):
+            if not self._type_contains_slice(type_.inner):
+                continue
+            lines.append(f"__attribute__((unused)) static {name} kerb_clone_{name}({name} x) {{")
+            lines.append("    if (!x.is_ok) {")
+            lines.append("        return x;")
+            lines.append("    }")
+            lines.append(f"    {name} r = x;")
+            clone_expr = self._clone_call_for_type(type_.inner, "x.value")
+            if clone_expr != "x.value":
+                lines.append(f"    r.value = {clone_expr};")
+            lines.append("    return r;")
+            lines.append("}")
+            tr_clone_helpers_emitted = True
+        if tr_clone_helpers_emitted:
+            lines.append("")
         for function in runtime_fns:
             lines.append(f"{self.signature(function)};")
         if runtime_fns:
@@ -375,8 +392,7 @@ class CodeGen:
         if isinstance(type_, StructType) and self._struct_contains_slice(type_.name):
             return f"kerb_clone_{type_.name}({value_c})"
         if isinstance(type_, ToolResultType) and self._type_contains_slice(type_.inner):
-            inner = self._clone_call_for_type(type_.inner, f"({value_c}).value")
-            return f"({self.c_type(type_)}){{({value_c}).is_ok, {inner}, ({value_c}).err}}"
+            return f"kerb_clone_{self.c_type(type_)}({value_c})"
         return value_c
 
     def _copy_clone_expr(self, value_type: Type, value_expr: Expr, value_c: str) -> str:
@@ -578,8 +594,11 @@ class CodeGen:
         lines.append(f"{pad}if ({temp}.is_ok) {{")
         self.env.append({stmt.ok_param: scrutinee_type.inner})
         try:
+            ok_init = f"{temp}.value"
+            if self._type_contains_slice(scrutinee_type.inner):
+                ok_init = self._clone_call_for_type(scrutinee_type.inner, ok_init)
             lines.append(
-                f"{pad}    {self.c_type(scrutinee_type.inner)} {stmt.ok_param} = {temp}.value;"
+                f"{pad}    {self.c_type(scrutinee_type.inner)} {stmt.ok_param} = {ok_init};"
             )
             lines.append(f"{pad}    (void){stmt.ok_param};")
             for inner in stmt.ok_body:

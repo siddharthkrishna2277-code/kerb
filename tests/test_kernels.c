@@ -226,7 +226,6 @@ static void test_tools(void) {
     CHECK(read_back.value.len == 16);
     CHECK(read_back.value.data != NULL &&
           memcmp(read_back.value.data, "verified by kerb", 16) == 0);
-    free((void *)read_back.value.data);
     remove_temp_file(path);
 
     missing = kerb_fs_read(cstr("/tmp/kerb_kernels_no_such_file.txt"));
@@ -243,7 +242,6 @@ static void test_tools(void) {
     CHECK(executed.value.len == 5);
     CHECK(executed.value.data != NULL &&
           memcmp(executed.value.data, "hello", 5) == 0);
-    free((void *)executed.value.data);
 
     CHECK(!failed_cmd.is_ok && failed_cmd.err.len > 0);
 

@@ -1613,7 +1613,7 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_impor
             if !has_err(c) && start_tok >= 0 && end_tok >= start_tok && end_tok <= 131072 {
                 let mut cur = start_tok
                 while cur < end_tok && tok_kind(c, cur) == 42 && !has_err(c)
-                    invariant cur >= start_tok && cur <= end_tok
+                    invariant cur >= start_tok && cur <= end_tok && c.meta.len > 8
                     decreases end_tok - cur
                 {
                     if cur + 1 >= end_tok || tok_kind(c, cur + 1) != 5 {
@@ -1636,7 +1636,7 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_impor
                     }
                 }
                 while cur < end_tok && tok_kind(c, cur) != 1 && !has_err(c)
-                    invariant cur >= start_tok && cur <= end_tok
+                    invariant cur >= start_tok && cur <= end_tok && c.meta.len > 8
                     decreases end_tok - cur
                 {
                     let tk = tok_kind(c, cur)

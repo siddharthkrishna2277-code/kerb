@@ -1642,7 +1642,7 @@ fn compute_may_mutate(c Compiler) int {
     if c.meta.len <= 9 { return 0 }
     let mut zi = 0
     while zi < 131072
-        invariant zi >= 0 && zi <= 131072
+        invariant zi >= 0 && zi <= 131072 && c.meta.len > 9
         decreases 131072 - zi
     {
         set_int(c, 902048 + zi, 0)
@@ -1651,7 +1651,7 @@ fn compute_may_mutate(c Compiler) int {
     let mut changed = true
     let mut passes = 0
     while changed && passes < 1100
-        invariant passes >= 0 && passes <= 1100
+        invariant passes >= 0 && passes <= 1100 && c.meta.len > 9
         decreases 1100 - passes
     {
         changed = false
@@ -1659,7 +1659,7 @@ fn compute_may_mutate(c Compiler) int {
         let mut fc = c.meta[9]
         let mut fsteps = 0
         while fc >= 0 && fsteps < 1024
-            invariant fsteps >= 0 && fsteps <= 1024
+            invariant fsteps >= 0 && fsteps <= 1024 && c.meta.len > 9
             decreases 1024 - fsteps
         {
             let fnd = ls_val(c, fc)
@@ -1668,7 +1668,7 @@ fn compute_may_mutate(c Compiler) int {
                 let mut pc = node_a(c, fnd)
                 let mut pi = 0
                 while pc >= 0 && pi < 64
-                    invariant pi >= 0 && pi <= 64
+                    invariant pi >= 0 && pi <= 64 && c.meta.len > 9
                     decreases 64 - pi
                 {
                     let prm = ls_val(c, pc)
@@ -2084,6 +2084,60 @@ fn add_mod_var(v VState, name str) int {
     return 0
 }
 
+fn collect_assigned_expr_sub(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    return collect_assigned_expr(c, v, e, depth)
+}
+
+fn collect_assigned_expr(c Compiler, v VState, e int, depth int) int
+    requires depth >= 0 && depth <= 64
+{
+    if e < 0 || depth >= 64 { return 0 }
+    let k = node_kind(c, e)
+    if k == 139 {
+        let gfi = find_fn_idx(c, node_s(c, e))
+        let mut ac = node_a(c, e)
+        let mut pos = 0
+        while ac >= 0 && pos < 64
+            invariant pos >= 0 && pos <= 64
+            decreases 64 - pos
+        {
+            let av = ls_val(c, ac)
+            if gfi >= 0 && node_kind(c, av) == 134 {
+                if mm_entry_nonzero(c, gfi, pos) {
+                    add_mod_var(v, node_s(c, av))
+                }
+            }
+            collect_assigned_expr_sub(c, v, av, depth + 1)
+            ac = ls_next(c, ac)
+            pos = pos + 1
+        }
+        return 0
+    }
+    if k == 135 || k == 137 {
+        return collect_assigned_expr_sub(c, v, node_a(c, e), depth + 1)
+    }
+    if k == 136 || k == 138 {
+        collect_assigned_expr_sub(c, v, node_a(c, e), depth + 1)
+        return collect_assigned_expr_sub(c, v, node_b(c, e), depth + 1)
+    }
+    if k == 140 {
+        let mut ic = node_a(c, e)
+        let mut steps = 0
+        while ic >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            collect_assigned_expr_sub(c, v, node_a(c, ls_val(c, ic)), depth + 1)
+            ic = ls_next(c, ic)
+            steps = steps + 1
+        }
+        return 0
+    }
+    return 0
+}
+
 fn collect_assigned_sub(c Compiler, v VState, blk_head int, depth int) int
     requires depth >= 0 && depth <= 32
 {
@@ -2102,13 +2156,21 @@ fn collect_assigned_rec(c Compiler, v VState, blk_head int, depth int) int
     {
         let st = ls_val(c, cell)
         let k = node_kind(c, st)
-        if k == 121 || k == 122 { add_mod_var(v, node_s(c, st)) }
+        if k == 120 { collect_assigned_expr(c, v, node_b(c, st), 0) }
+        if k == 121 || k == 122 {
+            add_mod_var(v, node_s(c, st))
+            collect_assigned_expr(c, v, node_a(c, st), 0)
+        }
         if k == 123 {
             let tgt = node_a(c, st)
             if node_kind(c, tgt) == 134 { add_mod_var(v, node_s(c, tgt)) }
             if node_kind(c, tgt) == 137 { add_mod_var(v, node_s(c, node_a(c, tgt))) }
+            collect_assigned_expr(c, v, node_b(c, st), 0)
+            collect_assigned_expr(c, v, node_c(c, st), 0)
         }
+        if k == 124 || k == 125 { collect_assigned_expr(c, v, node_a(c, st), 0) }
         if k == 126 {
+            collect_assigned_expr(c, v, node_a(c, st), 0)
             collect_assigned_sub(c, v, node_b(c, st), depth + 1)
             if node_d(c, st) >= 0 {
                 let nc = list_cons(c, node_d(c, st), -1)
@@ -2117,8 +2179,12 @@ fn collect_assigned_rec(c Compiler, v VState, blk_head int, depth int) int
                 if node_c(c, st) >= 0 { collect_assigned_sub(c, v, node_c(c, st), depth + 1) }
             }
         }
-        if k == 127 { collect_assigned_sub(c, v, node_d(c, st), depth + 1) }
+        if k == 127 {
+            collect_assigned_expr(c, v, node_a(c, st), 0)
+            collect_assigned_sub(c, v, node_d(c, st), depth + 1)
+        }
         if k == 128 {
+            collect_assigned_expr(c, v, node_a(c, st), 0)
             collect_assigned_sub(c, v, node_b(c, st), depth + 1)
             collect_assigned_sub(c, v, node_c(c, st), depth + 1)
         }
@@ -2345,6 +2411,7 @@ fn v_while_stmt(c Compiler, v VState, st int, depth int) int
     }
 
     vset_int(v, 14, 0)
+    collect_assigned_expr(c, v, node_a(c, st), 0)
     collect_assigned_rec(c, v, node_d(c, st), 0)
     let mc = vget_int(v, 14)
 

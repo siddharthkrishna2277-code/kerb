@@ -15,6 +15,10 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <direct.h>
 #include <process.h>
 #include <windows.h>
@@ -834,6 +838,8 @@ static char *kerb_read_all(FILE *stream, int64_t *len_out) {
     return buffer;
 }
 
+static KerbStr kerb_intern_owned(char *buf, int64_t len);
+
 KerbToolResultStr kerb_fs_read(KerbStr path) {
     KerbToolResultStr result;
     char *path_c;
@@ -863,8 +869,7 @@ KerbToolResultStr kerb_fs_read(KerbStr path) {
         return result;
     }
     result.is_ok = true;
-    result.value.data = buffer;
-    result.value.len = len;
+    result.value = kerb_intern_owned(buffer, len);
     result.err.data = NULL;
     result.err.len = 0;
     return result;
@@ -945,8 +950,7 @@ KerbToolResultStr kerb_exec_cmd(KerbStr cmd) {
         return result;
     }
     result.is_ok = true;
-    result.value.data = buffer;
-    result.value.len = len;
+    result.value = kerb_intern_owned(buffer, len);
     result.err.data = NULL;
     result.err.len = 0;
     return result;
@@ -987,27 +991,88 @@ static void kerb_collapse_slashes(char *p) {
     *dst = '\0';
 }
 
-#if defined(_WIN32)
-static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
-    char *copy = kerb_dup_cstr(raw);
-    if (copy == NULL || raw.len <= 0 || memchr(raw.data, '\0', (size_t)raw.len) != NULL) {
-        free(copy);
-        return false;
+static bool kerb_push_tail_seg(char *tail, size_t cap, size_t *tail_len, const char *seg) {
+    size_t slen = strlen(seg);
+    if (slen == 0 || strcmp(seg, ".") == 0) return true;
+    if (strcmp(seg, "..") == 0 || slen + 1u + *tail_len >= cap) return false;
+    memmove(tail + slen + (*tail_len > 0 ? 1u : 0u), tail, *tail_len + 1u);
+    memcpy(tail, seg, slen);
+    if (*tail_len > 0) tail[slen] = '/';
+    *tail_len += slen + (*tail_len > 0 ? 1u : 0u);
+    return true;
+}
+
+static bool kerb_join_resolved(const char *base, const char *tail, size_t tail_len, char out[PATH_MAX]) {
+    size_t blen = strlen(base);
+    if (tail_len == 0) {
+        if (blen >= PATH_MAX) return false;
+        memcpy(out, base, blen + 1u);
+        return true;
     }
-    if (_fullpath(out, copy, PATH_MAX) == NULL) {
+    bool need_sep = (blen == 0 || base[blen - 1] != '/');
+    if (blen + (need_sep ? 1u : 0u) + tail_len >= PATH_MAX) return false;
+    memcpy(out, base, blen);
+    if (need_sep) out[blen++] = '/';
+    memcpy(out + blen, tail, tail_len + 1u);
+    return true;
+}
+
+#if defined(_WIN32)
+static bool kerb_win32_final_path(const char *path, char out[PATH_MAX]) {
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char raw_final[PATH_MAX];
+    DWORD n = GetFinalPathNameByHandleA(h, raw_final, (DWORD)sizeof(raw_final),
+                                        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0 || n >= (DWORD)sizeof(raw_final)) return false;
+    const char *src = raw_final;
+    bool is_unc = false;
+    if (strncmp(raw_final, "\\\\?\\UNC\\", 8) == 0) { src = raw_final + 8; is_unc = true; }
+    else if (strncmp(raw_final, "\\\\?\\", 4) == 0) { src = raw_final + 4; }
+    size_t pos = 0, slen = strlen(src);
+    if (is_unc) { out[pos++] = '/'; out[pos++] = '/'; }
+    if (pos + slen >= PATH_MAX) return false;
+    memcpy(out + pos, src, slen + 1u);
+    for (char *p = out + pos; *p != '\0'; p++) { if (*p == '\\') *p = '/'; }
+    kerb_collapse_slashes(out + (is_unc ? 1 : 0));
+    size_t len = strlen(out);
+    while (len > 3 && out[len - 1] == '/') out[--len] = '\0';
+    return true;
+}
+
+static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
+    char buf[PATH_MAX], base[PATH_MAX], tail[PATH_MAX];
+    size_t tail_len = 0, blen;
+    char *copy = kerb_dup_cstr(raw);
+    if (copy == NULL || raw.len <= 0 || memchr(raw.data, '\0', (size_t)raw.len) != NULL ||
+        _fullpath(buf, copy, PATH_MAX) == NULL) {
         free(copy);
         return false;
     }
     free(copy);
-    for (char *p = out; *p != '\0'; p++) {
-        if (*p == '\\') *p = '/';
+    for (char *p = buf; *p != '\0'; p++) { if (*p == '\\') *p = '/'; }
+    bool is_unc = (buf[0] == '/' && buf[1] == '/');
+    kerb_collapse_slashes(buf + (is_unc ? 1 : 0));
+    blen = strlen(buf);
+    while (blen > 3 && buf[blen - 1] == '/') buf[--blen] = '\0';
+    tail[0] = '\0';
+    for (;;) {
+        if (kerb_win32_final_path(buf, base)) break;
+        DWORD attrs = GetFileAttributesA(buf);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+        char *slash = strrchr(buf, '/');
+        if (slash == NULL || (is_unc && slash <= buf + 1)) return false;
+        if (!kerb_push_tail_seg(tail, sizeof(tail), &tail_len, slash + 1)) return false;
+        if (slash == buf + 2 && buf[1] == ':') {
+            buf[3] = '\0';
+            if (!kerb_win32_final_path(buf, base)) return false;
+            break;
+        }
+        *slash = '\0';
     }
-    kerb_collapse_slashes(out);
-    size_t len = strlen(out);
-    while (len > 3 && out[len - 1] == '/') {
-        out[--len] = '\0';
-    }
-    return true;
+    return kerb_join_resolved(base, tail, tail_len, out);
 }
 #else
 static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
@@ -1034,26 +1099,11 @@ static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
         if (lstat(buf, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
         char *slash = strrchr(buf, '/');
         if (slash == NULL) return false;
-        size_t slen = strlen(slash + 1);
-        if (slen > 0 && strcmp(slash + 1, ".") != 0) {
-            if (strcmp(slash + 1, "..") == 0) return false;
-            if (slen + 1u + tail_len >= sizeof(tail)) return false;
-            memmove(tail + slen + (tail_len > 0 ? 1u : 0u), tail, tail_len + 1u);
-            memcpy(tail, slash + 1, slen);
-            if (tail_len > 0) tail[slen] = '/';
-            tail_len += slen + (tail_len > 0 ? 1u : 0u);
-        }
+        if (!kerb_push_tail_seg(tail, sizeof(tail), &tail_len, slash + 1)) return false;
         if (slash == buf) { buf[1] = '\0'; if (realpath(buf, base) == NULL) return false; break; }
         *slash = '\0';
     }
-    blen = strlen(base);
-    if (tail_len == 0) { if (blen >= PATH_MAX) return false; memcpy(out, base, blen + 1u); return true; }
-    bool need_sep = (blen == 0 || base[blen - 1] != '/');
-    if (blen + (need_sep ? 1u : 0u) + tail_len >= PATH_MAX) return false;
-    memcpy(out, base, blen);
-    if (need_sep) out[blen++] = '/';
-    memcpy(out + blen, tail, tail_len + 1u);
-    return true;
+    return kerb_join_resolved(base, tail, tail_len, out);
 }
 #endif
 
@@ -1434,6 +1484,77 @@ bool kerb_argv_allowed(KerbStr prog, KerbSlice args, KerbStr allowed_prog) {
     return true;
 }
 
+static void kerb_free_argv(char **argv, int64_t count) {
+    if (argv == NULL) return;
+    for (int64_t i = 0; i < count; i++) free(argv[i]);
+    free(argv);
+}
+
+#if defined(_WIN32)
+static char *kerb_win32_build_cmdline(char **argv, int64_t argc) {
+    size_t cap = 1;
+    for (int64_t i = 0; i < argc; i++) {
+        size_t len = strlen(argv[i]);
+        if (len > (SIZE_MAX - cap) / 2u - 4u) return NULL;
+        cap += 2u * len + 4u;
+    }
+    char *cmd = (char *)malloc(cap);
+    if (cmd == NULL) return NULL;
+    size_t pos = 0;
+    for (int64_t i = 0; i < argc; i++) {
+        if (i > 0) cmd[pos++] = ' ';
+        const char *s = argv[i];
+        bool need_q = (*s == '\0');
+        for (const char *q = s; *q != '\0'; q++) {
+            if (*q == ' ' || *q == '\t' || *q == '"' || *q == '\n' || *q == '\v') { need_q = true; break; }
+        }
+        if (!need_q) { size_t len = strlen(s); memcpy(cmd + pos, s, len); pos += len; continue; }
+        cmd[pos++] = '"';
+        while (*s != '\0') {
+            size_t bs = 0;
+            while (*s == '\\') { bs++; s++; }
+            if (*s == '\0') { while (bs--) { cmd[pos++] = '\\'; cmd[pos++] = '\\'; } break; }
+            if (*s == '"') { while (bs--) { cmd[pos++] = '\\'; cmd[pos++] = '\\'; } cmd[pos++] = '\\'; cmd[pos++] = '"'; s++; }
+            else { while (bs--) cmd[pos++] = '\\'; cmd[pos++] = *s++; }
+        }
+        cmd[pos++] = '"';
+    }
+    cmd[pos] = '\0';
+    return cmd;
+}
+
+static char *kerb_win32_read_pipe(HANDLE hRead, int64_t *len_out) {
+    size_t cap = 4096, blen = 0;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) return NULL;
+    for (;;) {
+        char chunk[4096];
+        DWORD nr = 0;
+        if (!ReadFile(hRead, chunk, (DWORD)sizeof(chunk), &nr, NULL)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) break;
+            free(buf); return NULL;
+        }
+        if (nr == 0) break;
+        if ((size_t)nr > SIZE_MAX - blen - 1u) { free(buf); return NULL; }
+        if (blen + (size_t)nr + 1u > cap) {
+            size_t ncap = cap;
+            while (ncap < blen + (size_t)nr + 1u) {
+                if (ncap > SIZE_MAX / 2u) { free(buf); return NULL; }
+                ncap *= 2u;
+            }
+            char *nb = (char *)realloc(buf, ncap);
+            if (nb == NULL) { free(buf); return NULL; }
+            buf = nb; cap = ncap;
+        }
+        memcpy(buf + blen, chunk, (size_t)nr);
+        blen += (size_t)nr;
+    }
+    buf[blen] = '\0';
+    *len_out = (int64_t)blen;
+    return buf;
+}
+#endif
+
 KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args) {
     KerbToolResultStr result;
     result.is_ok = false;
@@ -1453,63 +1574,64 @@ KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args) {
     const KerbStr *items = (const KerbStr *)g_slices[args.id].data;
     for (int64_t i = 0; i < args.len; i++) {
         argv[i + 1] = kerb_dup_cstr(items[i]);
-        if (argv[i + 1] == NULL) {
-            for (int64_t j = 0; j <= i; j++) free(argv[j]);
-            free(argv);
-            return result;
-        }
+        if (argv[i + 1] == NULL) { kerb_free_argv(argv, i + 1); return result; }
     }
     argv[args.len + 1] = NULL;
 #if defined(_WIN32)
-    int rc = _spawnvp(_P_WAIT, argv[0], (const char *const *)argv);
-    for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
-    free(argv);
-    if (rc == 0) {
-        result.is_ok = true;
-        result.value = kerb_str_literal("");
-        result.err = kerb_str_literal("");
+    char *cmdline = kerb_win32_build_cmdline(argv, args.len + 1);
+    kerb_free_argv(argv, args.len + 1);
+    if (cmdline == NULL) return result;
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0) || !SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0)) {
+        if (hRead != NULL) CloseHandle(hRead);
+        if (hWrite != NULL) CloseHandle(hWrite);
+        free(cmdline); return result;
     }
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES;
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE), hErr = GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdInput = (hIn != INVALID_HANDLE_VALUE) ? hIn : NULL;
+    si.hStdOutput = hWrite;
+    si.hStdError = (hErr != INVALID_HANDLE_VALUE) ? hErr : NULL;
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    free(cmdline); CloseHandle(hWrite);
+    if (!ok) { CloseHandle(hRead); return result; }
+    int64_t blen = 0;
+    char *buffer = kerb_win32_read_pipe(hRead, &blen);
+    CloseHandle(hRead);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    BOOL got_code = GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (buffer != NULL && got_code && exit_code == 0) {
+        result.is_ok = true;
+        result.value = kerb_intern_owned(buffer, blen);
+        result.err = kerb_str_literal("");
+    } else { free(buffer); }
     return result;
 #else
     int fds[2];
-    if (pipe(fds) != 0) {
-        for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
-        free(argv);
-        return result;
-    }
+    if (pipe(fds) != 0) { kerb_free_argv(argv, args.len + 1); return result; }
     pid_t pid = fork();
-    if (pid < 0) {
-        close(fds[0]); close(fds[1]);
-        for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
-        free(argv);
-        return result;
-    }
+    if (pid < 0) { close(fds[0]); close(fds[1]); kerb_free_argv(argv, args.len + 1); return result; }
     if (pid == 0) {
-        close(fds[0]);
-        (void)dup2(fds[1], STDOUT_FILENO);
-        close(fds[1]);
-        execvp(argv[0], argv);
-        _exit(127);
+        close(fds[0]); (void)dup2(fds[1], STDOUT_FILENO); close(fds[1]);
+        execvp(argv[0], argv); _exit(127);
     }
-    close(fds[1]);
-    for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
-    free(argv);
+    close(fds[1]); kerb_free_argv(argv, args.len + 1);
     FILE *stream = fdopen(fds[0], "r");
     int64_t len = 0;
     char *buffer = stream != NULL ? kerb_read_all(stream, &len) : NULL;
     if (stream != NULL) fclose(stream); else close(fds[0]);
     int status = -1;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) break;
-    }
+    while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) break; }
     if (buffer != NULL && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         result.is_ok = true;
-        result.value.data = buffer;
-        result.value.len = len;
+        result.value = kerb_intern_owned(buffer, len);
         result.err = kerb_str_literal("");
-    } else {
-        free(buffer);
-    }
+    } else { free(buffer); }
     return result;
 #endif
 }

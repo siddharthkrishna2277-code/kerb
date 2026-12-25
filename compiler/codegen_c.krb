@@ -296,10 +296,7 @@ fn cg_clone_expr_for_ty(c Compiler, cg CGState, ty int, vs str, depth int) str
     }
     if k == 7 && cg_ty_contains_slice_sub(c, cg, ty_a(c, ty), depth + 1) {
         let tn = cg_type(c, cg, ty, 0)
-        let inner = cg_clone_expr_for_ty_sub(c, cg, ty_a(c, ty), safe_cat3("(", vs, ").value"), depth + 1)
-        let head = safe_cat(safe_cat4("(", tn, "){(", vs), ").is_ok, ")
-        let tail = safe_cat3(", (", vs, ").err}")
-        return safe_cat4(head, inner, tail, "")
+        return safe_cat4("kerb_clone_", tn, "(", safe_cat(vs, ")"))
     }
     return vs
 }
@@ -738,7 +735,11 @@ fn cg_match(c Compiler, cg CGState, st int, indent int, depth int) int
     cg_env_push(cg)
     let okp = node_s(c, st)
     cg_env_add(cg, okp)
-    cg_emit_body(cg, safe_cat4(pad, "    ", cg_type(c, cg, ok_ty, 0), safe_cat4(" ", okp, " = ", safe_cat(tmp, ".value;"))))
+    let mut ok_init = safe_cat(tmp, ".value")
+    if cg_ty_contains_slice(c, cg, ok_ty, 0) {
+        ok_init = cg_clone_expr_for_ty(c, cg, ok_ty, ok_init, 0)
+    }
+    cg_emit_body(cg, safe_cat4(pad, "    ", cg_type(c, cg, ok_ty, 0), safe_cat4(" ", okp, " = ", safe_cat(ok_init, ";"))))
     cg_emit_body(cg, safe_cat4(pad, "    (void)", okp, ";"))
     let mut oc = node_b(c, st)
     let mut s1 = 0
@@ -1184,6 +1185,78 @@ fn emit_toolresult_typedefs(c Compiler, cg CGState, out_path str) int {
     return 0
 }
 
+fn emit_toolresult_clone_helpers(c Compiler, cg CGState, out_path str) int {
+    let tc = cget_int(cg, 3)
+    let tr_idx = slice_zeros_int(128)
+    let mut mtri = tr_idx
+    let mut ec = 0
+    let mut ti = 0
+    while ti < tc && ti < 128
+        invariant ti >= 0 && ec >= 0 && ec <= 128 && mtri.len >= 128
+        decreases tc - ti
+    {
+        if !is_header_toolresult(cget_str(cg, 100 + ti)) && ec < 128 {
+            mtri[ec] = ti
+            ec = ec + 1
+        }
+        ti = ti + 1
+    }
+    let mut a = 0
+    while a < ec
+        invariant a >= 0 && a <= ec && mtri.len >= 128
+        decreases ec - a
+    {
+        let mut b = a + 1
+        while b < ec
+            invariant b >= a + 1 && b <= ec && mtri.len >= 128
+            decreases ec - b
+        {
+            let ia = mtri[a]
+            let ib = mtri[b]
+            if ia >= 0 && ia < 128 && ib >= 0 && ib < 128 {
+                let da = cget_int(cg, 228 + ia)
+                let db = cget_int(cg, 228 + ib)
+                if db < da || (db == da && str_less(cget_str(cg, 100 + ib), cget_str(cg, 100 + ia))) {
+                    mtri[a] = ib
+                    mtri[b] = ia
+                }
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    let mut emitted = false
+    let mut ei = 0
+    while ei < ec
+        invariant ei >= 0 && ei <= ec && mtri.len >= 128
+        decreases ec - ei
+    {
+        let idx = mtri[ei]
+        if idx >= 0 && idx < 128 {
+            let tname = cget_str(cg, 100 + idx)
+            let tty = cget_int(cg, 100 + idx)
+            let inn = ty_a(c, tty)
+            if cg_ty_contains_slice(c, cg, inn, 0) {
+                cg_append_line(out_path, safe_cat4("__attribute__((unused)) static ", tname, " kerb_clone_", safe_cat4(tname, "(", tname, " x) {")))
+                cg_append_line(out_path, "    if (!x.is_ok) {")
+                cg_append_line(out_path, "        return x;")
+                cg_append_line(out_path, "    }")
+                cg_append_line(out_path, safe_cat3("    ", tname, " r = x;"))
+                let cexpr = cg_clone_expr_for_ty(c, cg, inn, "x.value", 0)
+                if cexpr != "x.value" {
+                    cg_append_line(out_path, safe_cat3("    r.value = ", cexpr, ";"))
+                }
+                cg_append_line(out_path, "    return r;")
+                cg_append_line(out_path, "}")
+                emitted = true
+            }
+        }
+        ei = ei + 1
+    }
+    if emitted { cg_append(out_path, "\n") }
+    return 0
+}
+
 fn policy_split_items(cg CGState, joined str, sep int) str {
     let n = str_len(joined)
     let mut out = ""
@@ -1356,6 +1429,7 @@ fn generate_c_to_file(c Compiler, out_path str) int {
     emit_struct_typedefs(c, cg, out_path)
     emit_toolresult_typedefs(c, cg, out_path)
     emit_struct_clone_helpers(c, cg, out_path)
+    emit_toolresult_clone_helpers(c, cg, out_path)
     emit_fn_signatures_and_bodies(c, cg, out_path, bodies_path)
     if str_len(bodies_path) > 0 {
         let rm_cmd = safe_cat("rm -f ", bodies_path)

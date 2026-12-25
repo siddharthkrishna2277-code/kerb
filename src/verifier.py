@@ -1012,32 +1012,68 @@ class Verifier:
             self.check_obligations = outer_obligations
             self.in_contract = outer_in_contract
 
+    def _assigned_vars_expr(self, expr: Expr, outer_names: set[str], locals_here: set[str]) -> set[str]:
+        assigned: set[str] = set()
+        if isinstance(expr, CallExpr):
+            muts = self._may_mutate.get(expr.name, [])
+            for i, arg in enumerate(expr.args):
+                if i < len(muts) and muts[i] != 0 and isinstance(arg, Ident):
+                    if arg.name in outer_names and arg.name not in locals_here:
+                        assigned.add(arg.name)
+                assigned |= self._assigned_vars_expr(arg, outer_names, locals_here)
+        elif isinstance(expr, UnaryOp):
+            assigned |= self._assigned_vars_expr(expr.operand, outer_names, locals_here)
+        elif isinstance(expr, BinaryOp):
+            assigned |= self._assigned_vars_expr(expr.left, outer_names, locals_here)
+            assigned |= self._assigned_vars_expr(expr.right, outer_names, locals_here)
+        elif isinstance(expr, FieldAccess):
+            assigned |= self._assigned_vars_expr(expr.obj, outer_names, locals_here)
+        elif isinstance(expr, IndexExpr):
+            assigned |= self._assigned_vars_expr(expr.obj, outer_names, locals_here)
+            assigned |= self._assigned_vars_expr(expr.index, outer_names, locals_here)
+        elif isinstance(expr, StructLit):
+            for _, fexpr in expr.fields:
+                assigned |= self._assigned_vars_expr(fexpr, outer_names, locals_here)
+        return assigned
+
     def _assigned_vars(self, stmts, outer_names: set[str], local_names: set[str]) -> set[str]:
         assigned: set[str] = set()
         locals_here = set(local_names)
         for stmt in stmts:
             if isinstance(stmt, LetStmt):
+                assigned |= self._assigned_vars_expr(stmt.value, outer_names, locals_here)
                 locals_here.add(stmt.name)
             elif isinstance(stmt, AssignStmt):
+                assigned |= self._assigned_vars_expr(stmt.value, outer_names, locals_here)
                 if stmt.name in outer_names and stmt.name not in locals_here:
                     assigned.add(stmt.name)
             elif isinstance(stmt, FieldAssignStmt):
+                assigned |= self._assigned_vars_expr(stmt.value, outer_names, locals_here)
                 if stmt.obj_name in outer_names and stmt.obj_name not in locals_here:
                     assigned.add(stmt.obj_name)
             elif isinstance(stmt, IndexAssignStmt):
+                assigned |= self._assigned_vars_expr(stmt.index, outer_names, locals_here)
+                assigned |= self._assigned_vars_expr(stmt.value, outer_names, locals_here)
                 root = stmt.target.name if isinstance(stmt.target, Ident) else stmt.target.obj.name
                 if root in outer_names and root not in locals_here:
                     assigned.add(root)
+            elif isinstance(stmt, ReturnStmt):
+                assigned |= self._assigned_vars_expr(stmt.expr, outer_names, locals_here)
+            elif isinstance(stmt, ExprStmt):
+                assigned |= self._assigned_vars_expr(stmt.expr, outer_names, locals_here)
             elif isinstance(stmt, IfStmt):
+                assigned |= self._assigned_vars_expr(stmt.cond, outer_names, locals_here)
                 assigned |= self._assigned_vars(stmt.then_body, outer_names, locals_here)
                 if isinstance(stmt.else_body, IfStmt):
                     assigned |= self._assigned_vars((stmt.else_body,), outer_names, locals_here)
                 elif stmt.else_body is not None:
                     assigned |= self._assigned_vars(stmt.else_body, outer_names, locals_here)
             elif isinstance(stmt, MatchStmt):
+                assigned |= self._assigned_vars_expr(stmt.expr, outer_names, locals_here)
                 assigned |= self._assigned_vars(stmt.ok_body, outer_names, locals_here | {stmt.ok_param})
                 assigned |= self._assigned_vars(stmt.err_body, outer_names, locals_here | {stmt.err_param})
             elif isinstance(stmt, WhileStmt):
+                assigned |= self._assigned_vars_expr(stmt.cond, outer_names, locals_here)
                 assigned |= self._assigned_vars(stmt.body, outer_names, locals_here)
         return assigned
 
@@ -1188,7 +1224,10 @@ class Verifier:
             )
 
         outer_names = {name for scope in self.env for name in scope}
-        modified = sorted(self._assigned_vars(stmt.body, outer_names, set()))
+        modified = sorted(
+            self._assigned_vars(stmt.body, outer_names, set())
+            | self._assigned_vars_expr(stmt.cond, outer_names, set())
+        )
 
         pre_env = self.snapshot_env()
         saved_display = list(self.display_vars)

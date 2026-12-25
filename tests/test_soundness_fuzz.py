@@ -296,6 +296,22 @@ STAGE3_MUTATIONS: list[tuple[str, str]] = [
         "{ return a - b + 1 }\n"
         "fn main() int { return 0 }\n",
     ),
+    # --- 45: while loop callee mutation soundness ---
+    (
+        "while_loop_callee_mutation_clobber",
+        "struct Box { v Slice<int> }\n"
+        "fn clobber(b Box) int requires b.v.len >= 1 { b.v[0] = 99\n return 0 }\n"
+        "fn f() int ensures result == 0 {\n"
+        "    let b = Box { v: slice_zeros_int(4) }\n"
+        "    let mut i = 0\n"
+        "    while i < 1 invariant i >= 0 && i <= 1 && b.v.len >= 1 decreases 1 - i {\n"
+        "        clobber(b)\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return b.v[0]\n"
+        "}\n"
+        "fn main() int { return 0 }\n",
+    ),
 ]
 
 
