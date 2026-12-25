@@ -1,8 +1,8 @@
 # Kerb (`.krb`)
 
-![Status: v2.6.1](https://img.shields.io/badge/Status-v2.6.1-blue)
+![Status: v2.6.2](https://img.shields.io/badge/Status-v2.6.2-blue)
 
-> **Status: v2.6.1 — final soundness & policy sandbox closure (universal `kerb_clone_<StructName>` deep-cloning + Stage 3 callee may-mutate havoc, host-enforced `--sandbox --policy <file.toml>` deny-by-default allowlist, legacy `exec_cmd`/`exec_cmd_status` forbidden under `--sandbox`, `//` path normalization) on top of cross-platform Plane B, `kerbc pkg`, `spec fn`, and dual-solver self-hosted `kerbc`**
+> **Status: v2.6.2 — sandbox audit closure (duplicate-arg `kerb_clone_*` isolation for `boom(b, b, c)`, `weights_open` guarded under `--sandbox --policy`, `env_get` forbidden under `--sandbox --policy`, zero-leak policy denials, `waitpid` `EINTR` loop, required subcommand when `allowed_subcommands` is non-empty) on top of `v2.6.1` universal struct-slice deep-cloning, host-enforced TOML allowlist, cross-platform Plane B, `kerbc pkg`, `spec fn`, and dual-solver self-hosted `kerbc`**
 
 A fast, auditable, formally verified Go-lite programming language built for AI-assisted software development (any project) — with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives. Contracts are proven before codegen, and machine code is confirmed before delivery.
 
@@ -75,14 +75,14 @@ kerbc check --freeze-contracts examples/safe_file_tool.krb examples/safe_file_to
 
 **Default vs. opt-in CLI flags:** Stage 3 (`z3`), Stage 5 (`cc` GCC 13.3.0), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) are **always on by default**. Environment tool overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are **disabled by default** and require `--allow-tool-overrides`. Opt-in flags: `--sandbox --policy <file.toml>` (mandatory host-enforced deny-by-default TOML allowlist, compulsory `path_safe`/`argv_allowed` guards, legacy `exec_cmd`/`exec_cmd_status` forbidden, mutual-recursion `decreases`), `--dual-solver` (adds `cvc5` consensus on `check`/`build`/`run`), `--freeze-contracts REF` (locks `struct`s, `spec fn`s, and exact `requires`/`ensures` sets including added clauses), `--json` (machine-readable output), and `--allow-tool-overrides`.
 
-## Verified metrics (v2.6.1)
+## Verified metrics (v2.6.2)
 
-- **391 tests passing** (`python -m pytest tests/`), including `tests/test_hardening_v261.py` (6 tests: `field_assign`, `struct_copy`, `struct_ret`, Stage 3 callee havoc, `--sandbox` missing `--policy`, legacy `exec_cmd` rejection, and runtime deny-by-default `KerbPolicyCmd` allowlist blocking `path_safe("/", "/etc/passwd")`, `//etc/passwd`, `rm -rfv /home/user`, `rm '-rf' /home/user`, `find /home -delete`, `cat //etc/passwd`, and `git clean -fdx`), `tests/test_hardening_v26.py` (16 tests), `tests/test_soundness_fuzz.py` (**0 / 62 false accepts** across 44 Stage 3, 5 `--freeze-contracts` incl. added `requires`, 5 Stage 6 ELF, 4 `kerbc pkg` supply-chain, and 4 `v2.6.1` policy/havoc mutations), `tests/test_cross_platform.py` (6 tests), `tests/test_install.py` (2 tests), `tests/test_pkg.py` (5 tests), `tests/test_spec_fn.py` (14 tests), `tests/test_hardening_v22.py` (9 tests), `tests/test_self_host.py` (18 tests), and ASan+UBSan C kernel tests.
+- **395 tests passing** (`python -m pytest tests/`), including `tests/test_hardening_v262.py` (4 tests: `boom(box, box, c)` and bare-slice `boom(s, s, c)` duplicate-arg cloning verified in emitted C + runtime exit `0`, unguarded `weights_open` and `env_get` rejected under `--sandbox --policy`, and ASan+LSan+UBSan zero-leak policy denials + required subcommand), `tests/test_hardening_v261.py` (6 tests), `tests/test_hardening_v26.py` (16 tests), `tests/test_soundness_fuzz.py` (**0 / 64 false accepts** across 44 Stage 3, 5 `--freeze-contracts` incl. added `requires`, 5 Stage 6 ELF, 4 `kerbc pkg` supply-chain, and 6 `v2.6.1`–`v2.6.2` policy/havoc mutations), `tests/test_cross_platform.py` (6 tests), `tests/test_install.py` (2 tests), `tests/test_pkg.py` (5 tests), `tests/test_spec_fn.py` (14 tests), `tests/test_hardening_v22.py` (9 tests), `tests/test_self_host.py` (18 tests), and ASan+UBSan C kernel tests.
 - **Fixed-point self-hosting (`stage1` vs `stage2` C99 `sha256sum` match):**
-  `c1d0b70fba1785cfe205c0e1b05501d522c047c27646d56273e8b3636ac6090d` (`14:26.69` wall, `2,589,460 KiB` / ~2.47 GiB peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `14:29.32` wall, `2,449,568 KiB` / ~2.34 GiB peak RSS — **exceeds `< 2.0 GB` target** due to expanded `compiler/*.krb` `11,104 LOC`).
-- **`compiler/*.krb`: 11,104 LOC** (`lexer.krb` 541, `parser.krb` 1694, `typecheck.krb` 2275, `verifier.krb` 3086, `pkg.krb` 1102, `codegen_c.krb` 1343, `kerbc_main.krb` 1063).
-- **`runtime/kerb_kernels.c`: 1,506 LOC** (within `<= 1,550` cap; `-Wall -Werror` clean in AVX2+FMA+OpenMP and scalar no-OpenMP modes).
-- **Explicit proof limits:** Stage 3 models `f32` as exact reals (`z3.Real`, not bit-exact IEEE-754 rounding; `f32` comparisons are forbidden in contracts). Mutual-recursion `decreases` is enforced under `--sandbox` (direct self-recursion is always enforced). All struct-slice aliasing paths (`box.v = a`, `let mut other = box`, `return box`) are closed by universal `kerb_clone_<StructName>(x)` deep-cloning plus Stage 3 callee may-mutate havoc.
+  `0e4759ad7141d248437a4388565f09f4ce167e91da7840ca850fb5d0acdeb344` (`18:07.95` wall, `2,514,956 KiB` / ~2.40 GiB peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `17:33.97` wall, `2,848,920 KiB` / ~2.72 GiB peak RSS — **exceeds `< 2.0 GB` target** due to expanded `compiler/*.krb` `11,128 LOC`; normal user builds ~200 MB).
+- **`compiler/*.krb`: 11,128 LOC** (`lexer.krb` 541, `parser.krb` 1694, `typecheck.krb` 2275, `verifier.krb` 3088, `pkg.krb` 1102, `codegen_c.krb` 1365, `kerbc_main.krb` 1063).
+- **`runtime/kerb_kernels.c`: 1,523 LOC** (within `<= 1,550` cap; `-Wall -Wextra -Werror` clean in AVX2+FMA+OpenMP and scalar no-OpenMP modes; ASan+LSan+UBSan clean).
+- **Explicit proof limits:** Stage 3 models `f32` as exact reals (`z3.Real`, not bit-exact IEEE-754 rounding; `f32` comparisons are forbidden in contracts). Mutual-recursion `decreases` is enforced under `--sandbox` (direct self-recursion is always enforced). All struct-slice aliasing paths (`box.v = a`, `let mut other = box`, `return box`, `boom(box, box, c)`) are closed by universal `kerb_clone_<StructName>(x)` deep-cloning, duplicate-arg cloning, and Stage 3 callee may-mutate havoc.
 - **Platform verification scope:** Linux x86-64 (`AVX2+FMA+OpenMP` & portable scalar no-OpenMP fallback) is **locally verified** with GCC 13.3.0; macOS ARM64 (`NEON` + scalar) and Windows MinGW (`_WIN32` `AVX2+FMA` + scalar) run via `.github/workflows/ci.yml` (`.github/workflows/ci.yml` `ubuntu-latest` now runs the full `pytest tests/` suite). CUDA/ROCm GPU backends remain unimplemented and hardware-gated.
 - **`build/kerbc-stage2` and output binaries link only `libc`/`libm`/`libgomp.so.1`** (plus vdso/ld) — zero Python, `libz3`, or `angr` linked at runtime.
 
@@ -90,10 +90,10 @@ kerbc check --freeze-contracts examples/safe_file_tool.krb examples/safe_file_to
 
 | Implementation | Median (ms) | vs Bounds-Checked C | vs Python 3 |
 | :--- | ---: | ---: | ---: |
-| **Kerb v2.6.1 (`z3`+`cvc5`+`angr`, unchecked)** | **132.89** | **2.85x** | **36.69x** |
-| Unproven bounds-checked C (`-O3`) | 378.13 | 1.00x | 12.89x |
-| Unproven raw pointer C (`-O3`) | 176.76 | 2.14x | 27.58x |
-| Python 3.12 | 4875.80 | 0.08x | 1.00x |
+| **Kerb v2.6.2 (`z3`+`cvc5`+`angr`, unchecked)** | **169.55** | **2.64x** | **38.75x** |
+| Unproven bounds-checked C (`-O3`) | 448.06 | 1.00x | 14.66x |
+| Unproven raw pointer C (`-O3`) | 206.98 | 2.16x | 31.75x |
+| Python 3.12 | 6570.51 | 0.07x | 1.00x |
 
 Verified identical output across all 4 variants: `checksum=167733 final_sum=812957`.
 

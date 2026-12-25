@@ -666,10 +666,18 @@ class CodeGen:
         is_user = expr.name not in BUILTINS
         c_name = BUILTIN_CALLS.get(expr.name, self.c_function_name(expr.name))
         parts: list[str] = []
+        seen_slice_idents: set[str] = set()
         for arg in expr.args:
             arg_c = self.gen_expr(arg)
             if is_user and isinstance(arg, FieldAccess):
                 arg_c = self._slice_clone_expr(self.infer(arg), arg, arg_c)
+            elif is_user and isinstance(arg, Ident):
+                arg_type = self.infer(arg)
+                if self._type_contains_slice(arg_type):
+                    if arg.name in seen_slice_idents:
+                        arg_c = self._clone_call_for_type(arg_type, arg_c)
+                    else:
+                        seen_slice_idents.add(arg.name)
             parts.append(arg_c)
         return f"{c_name}({', '.join(parts)})"
 

@@ -24,6 +24,7 @@
 #define kerb_popen _popen
 #define kerb_pclose _pclose
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -290,13 +291,18 @@ static KerbTensor kerb_view_tensor_dims(KerbWeights w, int64_t offset, int64_t r
 
 KerbToolResultWeights kerb_weights_open(KerbStr path) {
     KerbToolResultWeights result;
-    char *path_c = kerb_dup_cstr(path);
+    char *path_c;
     int64_t slot;
     const void *map = NULL;
     int64_t file_size = 0;
     result.is_ok = false;
     result.value = kerb_weights_handle(-1, 0);
+    if (!kerb_policy_path_ok(path)) {
+        result.err = kerb_str_literal("sandbox policy: path outside allowlist");
+        return result;
+    }
     result.err = kerb_str_literal("weights_open: cannot open file");
+    path_c = kerb_dup_cstr(path);
     if (path_c == NULL) {
         return result;
     }
@@ -830,18 +836,19 @@ static char *kerb_read_all(FILE *stream, int64_t *len_out) {
 
 KerbToolResultStr kerb_fs_read(KerbStr path) {
     KerbToolResultStr result;
-    char *path_c = kerb_dup_cstr(path);
+    char *path_c;
     FILE *stream;
     int64_t len = 0;
     char *buffer;
     result.is_ok = false;
     result.value.data = NULL;
     result.value.len = 0;
-    result.err = kerb_str_literal("fs_read: cannot read file");
     if (!kerb_policy_path_ok(path)) {
         result.err = kerb_str_literal("sandbox policy: path outside allowlist");
         return result;
     }
+    result.err = kerb_str_literal("fs_read: cannot read file");
+    path_c = kerb_dup_cstr(path);
     if (path_c == NULL) {
         return result;
     }
@@ -865,15 +872,16 @@ KerbToolResultStr kerb_fs_read(KerbStr path) {
 
 static KerbToolResultBool kerb_fs_write_mode(KerbStr path, KerbStr content, const char *mode) {
     KerbToolResultBool result;
-    char *path_c = kerb_dup_cstr(path);
+    char *path_c;
     FILE *stream;
     result.is_ok = false;
     result.value = false;
-    result.err = kerb_str_literal("fs_write: cannot write file");
     if (!kerb_policy_path_ok(path)) {
         result.err = kerb_str_literal("sandbox policy: path outside allowlist");
         return result;
     }
+    result.err = kerb_str_literal("fs_write: cannot write file");
+    path_c = kerb_dup_cstr(path);
     if (path_c == NULL || content.len < 0 || (content.len > 0 && content.data == NULL)) {
         free(path_c);
         return result;
@@ -908,7 +916,7 @@ KerbToolResultBool kerb_fs_append(KerbStr path, KerbStr content) {
 
 KerbToolResultStr kerb_exec_cmd(KerbStr cmd) {
     KerbToolResultStr result;
-    char *cmd_c = kerb_dup_cstr(cmd);
+    char *cmd_c;
     FILE *stream;
     int64_t len = 0;
     char *buffer;
@@ -916,11 +924,12 @@ KerbToolResultStr kerb_exec_cmd(KerbStr cmd) {
     result.is_ok = false;
     result.value.data = NULL;
     result.value.len = 0;
-    result.err = kerb_str_literal("exec_cmd: command failed");
     if (!kerb_policy_cmd_ok(cmd)) {
         result.err = kerb_str_literal("sandbox policy: command outside allowlist");
         return result;
     }
+    result.err = kerb_str_literal("exec_cmd: command failed");
+    cmd_c = kerb_dup_cstr(cmd);
     if (cmd_c == NULL) {
         return result;
     }
@@ -1292,6 +1301,13 @@ KerbStr kerb_int_to_str(int64_t n) {
 
 KerbToolResultStr kerb_env_get(KerbStr name) {
     KerbToolResultStr result;
+    if (g_policy_enabled) {
+        result.is_ok = false;
+        result.value.data = NULL;
+        result.value.len = 0;
+        result.err = kerb_str_literal("sandbox policy: env_get forbidden");
+        return result;
+    }
     char *name_c = kerb_dup_cstr(name);
     const char *val = name_c != NULL ? getenv(name_c) : NULL;
     free(name_c);
@@ -1387,6 +1403,7 @@ static bool kerb_policy_argv_ok(KerbStr prog, KerbSlice args) {
             if (!cmd->allow_path_args || !kerb_policy_path_ok(a)) return false;
         }
     }
+    if (cmd->nsubcommands > 0 && !seen_sub) return false;
     return true;
 }
 
@@ -1483,7 +1500,7 @@ KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args) {
     if (stream != NULL) fclose(stream); else close(fds[0]);
     int status = -1;
     while (waitpid(pid, &status, 0) < 0) {
-        break;
+        if (errno != EINTR) break;
     }
     if (buffer != NULL && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         result.is_ok = true;

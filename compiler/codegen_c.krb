@@ -533,6 +533,23 @@ fn cg_expr_inner(c Compiler, cg CGState, e int, depth int) str
     return "0"
 }
 
+fn cg_ident_seen_before(c Compiler, list_head int, stop_node int, name str) bool {
+    let mut cur = list_head
+    let mut steps = 0
+    while cur >= 0 && cur != stop_node && steps < 64
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let av = ls_val(c, cur)
+        if av >= 0 && node_kind(c, av) == 134 && node_s(c, av) == name {
+            return true
+        }
+        cur = ls_next(c, cur)
+        steps = steps + 1
+    }
+    return false
+}
+
 fn cg_call_expr(c Compiler, cg CGState, e int, depth int) str
     requires depth >= 0 && depth < 128
 {
@@ -555,6 +572,11 @@ fn cg_call_expr(c Compiler, cg CGState, e int, depth int) str
         let mut a_s = cg_expr_sub(c, cg, av, depth + 1)
         if is_user && node_kind(c, av) == 137 {
             a_s = cg_maybe_slice_clone(c, cg, nd_ty(c, av), av, a_s)
+        } else if is_user && node_kind(c, av) == 134 {
+            let aty = nd_ty(c, av)
+            if cg_ty_contains_slice(c, cg, aty, 0) && cg_ident_seen_before(c, node_a(c, e), ac, node_s(c, av)) {
+                a_s = cg_maybe_slice_clone(c, cg, aty, av, a_s)
+            }
         }
         args_s = safe_cat(args_s, a_s)
         first = false

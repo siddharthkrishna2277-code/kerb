@@ -16,7 +16,7 @@ from src.pkg import PackageError, pkg_init, pkg_install, pkg_list, pkg_verify
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import SandboxPolicy, SandboxPolicyCmd, VerificationError, expr_to_string, verify
 
-VERSION = "2.6.1"
+VERSION = "2.6.2"
 
 _PIPELINE_ERRORS = (LexError, ParseError, PackageError, TypeCheckError, VerificationError, OSError)
 _BAD_PROG_CHARS = set("/\\ \t\r\n\x00;&|$`<>()'\"")

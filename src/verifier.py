@@ -1548,7 +1548,7 @@ class Verifier:
                     return z3.BoolVal(False)
                 return z3.Or([key_id == self.literal_str_id(v) for v in values])
 
-            if expr.name in ("fs_read", "fs_write", "fs_append"):
+            if expr.name in ("fs_read", "fs_write", "fs_append", "weights_open"):
                 target_id = arg_syms[0].sym_id
                 cond = (
                     z3.Or([
@@ -1563,6 +1563,12 @@ class Verifier:
                     expr.span,
                     f"--sandbox: '{expr.name}' requires a proven path_safe(...) guard"
                     + (" under the host --policy allowlist" if policy is not None else ""),
+                )
+            elif expr.name == "env_get":
+                self.prove_unsat(
+                    z3.BoolVal(True),
+                    expr.span,
+                    "--sandbox: 'env_get' is forbidden under host sandbox policy",
                 )
             elif expr.name in ("exec_cmd", "exec_cmd_status"):
                 self.prove_unsat(

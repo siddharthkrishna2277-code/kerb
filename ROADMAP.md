@@ -341,6 +341,14 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
+### `v2.6.2` — Sandbox Audit Closure (5 Surgical Fixes) ✅
+
+* **Duplicate-Argument Cloning (`src/codegen_c.py`, `compiler/codegen_c.krb`):** Tracked `Ident` args whose type contains `Slice<T>` in `gen_call` / `cg_call_expr` (zero-allocation `cg_ident_seen_before` helper in Kerb); duplicate occurrences (e.g., `boom(b, b, c)` / `boom(s, s, c)`) deep-clone via `kerb_clone_<StructName>` / `kerb_slice_clone_*` with zero overhead on single-occurrence calls.
+* **Policy Guard & Leak Hardening (`runtime/kerb_kernels.c`, `src/verifier.py`, `compiler/verifier.krb`):** Added `weights_open` to Stage 3 `--sandbox` `path_safe` enforcement and runtime `kerb_weights_open`; forbade `env_get` at Stage 3 under `--sandbox` and in `kerb_env_get` under `g_policy_enabled`; moved policy checks ahead of `kerb_dup_cstr` in `kerb_weights_open`, `kerb_fs_read`, `kerb_fs_write_mode`, and `kerb_exec_cmd` (zero-leak ASan+LSan+UBSan verified); added `#include <errno.h>` + `EINTR` retry loop on `waitpid`; and required `seen_sub` in `kerb_policy_argv_ok` when `allowed_subcommands` is non-empty.
+* **Gate Metrics & Fixed-Point Bootstrap:** **395 tests passing** (`pytest tests/` incl. `tests/test_hardening_v262.py` 4/4 and `tests/test_soundness_fuzz.py` **0 / 64 false accepts**); Stage 1 vs. Stage 2 C99 `sha256sum` match: `0e4759ad7141d248437a4388565f09f4ce167e91da7840ca850fb5d0acdeb344`; Stage 1 build `17:33.97` at `2,848,920 KiB` peak RSS; Stage 2 build `18:07.95` at `2,514,956 KiB` (~2.40 GiB peak RSS — exceeds `< 2.0 GB` budget; normal user builds ~200 MB); `compiler/*.krb` at `11,128` LOC, `runtime/kerb_kernels.c` at `1,523` LOC (`<= 1,550` budget, `-Wall -Wextra -Werror` clean in AVX2+FMA+OpenMP and scalar no-OpenMP modes); `slice_pipeline` benchmark `169.55 ms` (**2.64x** vs bounds-checked C `-O3`, **38.75x** vs Python 3.12, `checksum=167733 final_sum=812957`).
+
+---
+
 ## Hardware-Gated Future Work
 
 * **Optional `dlopen` GPU Compute Backends (CUDA + ROCm):** Unimplemented and explicitly **hardware-gated** behind the `KerbTensor` handle ABI until real NVIDIA/AMD hardware is available to run end-to-end `< 1e-5` numerical parity verification against CPU AVX2/OpenMP.

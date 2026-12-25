@@ -193,13 +193,13 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v2.6.1 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.6.1 & hardware-gated GPU future work)
+├── SPEC.md                   # Formal v2.6.2 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.6.2 & hardware-gated GPU future work)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
 ├── SKILL.md                  # Coding-agent guide (contracts, --sandbox --policy, exec_argv, spec fn, kerbc pkg, --freeze-contracts)
-├── kerbc.py                  # Python bootstrap CLI driver (v2.6.1)
+├── kerbc.py                  # Python bootstrap CLI driver (v2.6.2)
 ├── .github/workflows/ci.yml  # Cross-platform CI matrix (ubuntu-latest full pytest, macos-latest, windows-latest)
-├── compiler/                 # Self-hosted Kerb v2.6.1 compiler written in Kerb
+├── compiler/                 # Self-hosted Kerb v2.6.2 compiler written in Kerb
 │   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state (131,072 tokens)
 │   ├── parser.krb            # Recursive-descent parser, module loader & lockfile-verified pkg imports
 │   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker (1,024 fns)
@@ -253,30 +253,31 @@ kerb/
     ├── test_cross_platform.py # Scalar/no-OpenMP, AVX2-vs-scalar parity, OS/arch flags, non-ELF fail-closed (v2.5)
     ├── test_hardening_v26.py  # v2.6.0 soundness & sandbox closure tests (16 tests)
     ├── test_hardening_v261.py # v2.6.1 struct-slice deep-clone, havoc & TOML policy tests (6 tests)
-    └── test_soundness_fuzz.py # 62-mutation soundness fuzzing suite across Stages 1/3/6, pkg & policy (v2.1–v2.6.1)
+    ├── test_hardening_v262.py # v2.6.2 duplicate-arg clone, weights_open/env_get policy, ASan leaks & subcmd (4 tests)
+    └── test_soundness_fuzz.py # 64-mutation soundness fuzzing suite across Stages 1/3/6, pkg & policy (v2.1–v2.6.2)
 ```
 
 ---
 
 ## 6. Trusted Computing Base (TCB) & Self-Hosting Architecture
 
-Kerb is transparent about what is machine-checked versus what is trusted in v2.6.1:
+Kerb is transparent about what is machine-checked versus what is trusted in v2.6.2:
 
 * **Machine-Checked:**
   * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), string byte/slice bounds (`0 <= i < str_len(s)` and `0 <= start <= end <= str_len(s)`), CLI argument bounds (`0 <= i < arg_count()`), struct field invariants, 2D/3D/4D tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, or dual-solver `z3` + `cvc5` consensus under `--dual-solver` in Stage 3) — including the self-hosted `compiler/*.krb` compiler itself.
   * All compiled Kerb functions' real x86-64 machine code against the same contracts, loop cut-points, and proven-unchecked slice backing-buffer bounds, with no reachable crash/invalid path (`angr`, Stage 6) — including `build/kerbc-stage1` and `build/kerbc-stage2`.
-* **Trusted / Manually Audited in v2.6.1:**
+* **Trusted / Manually Audited in v2.6.2:**
   1. `compiler/*.krb` (verified through Stages 1–6 via fixed-point bootstrap) and the thin Python bootstrap/Stage 6 driver (`src/verify_binary.py`, `kerbc.py`).
-  2. `kerb_kernels.{h,c}` (compact C99/AVX2/OpenMP math, unchecked inline slice accessors + slice arena, CLI/env/string stdlib & scanning, POSIX/`_WIN32` syscalls, and baked read-only `KerbPolicyCmd` / `kerb_policy_roots[]` sandbox enforcement) — trusted in Stage 6 by hooking kernel calls as contracts and verifying slice memory bounds on inlined `g_kerb_slice_ptrs` loads/stores. Its fixed-capacity arenas (`64` weights / `1024` tensors / `65536` slices / `1048576` allocated strings, never freed during a process) are part of this trusted assumption; slice and string OOM or arena exhaustion fails closed via immediate `abort()`.
+  2. `kerb_kernels.{h,c}` (compact C99/AVX2/OpenMP math, unchecked inline slice accessors + slice arena, CLI/env/string stdlib & scanning, POSIX/`_WIN32` syscalls, and baked read-only `KerbPolicyCmd` / `kerb_policy_roots[]` sandbox enforcement with zero-leak pre-alloc policy checks, `weights_open` root checks, forbidden `env_get`, required subcommands, and `EINTR`-safe `waitpid`) — trusted in Stage 6 by hooking kernel calls as contracts and verifying slice memory bounds on inlined `g_kerb_slice_ptrs` loads/stores. Its fixed-capacity arenas (`64` weights / `1024` tensors / `65536` slices / `1048576` allocated strings, never freed during a process) are part of this trusted assumption; slice and string OOM or arena exhaustion fails closed via immediate `abort()`.
   3. Native `z3` solver (and optional `cvc5` solver under `--dual-solver`), the system C compiler/linker (`gcc`/`clang` + OpenMP `libgomp`), and `angr`'s symbolic execution engine.
-* **Fixed-Point Self-Hosting Bootstrap, Dual-Solver & Proven-Unchecked Lowering (`v2.0`–`v2.6.1`):** `compiler/*.krb` implements Stages 1–5 natively in verified Kerb (emitting portable `(set-logic ALL)` SMT-LIB2 to the native `z3` CLI — and independently to `cvc5` under `--dual-solver` — for Stage 3, streaming deterministic C99 with zero-cost `kerb_slice_{get,set}_*_unchecked` accessors for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
+* **Fixed-Point Self-Hosting Bootstrap, Dual-Solver & Proven-Unchecked Lowering (`v2.0`–`v2.6.2`):** `compiler/*.krb` implements Stages 1–5 natively in verified Kerb (emitting portable `(set-logic ALL)` SMT-LIB2 to the native `z3` CLI — and independently to `cvc5` under `--dual-solver` — for Stage 3, streaming deterministic C99 with zero-cost `kerb_slice_{get,set}_*_unchecked` accessors for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
 
 ---
 
-## 7. Known Limits & Hardware-Gated Future Work (Post-`v2.6.1`)
+## 7. Known Limits & Hardware-Gated Future Work (Post-`v2.6.2`)
 
-With `v2.6.1`, all 3 remaining struct-slice aliasing holes (`box.v = a`, `let mut other = box`, `return box`) are closed by universal `kerb_clone_<StructName>(x)` deep-cloning plus Stage 3 callee may-mutate havoc (zero secret allowlists), and `--sandbox --policy <file.toml>` enforces a host-controlled, baked read-only deny-by-default allowlist (`KerbPolicyCmd` + `kerb_policy_roots[]`, forbidding legacy `exec_cmd`/`exec_cmd_status` and normalizing `//`). Remaining explicit boundaries:
-* **Self-build peak RSS (`v2.6.1`):** Stage 1 (`2,449,568 KiB`) and Stage 2 (`2,589,460 KiB` / ~2.47 GiB) fixed-point self-builds currently exceed the `< 2.0 GB` budget due to `compiler/*.krb` growing to `11,104 LOC` (`verifier.krb` 3,086 LOC).
+With `v2.6.2`, duplicate-argument aliasing (`boom(b, b, c)` / `boom(s, s, c)`), `weights_open` sandbox guarding, `env_get` sandbox restriction, zero-leak policy denials, `waitpid` `EINTR` retry, and required subcommand checking (`seen_sub`) are closed in lockstep across `src/`, `compiler/*.krb`, and `runtime/kerb_kernels.c`. Remaining explicit boundaries:
+* **Self-build peak RSS (`v2.6.2`):** Stage 1 (`2,848,920 KiB` / ~2.72 GiB) and Stage 2 (`2,514,956 KiB` / ~2.40 GiB) fixed-point self-builds currently exceed the `< 2.0 GB` budget due to `compiler/*.krb` growing to `11,128 LOC` (`verifier.krb` 3,088 LOC); normal user builds stay ~200 MB.
 * **Mutual-recursion `decreases`:** Enforced under `--sandbox` (not unconditionally) because `compiler/*.krb` contains 117 mutually recursive `*_sub` functions.
 * **`f32` exact real model:** Stage 3 models `f32` as `z3.Real` (no bit-exact IEEE-754 rounding); `f32` comparisons remain forbidden in contracts.
 * **Hardware-Gated GPU Plane B Seams (`dlopen` CUDA + ROCm):** Unimplemented until real NVIDIA/AMD GPUs are available to verify `< 1e-5` numerical parity against CPU AVX2/OpenMP.

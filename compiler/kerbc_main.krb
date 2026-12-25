@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.6.1 CLI Driver (Stages 1-6 + kerbc pkg)
+// Self-hosted Kerb v2.6.2 CLI Driver (Stages 1-6 + kerbc pkg)
 
 import "pkg.krb"
 import "codegen_c.krb"
@@ -1008,7 +1008,7 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.6.1\n")
+            print("kerbc 2.6.2\n")
             return 0
         }
         if a == "--json" {

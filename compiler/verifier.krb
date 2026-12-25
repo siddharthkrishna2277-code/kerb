@@ -1860,9 +1860,11 @@ fn check_sandbox_call(c Compiler, v VState, e int, fname str, margs Slice<int>, 
     requires margs.len >= 64
 {
     if c.meta.len <= 16 || c.meta[16] == 0 || vget_int(v, 7) == 0 || c.diag.len <= 14 { return 0 }
-    if (fname == "fs_read" || fname == "fs_write" || fname == "fs_append") && argc >= 1 {
+    if (fname == "fs_read" || fname == "fs_write" || fname == "fs_append" || fname == "weights_open") && argc >= 1 {
         let d = v_sandbox_disj2(c, v, 21, 21200, 21900, sym_s2(v, margs[0]), c.diag[12])
         queue_obligation(v, d, node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' requires a proven path_safe(...) guard"))
+    } else if fname == "env_get" {
+        queue_obligation(v, "false", node_file(c, e), node_line(c, e), "--sandbox: 'env_get' is forbidden under host sandbox policy")
     } else if (fname == "exec_cmd" || fname == "exec_cmd_status") && argc >= 1 {
         queue_obligation(v, "false", node_file(c, e), node_line(c, e), safe_cat3("--sandbox: legacy shell execution '", fname, "' is forbidden; use shell-less exec_argv with argv_allowed"))
     } else if fname == "exec_argv" && argc >= 2 {

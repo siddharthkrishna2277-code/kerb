@@ -746,4 +746,20 @@ def test_sandbox_policy_and_havoc_mutation_suite_zero_false_accepts(tmp_path):
     )
     assert subprocess.run([*compiler, "check", "--sandbox", "--policy", str(pol), str(root_esc)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
 
+    # 5. Unguarded weights_open rejected under --sandbox --policy
+    w_esc = tmp_path / "mut_weights_escape.krb"
+    w_esc.write_text(
+        'fn main() int { match weights_open("/etc/passwd") { ok(w) => { return 0 } err(e) => { return 1 } } }\n',
+        encoding="utf-8",
+    )
+    assert subprocess.run([*compiler, "check", "--sandbox", "--policy", str(pol), str(w_esc)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
+
+    # 6. env_get forbidden under --sandbox --policy
+    env_esc = tmp_path / "mut_env_escape.krb"
+    env_esc.write_text(
+        'fn main() int { match env_get("PATH") { ok(s) => { return 0 } err(e) => { return 1 } } }\n',
+        encoding="utf-8",
+    )
+    assert subprocess.run([*compiler, "check", "--sandbox", "--policy", str(pol), str(env_esc)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
+
 

@@ -46,12 +46,12 @@ def test_offline_install_smoke_and_uninstall(tmp_path: Path):
     skill_md = prefix / "SKILL.md"
     assert skill_md.is_file() and skill_md.stat().st_size > 0
     assert str(skill_md) in install.stdout
-    assert "kerbc 2.6.1" in install.stdout
+    assert "kerbc 2.6.2" in install.stdout
     assert "[VERIFIED]" in install.stdout
 
     ver = subprocess.run([str(kerbc), "--version"], capture_output=True, text=True, timeout=30)
     assert ver.returncode == 0, ver.stderr
-    assert ver.stdout.strip() == "kerbc 2.6.1"
+    assert ver.stdout.strip() == "kerbc 2.6.2"
 
     chk = subprocess.run(
         [str(kerbc), "check", str(prefix / "repo" / "examples" / "linear_layer.krb")],
