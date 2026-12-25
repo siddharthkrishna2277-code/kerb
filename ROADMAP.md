@@ -333,6 +333,14 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
+### `v2.6.1` — Final Soundness & Policy Sandbox Closure ✅
+
+* **Universal Struct-Slice Deep-Cloning & Stage 3 Callee Havoc (`src/`, `compiler/*.krb`):** Removed shared struct-copy aliasing patterns (`let mut st = c`) from `compiler/*.krb` (zero secret allowlists), emitted `kerb_clone_<StructName>(x)` deep-cloners for every slice-containing user `struct` (cloning on `box.v = a`, `let`/`assign`, `return`, `StructLit`, and `FieldAccess` user args), and added per-parameter may-mutate bitmask havoc in Stage 3 (preserving `.len`). All 3 re-audit crash reproducers (`field_assign.krb`, `struct_copy.krb`, `struct_ret.krb`) pass native `./build/kerbc-stage2 build --dual-solver` and exit `0` with `a[0] == 0` / `box.v[0] == 0`.
+* **Host-Enforced `--sandbox --policy <file.toml>` (`runtime/kerb_kernels.{h,c}`, `kerbc.py`, `src/`, `compiler/*.krb`):** Required strict TOML `--policy <file.toml>` whenever `--sandbox` is passed (`[sandbox]` `allowed_roots` + `[[sandbox.allow_cmd]]` with `prog`, `allowed_subcommands`, `allowed_flags`, `allow_path_args`). Forbidden legacy `exec_cmd`/`exec_cmd_status` at Stage 3 under `--sandbox`. Baked static read-only `kerb_policy_roots[]` / `KerbPolicyCmd` tables into C99 via 4-arg `kerb_set_sandbox_policy`. Normalized repeated slashes (`//` → `/`) in `kerb_resolve_nearest`, enforced `allowed_roots` inside `kerb_path_safe` (blocking `path_safe("/", "/etc/passwd")`), and enforced deny-by-default allowlisting (rejecting leading `'`/`"` args too) in `kerb_argv_allowed` / `kerb_exec_argv`.
+* **Gate Metrics & Fixed-Point Bootstrap:** **391 tests passing** (`pytest tests/` incl. `tests/test_hardening_v261.py` 6/6 and `tests/test_soundness_fuzz.py` **0 / 62 false accepts**); Stage 1 vs. Stage 2 C99 `sha256sum` match: `c1d0b70fba1785cfe205c0e1b05501d522c047c27646d56273e8b3636ac6090d`; Stage 1 build `14:29.32` at `2,449,568 KiB` peak RSS; Stage 2 build `14:26.69` at `2,589,460 KiB` (~2.47 GiB peak RSS — **exceeds `< 2.0 GB` budget**, tracked explicitly for approval/follow-up); `compiler/*.krb` at `11,104` LOC, `runtime/kerb_kernels.c` at `1,506` LOC (`<= 1,550` budget, `-Wall -Werror` clean in AVX2+FMA+OpenMP and scalar no-OpenMP modes); `slice_pipeline` benchmark `132.89 ms` (**2.85x** vs bounds-checked C `-O3`, **36.69x** vs Python 3.12, `checksum=167733 final_sum=812957`).
+
+---
+
 ## Hardware-Gated Future Work
 
 * **Optional `dlopen` GPU Compute Backends (CUDA + ROCm):** Unimplemented and explicitly **hardware-gated** behind the `KerbTensor` handle ABI until real NVIDIA/AMD hardware is available to run end-to-end `< 1e-5` numerical parity verification against CPU AVX2/OpenMP.

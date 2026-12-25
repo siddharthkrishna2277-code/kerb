@@ -122,6 +122,12 @@ def test_freeze_contracts_rejects_added_requires(tmp_path: Path):
 
 
 def test_sandbox_compulsory_guards(tmp_path: Path):
+    policy = tmp_path / "sandbox.toml"
+    policy.write_text(
+        '[sandbox]\nallowed_roots = ["/tmp/workspace"]\n\n'
+        '[[sandbox.allow_cmd]]\nprog = "printf"\nallowed_subcommands = []\nallowed_flags = []\nallow_path_args = true\n',
+        encoding="utf-8",
+    )
     cases = [
         (
             "unguarded_write",
@@ -155,7 +161,7 @@ def test_sandbox_compulsory_guards(tmp_path: Path):
         ),
         (
             "guarded_write",
-            'fn w(r str, p str) int requires path_safe(r, p) && str_len(p) > 0 { match fs_write(p, "ok") { ok(b) => { return 0 } err(e) => { return 1 } } }\nfn main() int { return 0 }\n',
+            'fn w(p str) int requires path_safe("/tmp/workspace", p) && str_len(p) > 0 { match fs_write(p, "ok") { ok(b) => { return 0 } err(e) => { return 1 } } }\nfn main() int { return 0 }\n',
             0,
         ),
         (
@@ -169,7 +175,7 @@ def test_sandbox_compulsory_guards(tmp_path: Path):
         krb.write_text(src, encoding="utf-8")
         for cname, cli in _compilers():
             res = subprocess.run(
-                [*cli, "check", "--sandbox", str(krb)],
+                [*cli, "check", "--sandbox", "--policy", str(policy), str(krb)],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
@@ -270,6 +276,8 @@ def test_recursive_termination_decreases(tmp_path: Path):
         "fn main() int { return 0 }\n",
         encoding="utf-8",
     )
+    dummy_pol = tmp_path / "dummy_policy.toml"
+    dummy_pol.write_text('[sandbox]\nallowed_roots = ["/tmp/workspace"]\n', encoding="utf-8")
     for cname, cli in _compilers():
         r1 = subprocess.run([*cli, "check", str(inf_no_dec)], cwd=ROOT, capture_output=True, text=True, timeout=60)
         assert r1.returncode == 1 and "decreases" in (r1.stdout + r1.stderr), f"{cname} inf_no_dec: {r1.stdout}{r1.stderr}"
@@ -280,8 +288,292 @@ def test_recursive_termination_decreases(tmp_path: Path):
         r3 = subprocess.run([*cli, "check", str(good_rec)], cwd=ROOT, capture_output=True, text=True, timeout=60)
         assert r3.returncode == 0, f"{cname} good_rec: {r3.stdout}{r3.stderr}"
 
-        r4 = subprocess.run([*cli, "check", "--sandbox", str(mutual_no_dec)], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        r4 = subprocess.run([*cli, "check", "--sandbox", "--policy", str(dummy_pol), str(mutual_no_dec)], cwd=ROOT, capture_output=True, text=True, timeout=60)
         assert r4.returncode == 1 and "decreases" in (r4.stdout + r4.stderr), f"{cname} mutual_no_dec: {r4.stdout}{r4.stderr}"
+
+
+FIELD_ASSIGN_ALIAS_SRC = """struct Box { v Slice<int> }
+
+fn main() int {
+    let mut a = slice_zeros_int(4)
+    let mut c = slice_zeros_int(4)
+    let mut box = Box { v: slice_zeros_int(4) }
+    box.v = a
+    box.v[0] = 100000000
+    c[a[0]] = 7
+    if a[0] == 0 && box.v[0] == 100000000 && c[0] == 7 {
+        return 0
+    }
+    return 1
+}
+"""
+
+STRUCT_COPY_ALIAS_SRC = """struct Box { v Slice<int> }
+
+fn main() int {
+    let mut a = slice_zeros_int(4)
+    let mut c = slice_zeros_int(4)
+    let mut box = Box { v: a }
+    let mut other = box
+    other.v[0] = 100000000
+    c[box.v[0]] = 7
+    if box.v[0] == 0 && other.v[0] == 100000000 && c[0] == 7 {
+        return 0
+    }
+    return 1
+}
+"""
+
+RETURNED_STRUCT_ALIAS_SRC = """struct Box { v Slice<int> }
+
+fn same(b Box) Box ensures result.v.len == b.v.len { return b }
+
+fn main() int {
+    let mut c = slice_zeros_int(4)
+    let mut box = Box { v: slice_zeros_int(4) }
+    let mut other = same(box)
+    other.v[0] = 100000000
+    c[box.v[0]] = 7
+    if box.v[0] == 0 && other.v[0] == 100000000 && c[0] == 7 {
+        return 0
+    }
+    return 1
+}
+"""
+
+NESTED_STRUCT_ALIAS_SRC = """struct Inner { v Slice<int> }
+struct Outer { inner Inner }
+
+fn main() int {
+    let mut a = slice_zeros_int(4)
+    let mut c = slice_zeros_int(4)
+    let mut outer = Outer { inner: Inner { v: a } }
+    let mut other = outer
+    let mut inn = other.inner
+    inn.v[0] = 100000000
+    c[outer.inner.v[0]] = 7
+    if outer.inner.v[0] == 0 && inn.v[0] == 100000000 && c[0] == 7 {
+        return 0
+    }
+    return 1
+}
+"""
+
+CALLEE_DIRECT_MUTATION_SRC = """struct Box { v Slice<int> }
+
+fn poison(b Box) int
+    requires b.v.len >= 1
+{
+    b.v[0] = 100000000
+    return 0
+}
+
+fn main() int {
+    let mut c = slice_zeros_int(4)
+    let mut box = Box { v: slice_zeros_int(4) }
+    let mut r = poison(box)
+    c[box.v[0]] = 7
+    if box.v[0] == 0 && c[0] == 7 {
+        return 0
+    }
+    return 1
+}
+"""
+
+CALLEE_COPY_MUTATION_SRC = """struct Box { v Slice<int> }
+
+fn poison(b Box) int
+    requires b.v.len >= 1
+{
+    let mut x = b
+    x.v[0] = 100000000
+    return 0
+}
+
+fn main() int {
+    let mut c = slice_zeros_int(4)
+    let mut box = Box { v: slice_zeros_int(4) }
+    let mut r = poison(box)
+    c[box.v[0]] = 7
+    if box.v[0] == 0 && c[0] == 7 {
+        return 0
+    }
+    return 1
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "label,src",
+    [
+        ("field_assign", FIELD_ASSIGN_ALIAS_SRC),
+        ("struct_copy", STRUCT_COPY_ALIAS_SRC),
+        ("returned_struct", RETURNED_STRUCT_ALIAS_SRC),
+        ("nested_struct", NESTED_STRUCT_ALIAS_SRC),
+        ("callee_copy", CALLEE_COPY_MUTATION_SRC),
+    ],
+)
+def test_struct_slice_aliasing_reproducers_v261(tmp_path: Path, label: str, src: str):
+    krb = tmp_path / f"{label}.krb"
+    krb.write_text(src, encoding="utf-8")
+    for cname, cli in _compilers():
+        out = tmp_path / f"{label}_{cname}"
+        build = subprocess.run(
+            [*cli, "build", "--dual-solver", str(krb), "-o", str(out)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert build.returncode == 0, f"{cname} build failed on {label}:\n{build.stderr}\n{build.stdout}"
+        assert "[VERIFIED]" in build.stdout
+        run = subprocess.run([str(out)], capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0, f"{cname} binary failed or crashed on {label}: rc={run.returncode}"
+
+
+def test_callee_direct_struct_mutation_havoc_rejected(tmp_path: Path):
+    krb = tmp_path / "callee_direct.krb"
+    krb.write_text(CALLEE_DIRECT_MUTATION_SRC, encoding="utf-8")
+    for cname, cli in _compilers():
+        res = subprocess.run(
+            [*cli, "check", str(krb)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res.returncode == 1, f"{cname} accepted direct callee mutation:\n{res.stdout}\n{res.stderr}"
+
+
+def test_sandbox_policy_allowlist(tmp_path: Path):
+    ws = str((tmp_path / "workspace").resolve())
+    policy = tmp_path / "policy.toml"
+    policy.write_text(
+        f'[sandbox]\nallowed_roots = ["{ws}"]\n\n'
+        '[[sandbox.allow_cmd]]\nprog = "printf"\nallowed_subcommands = []\nallowed_flags = []\nallow_path_args = true\n',
+        encoding="utf-8",
+    )
+    cases = [
+        (
+            "policy_ok_write",
+            f'fn main() int {{ if path_safe("{ws}", "{ws}/out.txt") {{ match fs_write("{ws}/out.txt", "hi") {{ ok(b) => {{ return 0 }} err(e) => {{ return 1 }} }} }} return 2 }}\n',
+            0,
+        ),
+        (
+            "policy_bad_root",
+            'fn main() int { if path_safe("elsewhere", "elsewhere/out.txt") { match fs_write("elsewhere/out.txt", "hi") { ok(b) => { return 0 } err(e) => { return 1 } } } return 2 }\n',
+            1,
+        ),
+        (
+            "policy_var_root",
+            'fn w(r str, p str) int requires path_safe(r, p) && str_len(p) > 0 { match fs_write(p, "ok") { ok(b) => { return 0 } err(e) => { return 1 } } }\nfn main() int { return 0 }\n',
+            1,
+        ),
+        (
+            "policy_bad_cmd",
+            'fn main() int { if cmd_allowed("echo ", "echo hi") { match exec_cmd("echo hi") { ok(s) => { return 0 } err(e) => { return 1 } } } return 2 }\n',
+            1,
+        ),
+        (
+            "policy_bad_argv",
+            'fn main() int { let args = slice_zeros_str(1)\n if argv_allowed("echo", args, "echo") { match exec_argv("echo", args) { ok(s) => { return 0 } err(e) => { return 1 } } } return 2 }\n',
+            1,
+        ),
+        (
+            "policy_ok_argv",
+            'fn main() int { let args = slice_zeros_str(1)\n if argv_allowed("printf", args, "printf") { match exec_argv("printf", args) { ok(s) => { return 0 } err(e) => { return 1 } } } return 2 }\n',
+            0,
+        ),
+        (
+            "policy_implies_sandbox",
+            f'fn main() int {{ match fs_write("{ws}/out.txt", "hi") {{ ok(b) => {{ return 0 }} err(e) => {{ return 1 }} }} }}\n',
+            1,
+        ),
+    ]
+    for name, src, want_rc in cases:
+        krb = tmp_path / f"{name}.krb"
+        krb.write_text(src, encoding="utf-8")
+        for cname, cli in _compilers():
+            res = subprocess.run(
+                [*cli, "check", "--sandbox", "--policy", str(policy), str(krb)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert res.returncode == want_rc, (
+                f"{cname} --policy mismatch on {name}: got {res.returncode}, want {want_rc}\n"
+                f"stdout={res.stdout}\nstderr={res.stderr}"
+            )
+    # Missing / malformed policy files fail closed at Stage 1.
+    ok_krb = tmp_path / "policy_ok_write.krb"
+    bad_policy = tmp_path / "bad_policy.toml"
+    bad_policy.write_text("allow everything\n", encoding="utf-8")
+    for cname, cli in _compilers():
+        for pol in (tmp_path / "missing_policy.toml", bad_policy):
+            res = subprocess.run(
+                [*cli, "check", "--sandbox", "--policy", str(pol), str(ok_krb)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert res.returncode == 1, f"{cname} accepted bad policy {pol}"
+            assert "policy" in (res.stdout + res.stderr).lower()
+
+
+def test_sandbox_policy_runtime_enforcement(tmp_path: Path):
+    cc = shutil.which("gcc") or shutil.which("cc")
+    assert cc is not None
+    c_src = tmp_path / "policy_audit.c"
+    c_src.write_text(
+        r"""
+#include "kerb_kernels.h"
+#include <stdio.h>
+#include <string.h>
+
+static KerbStr ks(const char *s) { return (KerbStr){s, (int64_t)strlen(s)}; }
+
+int main(void) {
+    int fail = 0;
+    static const char *const roots[] = {"workspace"};
+    static const char *const subs[] = {"status", "diff", "log"};
+    static const char *const flags[] = {"--stat", "--oneline"};
+    static const KerbPolicyCmd cmds[] = {
+        {"git", subs, 3, flags, 2, true}
+    };
+    kerb_set_sandbox_policy(roots, 1, cmds, 1);
+    if (kerb_path_safe(ks("/"), ks("/etc/passwd"))) { fprintf(stderr, "policy allowed path_safe(/, /etc/passwd)\n"); fail++; }
+    KerbToolResultBool w = kerb_fs_write(ks("outside.txt"), ks("x"));
+    if (w.is_ok) { fprintf(stderr, "policy allowed outside write\n"); fail++; }
+    KerbToolResultStr r = kerb_exec_cmd(ks("echo hi"));
+    if (r.is_ok) { fprintf(stderr, "policy allowed exec_cmd\n"); fail++; }
+    if (kerb_exec_cmd_status(ks("echo hi")) != -1) { fprintf(stderr, "policy allowed exec_cmd_status\n"); fail++; }
+    KerbSlice args = kerb_slice_zeros_str(1);
+    kerb_slice_set_str(args, 0, ks("hi"));
+    KerbToolResultStr a = kerb_exec_argv(ks("echo"), args);
+    if (a.is_ok) { fprintf(stderr, "policy allowed exec_argv echo\n"); fail++; }
+    KerbToolResultBool okw = kerb_fs_write(ks("workspace/out.txt"), ks("hi"));
+    if (!okw.is_ok) { fprintf(stderr, "policy denied allowed write: %s\n", okw.err.data); fail++; }
+    KerbSlice gok = kerb_slice_zeros_str(2);
+    kerb_slice_set_str(gok, 0, ks("status"));
+    kerb_slice_set_str(gok, 1, ks("--stat"));
+    if (!kerb_argv_allowed(ks("git"), gok, ks("git"))) { fprintf(stderr, "policy denied git status --stat\n"); fail++; }
+    return fail;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "policy_audit"
+    build = subprocess.run(
+        [cc, "-std=c99", "-O2", "-Wall", "-Werror", f"-I{RUNTIME_DIR}", str(KERNEL_C), str(c_src), "-lm", "-o", str(exe)],
+        capture_output=True,
+        text=True,
+    )
+    assert build.returncode == 0, build.stderr
+    (tmp_path / "workspace").mkdir(exist_ok=True)
+    run = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
 
 
 def test_ci_runs_full_pytest_suite():

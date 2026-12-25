@@ -492,6 +492,7 @@ class Binding:
     span: Span
     pending_toolresult: bool
     mutable: bool = False
+    is_param: bool = False
 
 
 class Scope:
@@ -553,11 +554,15 @@ class TypeChecker:
                 return scope.bindings[name]
         return None
 
-    def define(self, name: str, type_: Type, span: Span, mutable: bool = False) -> Binding:
+    def define(
+        self, name: str, type_: Type, span: Span, mutable: bool = False, is_param: bool = False
+    ) -> Binding:
         scope = self.scopes[-1]
         if name in scope.bindings:
             self.fail(span, f"'{name}' is already defined in this scope (let bindings are immutable)")
-        binding = Binding(name, type_, span, isinstance(type_, ToolResultType), mutable=mutable)
+        binding = Binding(
+            name, type_, span, isinstance(type_, ToolResultType), mutable=mutable, is_param=is_param
+        )
         scope.bindings[name] = binding
         return binding
 
@@ -814,7 +819,7 @@ class TypeChecker:
 
         self.push_scope()
         for param in function.params:
-            self.define(param.name, param.type, param.span)
+            self.define(param.name, param.type, param.span, is_param=True)
         # Return type is validated with parameters in scope; symbolic dims
         # collected from Tensor parameters are already registered.
         self.validate_type(function.return_type, introduce_dims=False)
@@ -1023,7 +1028,7 @@ class TypeChecker:
             binding = self.lookup(root_name)
             if binding is None:
                 self.fail(stmt.target.span, f"undefined identifier '{root_name}'")
-            if not binding.mutable:
+            if not binding.mutable and not binding.is_param:
                 self.fail(
                     stmt.span,
                     f"cannot assign to element of immutable slice '{root_name}' (declare with 'let mut')",
@@ -1034,7 +1039,7 @@ class TypeChecker:
             binding = self.lookup(root_name)
             if binding is None:
                 self.fail(stmt.target.obj.span, f"undefined identifier '{root_name}'")
-            if not binding.mutable:
+            if not binding.mutable and not binding.is_param:
                 self.fail(
                     stmt.span,
                     f"cannot assign to slice element of immutable variable '{root_name}' (declare with 'let mut')",

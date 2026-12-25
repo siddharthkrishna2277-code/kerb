@@ -128,8 +128,10 @@ def _c_string_literal(value: str) -> str:
 
 
 class CodeGen:
-    def __init__(self, program: Program):
+    def __init__(self, program: Program, sandbox_policy=None):
         self.program = program
+        self.sandbox_policy = sandbox_policy
+        self._contains_slice_cache: dict[str, bool] = {}
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         for function in program.functions:
             self.functions[function.name] = function
@@ -257,6 +259,21 @@ class CodeGen:
                 "}",
                 "",
             ]
+        clone_helpers_emitted = False
+        for decl in self._ordered_structs():
+            if not self._struct_contains_slice(decl.name):
+                continue
+            lines.append(f"__attribute__((unused)) static KerbStruct_{decl.name} kerb_clone_{decl.name}(KerbStruct_{decl.name} x) {{")
+            lines.append(f"    KerbStruct_{decl.name} r = x;")
+            for f in decl.fields:
+                clone_expr = self._clone_call_for_type(f.type, f"x.{f.name}")
+                if clone_expr != f"x.{f.name}":
+                    lines.append(f"    r.{f.name} = {clone_expr};")
+            lines.append("    return r;")
+            lines.append("}")
+            clone_helpers_emitted = True
+        if clone_helpers_emitted:
+            lines.append("")
         for function in runtime_fns:
             lines.append(f"{self.signature(function)};")
         if runtime_fns:
@@ -266,8 +283,34 @@ class CodeGen:
             lines.append("")
         mains = [f for f in runtime_fns if f.name == "main" and not f.params]
         if mains:
+            lines.append("int main(int argc, char **argv) {")
+            if self.sandbox_policy is not None:
+                roots, allow_cmds = self.sandbox_policy
+
+                def _str_array(name: str, values) -> str:
+                    items = ", ".join(_c_string_literal(v) for v in values) or '""'
+                    return f"static const char *const {name}[] = {{ {items} }};"
+
+                lines.append(f"    {_str_array('kerb_policy_roots', roots)}")
+                cmd_inits: list[str] = []
+                for idx, cmd in enumerate(allow_cmds):
+                    sub_name = f"kerb_policy_subs_{idx}"
+                    flg_name = f"kerb_policy_flags_{idx}"
+                    lines.append(f"    {_str_array(sub_name, cmd.subcommands)}")
+                    lines.append(f"    {_str_array(flg_name, cmd.flags)}")
+                    allow_p = "true" if cmd.allow_path_args else "false"
+                    cmd_inits.append(
+                        f"{{ {_c_string_literal(cmd.prog)}, "
+                        f"{sub_name if cmd.subcommands else 'NULL'}, {len(cmd.subcommands)}, "
+                        f"{flg_name if cmd.flags else 'NULL'}, {len(cmd.flags)}, {allow_p} }}"
+                    )
+                if cmd_inits:
+                    lines.append(f"    static const KerbPolicyCmd kerb_policy_cmds[] = {{ {', '.join(cmd_inits)} }};")
+                    lines.append(f"    kerb_set_sandbox_policy(kerb_policy_roots, {len(roots)}, kerb_policy_cmds, {len(allow_cmds)});")
+                else:
+                    lines.append("    static const KerbPolicyCmd kerb_policy_cmds[] = { { NULL, NULL, 0, NULL, 0, false } };")
+                    lines.append(f"    kerb_set_sandbox_policy(kerb_policy_roots, {len(roots)}, kerb_policy_cmds, 0);")
             lines += [
-                "int main(int argc, char **argv) {",
                 "    kerb_init_args(argc, argv);",
                 "    return (int)kerb_main();",
                 "}",
@@ -309,14 +352,45 @@ class CodeGen:
             f"{self.c_function_name(function.name)}({params})"
         )
 
-    def _slice_clone_expr(self, value_type: Type, value_expr: Expr, value_c: str) -> str:
-        if (
-            isinstance(value_type, SliceType)
-            and isinstance(value_type.elem, ScalarType)
-            and isinstance(value_expr, (Ident, FieldAccess))
-        ):
-            return f"{SLICE_CLONE_CALLS[value_type.elem.name]}({value_c})"
+    def _struct_contains_slice(self, name: str) -> bool:
+        if name in self._contains_slice_cache:
+            return self._contains_slice_cache[name]
+        self._contains_slice_cache[name] = False
+        result = any(self._type_contains_slice(f.type) for f in self.structs[name].fields)
+        self._contains_slice_cache[name] = result
+        return result
+
+    def _type_contains_slice(self, type_: Type) -> bool:
+        if isinstance(type_, SliceType):
+            return True
+        if isinstance(type_, StructType):
+            return self._struct_contains_slice(type_.name)
+        if isinstance(type_, ToolResultType):
+            return self._type_contains_slice(type_.inner)
+        return False
+
+    def _clone_call_for_type(self, type_: Type, value_c: str) -> str:
+        if isinstance(type_, SliceType) and isinstance(type_.elem, ScalarType):
+            return f"{SLICE_CLONE_CALLS[type_.elem.name]}({value_c})"
+        if isinstance(type_, StructType) and self._struct_contains_slice(type_.name):
+            return f"kerb_clone_{type_.name}({value_c})"
+        if isinstance(type_, ToolResultType) and self._type_contains_slice(type_.inner):
+            inner = self._clone_call_for_type(type_.inner, f"({value_c}).value")
+            return f"({self.c_type(type_)}){{({value_c}).is_ok, {inner}, ({value_c}).err}}"
         return value_c
+
+    def _copy_clone_expr(self, value_type: Type, value_expr: Expr, value_c: str) -> str:
+        # Value-copy boundary: freshly constructed StructLit values already
+        # had their slice fields cloned during construction, and call
+        # results are fresh values produced behind the callee boundary.
+        if isinstance(value_expr, StructLit):
+            return value_c
+        if not isinstance(value_expr, (Ident, FieldAccess)):
+            return value_c
+        return self._clone_call_for_type(value_type, value_c)
+
+    def _slice_clone_expr(self, value_type: Type, value_expr: Expr, value_c: str) -> str:
+        return self._copy_clone_expr(value_type, value_expr, value_c)
 
     def _param_needs_slice_clone(self, name: str, stmts) -> bool:
         def expr_passes_to_user_fn(expr: Expr) -> bool:
@@ -426,7 +500,11 @@ class CodeGen:
                 val_c = self._slice_clone_expr(target_type, stmt.value, val_c)
             return [f"{pad}{stmt.name} = {val_c};"]
         if isinstance(stmt, FieldAssignStmt):
-            return [f"{pad}{stmt.obj_name}.{stmt.field} = {self.gen_expr(stmt.value)};"]
+            obj_type = self.lookup(stmt.obj_name)
+            assert isinstance(obj_type, StructType)
+            field_type = self.struct_fields[obj_type.name][stmt.field]
+            value_c = self._copy_clone_expr(field_type, stmt.value, self.gen_expr(stmt.value))
+            return [f"{pad}{stmt.obj_name}.{stmt.field} = {value_c};"]
         if isinstance(stmt, IndexAssignStmt):
             target_type = self.infer(stmt.target)
             assert isinstance(target_type, SliceType) and isinstance(target_type.elem, ScalarType)
@@ -596,5 +674,5 @@ class CodeGen:
         return f"{c_name}({', '.join(parts)})"
 
 
-def generate_c(program: Program) -> str:
-    return CodeGen(program).generate()
+def generate_c(program: Program, sandbox_policy=None) -> str:
+    return CodeGen(program, sandbox_policy).generate()

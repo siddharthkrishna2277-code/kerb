@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.6.0 CLI Driver (Stages 1-6 + kerbc pkg)
+// Self-hosted Kerb v2.6.1 CLI Driver (Stages 1-6 + kerbc pkg)
 
 import "pkg.krb"
 import "codegen_c.krb"
@@ -179,18 +179,17 @@ fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool, allow_ov b
     let z3 = resolve_tool_bin("KERB_Z3", safe_cat(kh, "/.venv/bin/z3"), "z3", allow_ov)
     let py = resolve_tool_bin("KERB_PYTHON", safe_cat(kh, "/.venv/bin/python"), "python3", allow_ov)
     let c5 = resolve_cvc5_bin(kh, allow_ov)
-    let mut st = c
-    if st.meta.len > 28 {
-        if json_mode { st.meta[15] = 1 } else { st.meta[15] = 0 }
-        if sandbox { st.meta[16] = 1 } else { st.meta[16] = 0 }
-        if dual_solver { st.meta[27] = 1 } else { st.meta[27] = 0 }
-        if allow_ov { st.meta[28] = 1 } else { st.meta[28] = 0 }
+    if c.meta.len > 28 {
+        if json_mode { c.meta[15] = 1 } else { c.meta[15] = 0 }
+        if sandbox { c.meta[16] = 1 } else { c.meta[16] = 0 }
+        if dual_solver { c.meta[27] = 1 } else { c.meta[27] = 0 }
+        if allow_ov { c.meta[28] = 1 } else { c.meta[28] = 0 }
     }
-    if st.diag.len > 11 {
-        st.diag[8] = z3
-        st.diag[9] = py
-        st.diag[10] = kh
-        st.diag[11] = c5
+    if c.diag.len > 11 {
+        c.diag[8] = z3
+        c.diag[9] = py
+        c.diag[10] = kh
+        c.diag[11] = c5
     }
     return 0
 }
@@ -217,11 +216,10 @@ fn fn_contract_sigs(c Compiler, fnd int, kind str) Slice<str>
         cc = ls_next(c, cc)
         steps = steps + 1
     }
-    let mut st = c
     if cc >= 0 {
-        st.meta[31] = -1
+        c.meta[31] = -1
     } else {
-        st.meta[31] = cnt
+        c.meta[31] = cnt
     }
     return mout
 }
@@ -415,9 +413,254 @@ fn check_freeze_against(prog Compiler, ref_path str) int {
     return 0
 }
 
-fn load_and_verify(entry_path str, freeze_ref str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool) Compiler {
+fn policy_join_add(joined str, val str) str {
+    if str_len(joined) > 0 { return safe_cat3(joined, "\n", val) }
+    return val
+}
+
+fn pol_trim(s str) str {
+    let n = str_len(s)
+    let mut a = 0
+    while a < n && (str_byte_at(s, a) == 32 || str_byte_at(s, a) == 9)
+        invariant a >= 0 && a <= n
+        decreases n - a
+    { a = a + 1 }
+    let mut b = n
+    while b > a && (str_byte_at(s, b - 1) == 32 || str_byte_at(s, b - 1) == 9 || str_byte_at(s, b - 1) == 13)
+        invariant b >= a && b <= n
+        decreases b - a
+    { b = b - 1 }
+    return str_slice(s, a, b)
+}
+
+fn pol_unquote(s str) str {
+    let t = pol_trim(s)
+    let n = str_len(t)
+    if n >= 2 && str_byte_at(t, 0) == 34 && str_byte_at(t, n - 1) == 34 {
+        return str_slice(t, 1, n - 1)
+    }
+    return ""
+}
+
+fn pol_parse_str_array(raw str) str {
+    let t = pol_trim(raw)
+    let n = str_len(t)
+    if n < 2 || str_byte_at(t, 0) != 91 || str_byte_at(t, n - 1) != 93 { return "__KERB_POL_ERR__" }
+    let inner = pol_trim(str_slice(t, 1, n - 1))
+    if str_len(inner) == 0 { return "" }
+    let m = str_len(inner)
+    let mut out = ""
+    let mut pos = 0
+    while pos < m
+        invariant pos >= 0 && pos <= m
+        decreases m - pos
+    {
+        let mut comma = m
+        let mut k = pos
+        let mut in_q = false
+        while k < m && comma == m
+            invariant k >= pos && k <= m && comma >= pos && comma <= m
+            decreases m - k
+        {
+            let ch = str_byte_at(inner, k)
+            if ch == 34 { in_q = !in_q }
+            else if ch == 44 && !in_q { comma = k }
+            k = k + 1
+        }
+        let item = pol_unquote(str_slice(inner, pos, comma))
+        if str_len(item) == 0 { return "__KERB_POL_ERR__" }
+        if str_len(out) > 0 { out = safe_cat3(out, ",", item) } else { out = item }
+        if comma < m { pos = comma + 1 } else { pos = m }
+    }
+    return out
+}
+
+fn pol_append_cmd(cmds str, prog str, ap str, subs str, flgs str) str {
+    if str_len(prog) == 0 { return cmds }
+    let rec = safe_cat4(prog, "\t", ap, safe_cat4("\t", subs, "\t", flgs))
+    return policy_join_add(cmds, rec)
+}
+
+// Strict TOML policy parser (`[sandbox]` + `allowed_roots`, `[[sandbox.allow_cmd]]`).
+// Stores roots in diag[12], tab-encoded cmd specs in diag[13], prog names in diag[14].
+fn load_sandbox_policy(c Compiler, policy_path str) int
+    requires str_len(policy_path) > 0
+{
+    let r = fs_read(policy_path)
+    match r {
+        ok(txt) => {
+            let mut roots = ""
+            let mut cmds = ""
+            let mut argvs = ""
+            let mut sec = 0
+            let mut cur_prog = ""
+            let mut cur_ap = "0"
+            let mut cur_subs = ""
+            let mut cur_flgs = ""
+            let mut total = 0
+            let n = str_len(txt)
+            if n > 1000000 {
+                set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] policy file too large")
+                return 1
+            }
+            let mut start = 0
+            let mut i = 0
+            while i <= n
+                invariant i >= 0 && i <= n + 1 && start >= 0 && start <= i && total >= 0 && total <= 1000000
+                decreases n - i + 1
+            {
+                if i == n || (i < n && str_byte_at(txt, i) == 10) {
+                    let line = pol_trim(str_slice(txt, start, i))
+                    if str_len(line) > 0 && str_byte_at(line, 0) != 35 {
+                        if line == "[sandbox]" {
+                            if sec == 2 {
+                                if str_len(cur_prog) == 0 {
+                                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] [[sandbox.allow_cmd]] missing prog")
+                                    return 1
+                                }
+                                cmds = pol_append_cmd(cmds, cur_prog, cur_ap, cur_subs, cur_flgs)
+                                argvs = policy_join_add(argvs, cur_prog)
+                                cur_prog = ""
+                            }
+                            sec = 1
+                        } else if line == "[[sandbox.allow_cmd]]" {
+                            if sec == 2 {
+                                if str_len(cur_prog) == 0 {
+                                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] [[sandbox.allow_cmd]] missing prog")
+                                    return 1
+                                }
+                                cmds = pol_append_cmd(cmds, cur_prog, cur_ap, cur_subs, cur_flgs)
+                                argvs = policy_join_add(argvs, cur_prog)
+                            }
+                            sec = 2
+                            cur_prog = ""
+                            cur_ap = "0"
+                            cur_subs = ""
+                            cur_flgs = ""
+                            if total < 1000000 { total = total + 1 }
+                        } else {
+                            let mut eq = -1
+                            let mut k = 0
+                            while k < str_len(line) && eq < 0
+                                invariant k >= 0 && k <= str_len(line) && eq >= -1 && eq < str_len(line)
+                                decreases str_len(line) - k
+                            {
+                                if str_byte_at(line, k) == 61 { eq = k }
+                                k = k + 1
+                            }
+                            if eq <= 0 {
+                                set_err(c, 1, policy_path, 1, 1, "", "", safe_cat3("[POLICY ERROR] ", policy_path, ": invalid TOML policy line"))
+                                return 1
+                            }
+                            let key = pol_trim(str_slice(line, 0, eq))
+                            let val = pol_trim(str_slice(line, eq + 1, str_len(line)))
+                            if sec == 1 && key == "allowed_roots" {
+                                let arr = pol_parse_str_array(val)
+                                if arr == "__KERB_POL_ERR__" {
+                                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] invalid allowed_roots array")
+                                    return 1
+                                }
+                                let an = str_len(arr)
+                                let mut p0 = 0
+                                while p0 < an
+                                    invariant p0 >= 0 && p0 <= an && total >= 0 && total <= 1000000
+                                    decreases an - p0
+                                {
+                                    let mut cm = an
+                                    let mut j = p0
+                                    while j < an && cm == an
+                                        invariant j >= p0 && j <= an && cm >= p0 && cm <= an
+                                        decreases an - j
+                                    {
+                                        if str_byte_at(arr, j) == 44 { cm = j }
+                                        j = j + 1
+                                    }
+                                    let rv = str_slice(arr, p0, cm)
+                                    if str_len(rv) == 0 || str_byte_at(rv, 0) != 47 {
+                                        set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] allowed_roots entries must be absolute paths")
+                                        return 1
+                                    }
+                                    roots = policy_join_add(roots, rv)
+                                    if total < 1000000 { total = total + 1 }
+                                    if cm < an { p0 = cm + 1 } else { p0 = an }
+                                }
+                            } else if sec == 2 && key == "prog" {
+                                let pv = pol_unquote(val)
+                                if str_len(pv) == 0 {
+                                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] invalid prog value")
+                                    return 1
+                                }
+                                cur_prog = pv
+                            } else if sec == 2 && key == "allowed_subcommands" {
+                                let arr = pol_parse_str_array(val)
+                                if arr == "__KERB_POL_ERR__" {
+                                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] invalid allowed_subcommands array")
+                                    return 1
+                                }
+                                cur_subs = arr
+                            } else if sec == 2 && key == "allowed_flags" {
+                                let arr = pol_parse_str_array(val)
+                                if arr == "__KERB_POL_ERR__" {
+                                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] invalid allowed_flags array")
+                                    return 1
+                                }
+                                cur_flgs = arr
+                            } else if sec == 2 && key == "allow_path_args" {
+                                if val == "true" { cur_ap = "1" }
+                                else if val == "false" { cur_ap = "0" }
+                                else {
+                                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] allow_path_args must be true or false")
+                                    return 1
+                                }
+                            } else {
+                                set_err(c, 1, policy_path, 1, 1, "", "", safe_cat3("[POLICY ERROR] ", policy_path, ": unknown TOML policy section or key"))
+                                return 1
+                            }
+                        }
+                    }
+                    start = i + 1
+                }
+                i = i + 1
+            }
+            if sec == 2 {
+                if str_len(cur_prog) == 0 {
+                    set_err(c, 1, policy_path, 1, 1, "", "", "[POLICY ERROR] [[sandbox.allow_cmd]] missing prog")
+                    return 1
+                }
+                cmds = pol_append_cmd(cmds, cur_prog, cur_ap, cur_subs, cur_flgs)
+                argvs = policy_join_add(argvs, cur_prog)
+            }
+            if total == 0 {
+                set_err(c, 1, policy_path, 1, 1, "", "", safe_cat3("[POLICY ERROR] ", policy_path, ": policy file has no allowlist entries"))
+                return 1
+            }
+            if c.diag.len > 14 && c.meta.len > 16 {
+                c.diag[12] = roots
+                c.diag[13] = cmds
+                c.diag[14] = argvs
+                c.meta[14] = 1
+                c.meta[16] = 1
+            }
+            return 0
+        }
+        err(e) => {
+            set_err(c, 1, policy_path, 1, 1, "", "", safe_cat4("[POLICY ERROR] cannot read sandbox policy ", policy_path, ": ", e))
+            return 1
+        }
+    }
+}
+
+fn load_and_verify(entry_path str, freeze_ref str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool, policy_path str) Compiler {
     let c = new_compiler()
     setup_compiler_tools(c, json_mode, dual_solver, allow_ov, sandbox)
+    if sandbox && str_len(policy_path) == 0 {
+        set_err(c, 1, entry_path, 1, 1, "", "", "[POLICY ERROR] --sandbox requires --policy <file.toml>")
+        return c
+    }
+    if str_len(policy_path) > 0 {
+        let prc = load_sandbox_policy(c, policy_path)
+        if prc != 0 || has_err(c) { return c }
+    }
     parse_program_file(c, entry_path)
     if has_err(c) { return c }
     typecheck_program(c)
@@ -635,8 +878,8 @@ fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
     return bin_p
 }
 
-fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov, sandbox)
+fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool, policy_path str) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov, sandbox, policy_path)
     if has_err(c) {
         return report_failure(c, entry_path, json_mode)
     }
@@ -651,8 +894,8 @@ fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool
     return 0
 }
 
-fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov, sandbox)
+fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool, policy_path str) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov, sandbox, policy_path)
     if has_err(c) {
         remove_file_if_any(out_path)
         return report_failure(c, entry_path, json_mode)
@@ -691,8 +934,8 @@ fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, 
     return 0
 }
 
-fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool, allow_ov bool, sandbox bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, false, dual_solver, allow_ov, sandbox)
+fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool, allow_ov bool, sandbox bool, policy_path str) int {
+    let c = load_and_verify(entry_path, freeze_ref, false, dual_solver, allow_ov, sandbox, policy_path)
     if has_err(c) {
         return report_failure(c, entry_path, false)
     }
@@ -748,6 +991,7 @@ fn main() int {
     let mut out_arg = ""
     let mut freeze_arg = ""
     let mut emit_c_arg = ""
+    let mut policy_arg = ""
     let ec_env = env_get("KERB_EMIT_C")
     match ec_env {
         ok(v) => { emit_c_arg = v }
@@ -764,7 +1008,7 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.6.0\n")
+            print("kerbc 2.6.1\n")
             return 0
         }
         if a == "--json" {
@@ -784,6 +1028,11 @@ fn main() int {
         } else if a == "--emit-c" && i + 1 < ac {
             emit_c_arg = arg_at(i + 1)
             i = i + 1
+        } else if a == "--policy" && i + 1 < ac {
+            policy_arg = arg_at(i + 1)
+            i = i + 1
+        } else if str_len(a) >= 9 && str_starts_with(a, "--policy=") {
+            policy_arg = str_slice(a, 9, str_len(a))
         } else if str_len(subcmd) == 0 {
             subcmd = a
         } else if str_len(file_arg) == 0 {
@@ -797,18 +1046,18 @@ fn main() int {
         return run_cmd_pkg(file_arg, extra_arg, json_mode, dual_solver, allow_ov)
     }
     if (subcmd != "check" && subcmd != "build" && subcmd != "run") || str_len(file_arg) == 0 {
-        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--sandbox] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--sandbox] [--policy FILE] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")
         return 2
     }
     if subcmd == "check" {
-        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox)
+        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox, policy_arg)
     }
     if subcmd == "build" {
         if str_len(out_arg) == 0 {
             print("kerbc build: error: the following arguments are required: -o/--output\n")
             return 2
         }
-        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox)
+        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox, policy_arg)
     }
-    return run_cmd_run(file_arg, freeze_arg, emit_c_arg, dual_solver, allow_ov, sandbox)
+    return run_cmd_run(file_arg, freeze_arg, emit_c_arg, dual_solver, allow_ov, sandbox, policy_arg)
 }

@@ -46,9 +46,9 @@ kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
 kerbc run <file.krb>                             # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.krb> <file.krb>
 kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
-kerbc check --sandbox --dual-solver <file.krb>  # compulsory sandbox guards + dual SMT
-kerbc build --sandbox --dual-solver <file.krb> -o <out>
-kerbc --version                                  # kerbc 2.6.0
+kerbc check --sandbox --policy <policy.toml> --dual-solver <file.krb>  # host policy + dual SMT
+kerbc build --sandbox --policy <policy.toml> --dual-solver <file.krb> -o <out>
+kerbc --version                                  # kerbc 2.6.1
 kerbc pkg init <name>                            # scaffold kerb.toml + src/main.krb
 kerbc pkg install --dual-solver                  # verify (Stages 1-3) & lock deps in kerb.lock
 kerbc pkg verify --dual-solver                   # re-hash & re-verify locked deps
@@ -210,13 +210,21 @@ removed, weakened, or modified (normalized AST comparison).
 - Zero network access occurs during `check`, `build`, or `run` (git cloning happens only in
   `kerbc pkg install` and cleans up `.kerb/pkg/` if any dependency fails verification).
 
-## Sandbox mode (`--sandbox`), `exec_argv` & recursive `decreases` (`v2.6`)
+## Sandbox mode (`--sandbox --policy <file.toml>`), `exec_argv` & recursive `decreases` (`v2.6.1`)
 
-- Pass `--sandbox` on `check`, `build`, and `run` for AI-agent / untrusted code:
-  every `fs_read`/`fs_write`/`fs_append` must be guarded by a proven `path_safe(root, path)`,
-  every `exec_cmd`/`exec_cmd_status` by `cmd_allowed(prefix, cmd)`, and every
-  `exec_argv(prog, args)` by `argv_allowed(prog, args, allowed_prog)`. Negated or
-  disjunctive guards fail closed at Stage 3.
+- Pass `--sandbox --policy <file.toml>` on `check`, `build`, and `run` for AI-agent / untrusted code (`--sandbox` **requires** `--policy`, failing closed with exit `1` if missing or invalid):
+  ```toml
+  [sandbox]
+  allowed_roots = ["/tmp/workspace"]
+
+  [[sandbox.allow_cmd]]
+  prog = "git"
+  allowed_subcommands = ["status", "diff", "log"]
+  allowed_flags = ["--stat", "--oneline"]
+  allow_path_args = true
+  ```
+- Under `--sandbox`, legacy shell execution (`exec_cmd` / `exec_cmd_status`) is **forbidden** at Stage 3; every `fs_read`/`fs_write`/`fs_append` must be guarded by a proven `path_safe(root, path)`, and every `exec_argv(prog, args)` by `argv_allowed(prog, args, allowed_prog)`. Negated or disjunctive guards fail closed at Stage 3.
+- At runtime, the host policy is baked as static read-only `kerb_policy_roots[]` / `KerbPolicyCmd` tables (`kerb_set_sandbox_policy`): `kerb_path_safe` enforces `allowed_roots` (normalizing `//`, `..`, and symlinks via `realpath`, so `path_safe("/", "/etc/passwd")` returns `false`), and `kerb_argv_allowed`/`kerb_exec_argv` enforce the strict deny-by-default command/subcommand/flag/path allowlist (rejecting `-rfv`, `'-rf'`, `-delete`, `//etc/passwd`, and leading `'`/`"` arguments).
 - Prefer shell-less `exec_argv(prog str, args Slice<str>) ToolResult<str>` (POSIX
   `fork`+`execvp`+`pipe`, zero `/bin/sh -c`) over `exec_cmd`.
 - Direct self-recursion requires a `decreases <int>` clause on `fn` (`entry_dec >= 0`

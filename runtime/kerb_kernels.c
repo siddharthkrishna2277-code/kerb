@@ -38,6 +38,59 @@ static void kerb_fatal(const char *msg) {
     abort();
 }
 
+/* Host sandbox policy state (v2.6.1 `--sandbox --policy <file.toml>`). */
+static bool g_policy_enabled = false;
+static const char *const *g_policy_roots = NULL;
+static const KerbPolicyCmd *g_policy_cmds = NULL;
+static int64_t g_policy_nroots = 0;
+static int64_t g_policy_ncmds = 0;
+
+void kerb_set_sandbox_policy(const char *const *roots, int64_t nroots,
+                             const KerbPolicyCmd *cmds, int64_t ncmds) {
+    g_policy_roots = roots;
+    g_policy_cmds = cmds;
+    g_policy_nroots = nroots > 0 ? nroots : 0;
+    g_policy_ncmds = ncmds > 0 ? ncmds : 0;
+    g_policy_enabled = true;
+}
+
+static KerbStr kerb_cstr(const char *s) {
+    KerbStr ks;
+    ks.data = s;
+    ks.len = s != NULL ? (int64_t)strlen(s) : 0;
+    return ks;
+}
+
+static bool kerb_path_safe_raw(KerbStr root, KerbStr target);
+static bool kerb_policy_path_ok(KerbStr target) {
+    if (!g_policy_enabled) return true;
+    for (int64_t i = 0; i < g_policy_nroots; i++) {
+        if (g_policy_roots != NULL && g_policy_roots[i] != NULL &&
+            g_policy_roots[i][0] != '\0' &&
+            kerb_path_safe_raw(kerb_cstr(g_policy_roots[i]), target)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool kerb_policy_cmd_ok(KerbStr cmd) {
+    (void)cmd;
+    /* Legacy shell commands are denied whenever host sandbox policy is active. */
+    return !g_policy_enabled;
+}
+
+static bool kerb_str_in_list(KerbStr s, const char *const *list, int64_t n) {
+    if (list == NULL || n <= 0) return false;
+    for (int64_t i = 0; i < n; i++) {
+        if (list[i] != NULL && (int64_t)strlen(list[i]) == s.len &&
+            (s.len == 0 || memcmp(list[i], s.data, (size_t)s.len) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 #if !defined(KERB_FORCE_SCALAR) && defined(__AVX2__) && defined(__FMA__)
 #define KERB_SIMD_AVX2 1
 #include <immintrin.h>
@@ -785,6 +838,10 @@ KerbToolResultStr kerb_fs_read(KerbStr path) {
     result.value.data = NULL;
     result.value.len = 0;
     result.err = kerb_str_literal("fs_read: cannot read file");
+    if (!kerb_policy_path_ok(path)) {
+        result.err = kerb_str_literal("sandbox policy: path outside allowlist");
+        return result;
+    }
     if (path_c == NULL) {
         return result;
     }
@@ -813,6 +870,10 @@ static KerbToolResultBool kerb_fs_write_mode(KerbStr path, KerbStr content, cons
     result.is_ok = false;
     result.value = false;
     result.err = kerb_str_literal("fs_write: cannot write file");
+    if (!kerb_policy_path_ok(path)) {
+        result.err = kerb_str_literal("sandbox policy: path outside allowlist");
+        return result;
+    }
     if (path_c == NULL || content.len < 0 || (content.len > 0 && content.data == NULL)) {
         free(path_c);
         return result;
@@ -856,6 +917,10 @@ KerbToolResultStr kerb_exec_cmd(KerbStr cmd) {
     result.value.data = NULL;
     result.value.len = 0;
     result.err = kerb_str_literal("exec_cmd: command failed");
+    if (!kerb_policy_cmd_ok(cmd)) {
+        result.err = kerb_str_literal("sandbox policy: command outside allowlist");
+        return result;
+    }
     if (cmd_c == NULL) {
         return result;
     }
@@ -897,6 +962,22 @@ static int kerb_has_dotdot_segment(KerbStr text) {
     return 0;
 }
 
+static void kerb_collapse_slashes(char *p) {
+    char *dst = p;
+    bool prev_slash = false;
+    while (*p != '\0') {
+        if (*p == '/') {
+            if (!prev_slash) *dst++ = '/';
+            prev_slash = true;
+        } else {
+            *dst++ = *p;
+            prev_slash = false;
+        }
+        p++;
+    }
+    *dst = '\0';
+}
+
 #if defined(_WIN32)
 static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
     char *copy = kerb_dup_cstr(raw);
@@ -912,6 +993,7 @@ static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
     for (char *p = out; *p != '\0'; p++) {
         if (*p == '\\') *p = '/';
     }
+    kerb_collapse_slashes(out);
     size_t len = strlen(out);
     while (len > 3 && out[len - 1] == '/') {
         out[--len] = '\0';
@@ -935,6 +1017,7 @@ static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
         memcpy(buf + blen, raw.data, (size_t)raw.len);
         buf[blen + (size_t)raw.len] = '\0';
     }
+    kerb_collapse_slashes(buf);
     tail[0] = '\0';
     for (;;) {
         if (realpath(buf, base) != NULL) break;
@@ -965,7 +1048,7 @@ static bool kerb_resolve_nearest(KerbStr raw, char out[PATH_MAX]) {
 }
 #endif
 
-bool kerb_path_safe(KerbStr root, KerbStr target) {
+static bool kerb_path_safe_raw(KerbStr root, KerbStr target) {
     char rbuf[PATH_MAX], tbuf[PATH_MAX];
     if (root.data == NULL || target.data == NULL || root.len <= 0 || target.len <= 0) return false;
     if (memchr(root.data, '\0', (size_t)root.len) != NULL ||
@@ -985,6 +1068,12 @@ bool kerb_path_safe(KerbStr root, KerbStr target) {
     if (tlen < rlen || memcmp(tbuf, rbuf, rlen) != 0) return false;
     return tlen == rlen || tbuf[rlen] == '/';
 #endif
+}
+
+bool kerb_path_safe(KerbStr root, KerbStr target) {
+    if (!kerb_path_safe_raw(root, target)) return false;
+    if (g_policy_enabled && !kerb_policy_path_ok(target)) return false;
+    return true;
 }
 
 static bool kerb_has_shell_meta(const char *data, int64_t len) {
@@ -1015,6 +1104,7 @@ static bool kerb_tok_contains(const char *tok, size_t len, const char *needle) {
 static bool kerb_is_sensitive_abs_path(const char *tok, size_t len) {
     while (len > 0 && (tok[0] == '\'' || tok[0] == '"')) { tok++; len--; }
     while (len > 0 && (tok[len - 1] == '\'' || tok[len - 1] == '"')) { len--; }
+    while (len > 1 && tok[0] == '/' && tok[1] == '/') { tok++; len--; }
     static const char *const bad_roots[] = {"/etc", "/root", "/proc", "/sys", "/dev"};
     for (size_t i = 0; i < 5u; i++) {
         size_t rl = strlen(bad_roots[i]);
@@ -1238,7 +1328,9 @@ KerbStr kerb_str_slice(KerbStr s, int64_t start, int64_t end) {
 }
 
 int64_t kerb_exec_cmd_status(KerbStr cmd) {
-    char *cmd_c = kerb_dup_cstr(cmd);
+    char *cmd_c;
+    if (!kerb_policy_cmd_ok(cmd)) return -1;
+    cmd_c = kerb_dup_cstr(cmd);
     int status;
     if (cmd_c == NULL) {
         return -1;
@@ -1261,6 +1353,43 @@ int64_t kerb_exec_cmd_status(KerbStr cmd) {
 #endif
 }
 
+static bool kerb_policy_argv_ok(KerbStr prog, KerbSlice args) {
+    if (!g_policy_enabled) return true;
+    const KerbPolicyCmd *cmd = NULL;
+    for (int64_t i = 0; i < g_policy_ncmds; i++) {
+        if (g_policy_cmds != NULL && g_policy_cmds[i].prog != NULL &&
+            (int64_t)strlen(g_policy_cmds[i].prog) == prog.len &&
+            memcmp(g_policy_cmds[i].prog, prog.data, (size_t)prog.len) == 0) {
+            cmd = &g_policy_cmds[i];
+            break;
+        }
+    }
+    if (cmd == NULL) return false;
+    if (args.id < 0 || args.id >= g_slice_count || g_slices[args.id].elem_size != (int64_t)sizeof(KerbStr) ||
+        args.len < 0 || args.len > g_slices[args.id].len || g_slices[args.id].data == NULL) {
+        return false;
+    }
+    const KerbStr *items = (const KerbStr *)g_slices[args.id].data;
+    bool seen_sub = false;
+    for (int64_t i = 0; i < args.len; i++) {
+        KerbStr a = items[i];
+        if (a.len < 0 || (a.len > 0 && a.data == NULL)) return false;
+        if (a.len > 0 && memchr(a.data, '\0', (size_t)a.len) != NULL) return false;
+        if (a.len > 0 && kerb_has_shell_meta(a.data, a.len)) return false;
+        if (a.len > 0 && a.data[0] == '-') {
+            if (!kerb_str_in_list(a, cmd->flags, cmd->nflags)) return false;
+        } else if (a.len > 0 && (a.data[0] == '\'' || a.data[0] == '"')) {
+            return false;
+        } else if (!seen_sub && cmd->nsubcommands > 0) {
+            if (!kerb_str_in_list(a, cmd->subcommands, cmd->nsubcommands)) return false;
+            seen_sub = true;
+        } else {
+            if (!cmd->allow_path_args || !kerb_policy_path_ok(a)) return false;
+        }
+    }
+    return true;
+}
+
 bool kerb_argv_allowed(KerbStr prog, KerbSlice args, KerbStr allowed_prog) {
     if (prog.data == NULL || allowed_prog.data == NULL || prog.len <= 0 || prog.len != allowed_prog.len) return false;
     if (memchr(prog.data, '\0', (size_t)prog.len) != NULL ||
@@ -1273,6 +1402,9 @@ bool kerb_argv_allowed(KerbStr prog, KerbSlice args, KerbStr allowed_prog) {
     if (args.id < 0 || args.id >= g_slice_count || g_slices[args.id].elem_size != (int64_t)sizeof(KerbStr) ||
         args.len < 0 || args.len > g_slices[args.id].len || g_slices[args.id].data == NULL) {
         return false;
+    }
+    if (g_policy_enabled) {
+        return kerb_policy_argv_ok(prog, args);
     }
     const KerbStr *items = (const KerbStr *)g_slices[args.id].data;
     for (int64_t i = 0; i < args.len; i++) {
@@ -1290,6 +1422,10 @@ KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args) {
     result.is_ok = false;
     result.value = kerb_str_literal("");
     result.err = kerb_str_literal("exec_argv: command failed");
+    if (!kerb_policy_argv_ok(prog, args)) {
+        result.err = kerb_str_literal("sandbox policy: program outside allowlist");
+        return result;
+    }
     if (prog.data == NULL || prog.len <= 0 || memchr(prog.data, '\0', (size_t)prog.len) != NULL) return result;
     if (args.id < 0 || args.id >= g_slice_count || g_slices[args.id].elem_size != (int64_t)sizeof(KerbStr) ||
         args.len < 0 || args.len > g_slices[args.id].len || g_slices[args.id].data == NULL) return result;

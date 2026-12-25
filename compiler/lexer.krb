@@ -52,9 +52,8 @@ fn get_int(c Compiler, idx int) int {
 }
 
 fn set_int(c Compiler, idx int, val int) int {
-    let mut st = c
-    if idx >= 0 && idx < st.ints.len {
-        st.ints[idx] = val
+    if idx >= 0 && idx < c.ints.len {
+        c.ints[idx] = val
     }
     return 0
 }
@@ -67,39 +66,36 @@ fn get_str(c Compiler, idx int) str {
 }
 
 fn set_str(c Compiler, idx int, val str) int {
-    let mut st = c
-    if idx >= 0 && idx < st.strs.len {
-        st.strs[idx] = val
+    if idx >= 0 && idx < c.strs.len {
+        c.strs[idx] = val
     }
     return 0
 }
 
 fn set_err(c Compiler, stage int, file str, line int, col int, fn_name str, contract str, msg str) int {
-    let mut st = c
-    if st.meta.len > 17 && st.diag.len > 5 && st.meta[5] == 0 {
-        st.meta[5] = stage
-        st.meta[6] = line
-        st.meta[17] = col
-        st.diag[0] = file
-        st.diag[1] = fn_name
-        st.diag[2] = contract
-        st.diag[3] = msg
+    if c.meta.len > 17 && c.diag.len > 5 && c.meta[5] == 0 {
+        c.meta[5] = stage
+        c.meta[6] = line
+        c.meta[17] = col
+        c.diag[0] = file
+        c.diag[1] = fn_name
+        c.diag[2] = contract
+        c.diag[3] = msg
     }
     return 0
 }
 
 fn set_err_cex(c Compiler, stage int, file str, line int, col int, fn_name str, contract str, msg str, cex str, cex_json str) int {
-    let mut st = c
-    if st.meta.len > 17 && st.diag.len > 5 && st.meta[5] == 0 {
-        st.meta[5] = stage
-        st.meta[6] = line
-        st.meta[17] = col
-        st.diag[0] = file
-        st.diag[1] = fn_name
-        st.diag[2] = contract
-        st.diag[3] = msg
-        st.diag[4] = cex
-        st.diag[5] = cex_json
+    if c.meta.len > 17 && c.diag.len > 5 && c.meta[5] == 0 {
+        c.meta[5] = stage
+        c.meta[6] = line
+        c.meta[17] = col
+        c.diag[0] = file
+        c.diag[1] = fn_name
+        c.diag[2] = contract
+        c.diag[3] = msg
+        c.diag[4] = cex
+        c.diag[5] = cex_json
     }
     return 0
 }
@@ -147,11 +143,10 @@ fn tok_file(c Compiler, idx int) str {
 }
 
 fn push_tok(c Compiler, kind int, val str, ival int, file str, line int, col int) int {
-    let mut st = c
-    if st.meta.len <= 0 {
+    if c.meta.len <= 0 {
         return -1
     }
-    let idx = st.meta[0]
+    let idx = c.meta[0]
     if idx < 0 || idx >= 131072 {
         set_err(c, 1, file, line, col, "", "", "token arena capacity exceeded")
         return -1
@@ -162,7 +157,7 @@ fn push_tok(c Compiler, kind int, val str, ival int, file str, line int, col int
     set_int(c, 1048576 + idx * 4 + 3, col)
     set_str(c, 393216 + idx * 2, val)
     set_str(c, 393216 + idx * 2 + 1, file)
-    st.meta[0] = idx + 1
+    c.meta[0] = idx + 1
     return idx
 }
 
@@ -450,29 +445,28 @@ fn tokenize_step(c Compiler, src str, n int, file str, i int, line int, col int)
     requires line >= 1 && line <= i + 1 && col >= 1 && col <= i + 1
     ensures  result > i && result <= n
 {
-    let mut st = c
-    st.meta[29] = line
-    st.meta[30] = col
+    c.meta[29] = line
+    c.meta[30] = col
     let ch = str_byte_at(src, i)
     if is_space_ch(ch) {
-        st.meta[30] = col + 1
+        c.meta[30] = col + 1
         return i + 1
     }
     if ch == 10 {
-        st.meta[29] = line + 1
-        st.meta[30] = 1
+        c.meta[29] = line + 1
+        c.meta[30] = 1
         return i + 1
     }
     if ch == 47 && i + 1 < n && str_byte_at(src, i + 1) == 47 {
         let end = scan_comment_end(src, i + 2, n)
-        st.meta[30] = col + (end - i)
+        c.meta[30] = col + (end - i)
         return end
     }
     if is_ident_start(ch) {
         let end = scan_ident_end(src, i, n)
         let word = str_slice(src, i, end)
         push_tok(c, keyword_kind(word), word, 0, file, line, col)
-        st.meta[30] = col + (end - i)
+        c.meta[30] = col + (end - i)
         return end
     }
     if is_digit(ch) {
@@ -488,30 +482,30 @@ fn tokenize_step(c Compiler, src str, n int, file str, i int, line int, col int)
             ival = parse_uint_dec(lit)
         }
         push_tok(c, kind, lit, ival, file, line, col)
-        st.meta[30] = col + (end - i)
+        c.meta[30] = col + (end - i)
         return end
     }
     if ch == 34 {
         let end = scan_str_token(c, src, i, n, file, line, col)
-        st.meta[30] = col + (end - i)
+        c.meta[30] = col + (end - i)
         return end
     }
     if i + 1 < n {
         let tk2 = two_char_kind(ch, str_byte_at(src, i + 1))
         if tk2 != 0 {
             push_tok(c, tk2, str_slice(src, i, i + 2), 0, file, line, col)
-            st.meta[30] = col + 2
+            c.meta[30] = col + 2
             return i + 2
         }
     }
     let tk1 = single_char_kind(ch)
     if tk1 != 0 {
         push_tok(c, tk1, str_slice(src, i, i + 1), 0, file, line, col)
-        st.meta[30] = col + 1
+        c.meta[30] = col + 1
         return i + 1
     }
     set_err(c, 1, file, line, col, "", "", str_concat("unexpected character '", str_concat(str_slice(src, i, i + 1), "'")))
-    st.meta[30] = col + 1
+    c.meta[30] = col + 1
     return i + 1
 }
 

@@ -33,8 +33,7 @@ fn cget_int(cg CGState, idx int) int {
 }
 
 fn cset_int(cg CGState, idx int, val int) int {
-    let mut m = cg
-    if idx >= 0 && idx < m.ints.len { m.ints[idx] = val }
+    if idx >= 0 && idx < cg.ints.len { cg.ints[idx] = val }
     return 0
 }
 
@@ -44,8 +43,7 @@ fn cget_str(cg CGState, idx int) str {
 }
 
 fn cset_str(cg CGState, idx int, val str) int {
-    let mut m = cg
-    if idx >= 0 && idx < m.strs.len { m.strs[idx] = val }
+    if idx >= 0 && idx < cg.strs.len { cg.strs[idx] = val }
     return 0
 }
 
@@ -227,12 +225,94 @@ fn cg_slice_clone_fn(ename str) str {
     return ""
 }
 
-fn cg_maybe_slice_clone(c Compiler, ty int, val_e int, vs str) str {
-    if ty_kind(c, ty) == 6 && val_e >= 0 {
+fn cg_ty_contains_slice_sub(c Compiler, cg CGState, ty int, depth int) bool
+    requires depth >= 0 && depth <= 128
+{
+    return cg_ty_contains_slice(c, cg, ty, depth)
+}
+
+fn cg_struct_contains_slice_sub(c Compiler, cg CGState, si int, depth int) bool
+    requires si >= 0 && si < 512 && depth >= 0 && depth <= 128
+{
+    return cg_struct_contains_slice(c, cg, si, depth)
+}
+
+fn cg_ty_contains_slice(c Compiler, cg CGState, ty int, depth int) bool
+    requires depth >= 0 && depth <= 128
+{
+    if depth >= 128 { return false }
+    let k = ty_kind(c, ty)
+    if k == 6 { return true }
+    if k == 7 { return cg_ty_contains_slice_sub(c, cg, ty_a(c, ty), depth + 1) }
+    if k == 8 {
+        let si = ty_a(c, ty)
+        if si >= 0 && si < 512 { return cg_struct_contains_slice_sub(c, cg, si, depth + 1) }
+        return false
+    }
+    return false
+}
+
+fn cg_struct_contains_slice(c Compiler, cg CGState, si int, depth int) bool
+    requires depth >= 0 && depth <= 128
+{
+    if si < 0 || si >= 512 || depth >= 128 { return false }
+    let sd = st_ast(c, si)
+    let mut fc = node_a(c, sd)
+    let mut steps = 0
+    while fc >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64
+        decreases 64 - steps
+    {
+        let fd = ls_val(c, fc)
+        if cg_ty_contains_slice_sub(c, cg, nd_ty(c, fd), depth + 1) { return true }
+        fc = ls_next(c, fc)
+        steps = steps + 1
+    }
+    return false
+}
+
+fn cg_clone_expr_for_ty_sub(c Compiler, cg CGState, ty int, vs str, depth int) str
+    requires depth >= 0 && depth <= 128
+{
+    return cg_clone_expr_for_ty(c, cg, ty, vs, depth)
+}
+
+fn cg_clone_expr_for_ty(c Compiler, cg CGState, ty int, vs str, depth int) str
+    requires depth >= 0 && depth <= 128
+{
+    if depth >= 128 { return vs }
+    let k = ty_kind(c, ty)
+    if k == 6 {
+        let cf = cg_slice_clone_fn(ty_name(c, ty_a(c, ty)))
+        if str_len(cf) > 0 { return safe_cat4(cf, "(", vs, ")") }
+        return vs
+    }
+    if k == 8 {
+        let si = ty_a(c, ty)
+        if si >= 0 && si < 512 && cg_struct_contains_slice_sub(c, cg, si, depth + 1) {
+            return safe_cat4("kerb_clone_", ty_name(c, ty), "(", safe_cat(vs, ")"))
+        }
+        return vs
+    }
+    if k == 7 && cg_ty_contains_slice_sub(c, cg, ty_a(c, ty), depth + 1) {
+        let tn = cg_type(c, cg, ty, 0)
+        let inner = cg_clone_expr_for_ty_sub(c, cg, ty_a(c, ty), safe_cat3("(", vs, ").value"), depth + 1)
+        let head = safe_cat(safe_cat4("(", tn, "){(", vs), ").is_ok, ")
+        let tail = safe_cat3(", (", vs, ").err}")
+        return safe_cat4(head, inner, tail, "")
+    }
+    return vs
+}
+
+// Value-copy boundary clone: slice/struct values copied from a variable
+// or field access are deep-cloned. StructLit values (kind 140) already
+// cloned their slice fields during construction, and call results are
+// fresh values produced behind the callee boundary.
+fn cg_maybe_slice_clone(c Compiler, cg CGState, ty int, val_e int, vs str) str {
+    if val_e >= 0 {
         let vk = node_kind(c, val_e)
         if vk == 134 || vk == 137 {
-            let cf = cg_slice_clone_fn(ty_name(c, ty_a(c, ty)))
-            if str_len(cf) > 0 { return safe_cat4(cf, "(", vs, ")") }
+            return cg_clone_expr_for_ty(c, cg, ty, vs, 0)
         }
     }
     return vs
@@ -474,7 +554,7 @@ fn cg_call_expr(c Compiler, cg CGState, e int, depth int) str
         let av = ls_val(c, ac)
         let mut a_s = cg_expr_sub(c, cg, av, depth + 1)
         if is_user && node_kind(c, av) == 137 {
-            a_s = cg_maybe_slice_clone(c, nd_ty(c, av), av, a_s)
+            a_s = cg_maybe_slice_clone(c, cg, nd_ty(c, av), av, a_s)
         }
         args_s = safe_cat(args_s, a_s)
         first = false
@@ -518,7 +598,7 @@ fn cg_struct_lit(c Compiler, cg CGState, e int, depth int) str
         if !first { inits = safe_cat(inits, ", ") }
         let mut fvs = cg_expr_sub(c, cg, fval_e, depth + 1)
         if fval_e >= 0 {
-            fvs = cg_maybe_slice_clone(c, nd_ty(c, ls_val(c, df)), fval_e, fvs)
+            fvs = cg_maybe_slice_clone(c, cg, nd_ty(c, ls_val(c, df)), fval_e, fvs)
         }
         inits = safe_cat4(inits, ".", fname, safe_cat(" = ", fvs))
         first = false
@@ -680,7 +760,7 @@ fn cg_stmt_inner(c Compiler, cg CGState, st int, indent int, depth int) int
         let bty = nd_ty(c, st)
         let name = node_s(c, st)
         let val_e = node_b(c, st)
-        let vs = cg_maybe_slice_clone(c, bty, val_e, cg_expr(c, cg, val_e, 0))
+        let vs = cg_maybe_slice_clone(c, cg, bty, val_e, cg_expr(c, cg, val_e, 0))
         cg_emit_body(cg, safe_cat4(pad, cg_type(c, cg, bty, 0), safe_cat3(" ", name, " = "), safe_cat(vs, ";")))
         cg_emit_body(cg, safe_cat4(pad, "(void)", name, ";"))
         cg_env_add(cg, name)
@@ -691,13 +771,15 @@ fn cg_stmt_inner(c Compiler, cg CGState, st int, indent int, depth int) int
         let val_e = node_a(c, st)
         let mut vs = cg_expr(c, cg, val_e, 0)
         if !(node_kind(c, val_e) == 134 && node_s(c, val_e) == tname) {
-            vs = cg_maybe_slice_clone(c, nd_ty(c, val_e), val_e, vs)
+            vs = cg_maybe_slice_clone(c, cg, nd_ty(c, val_e), val_e, vs)
         }
         cg_emit_body(cg, safe_cat4(pad, tname, " = ", safe_cat(vs, ";")))
         return 0
     }
     if k == 122 {
-        cg_emit_body(cg, safe_cat4(pad, node_s(c, st), safe_cat(".", node_s2(c, st)), safe_cat3(" = ", cg_expr(c, cg, node_a(c, st), 0), ";")))
+        let val_e = node_a(c, st)
+        let vs = cg_maybe_slice_clone(c, cg, nd_ty(c, st), val_e, cg_expr(c, cg, val_e, 0))
+        cg_emit_body(cg, safe_cat4(pad, node_s(c, st), safe_cat(".", node_s2(c, st)), safe_cat4(" = ", vs, ";", "")))
         return 0
     }
     if k == 123 {
@@ -710,7 +792,7 @@ fn cg_stmt_inner(c Compiler, cg CGState, st int, indent int, depth int) int
     }
     if k == 124 {
         let re = node_a(c, st)
-        let rvs = cg_maybe_slice_clone(c, nd_ty(c, re), re, cg_expr(c, cg, re, 0))
+        let rvs = cg_maybe_slice_clone(c, cg, nd_ty(c, re), re, cg_expr(c, cg, re, 0))
         cg_emit_body(cg, safe_cat4(pad, "return ", rvs, ";"))
         return 0
     }
@@ -981,6 +1063,47 @@ fn emit_struct_typedefs(c Compiler, cg CGState, out_path str) int
     return 0
 }
 
+fn emit_struct_clone_helpers(c Compiler, cg CGState, out_path str) int {
+    let ord_n = cget_int(cg, 4)
+    let mut emitted = false
+    let mut oi = 0
+    while oi < ord_n && oi < 512
+        invariant oi >= 0
+        decreases ord_n - oi
+    {
+        let sidx = cget_int(cg, 912 + oi)
+        if cg_struct_contains_slice(c, cg, sidx, 0) {
+            let sd = st_ast(c, sidx)
+            let sname = node_s(c, sd)
+            let sty = safe_cat("KerbStruct_", sname)
+            cg_append_line(out_path, safe_cat4("__attribute__((unused)) static ", sty, " kerb_clone_", safe_cat4(sname, "(", sty, " x) {")))
+            cg_append_line(out_path, safe_cat3("    ", sty, " r = x;"))
+            let mut fc = node_a(c, sd)
+            let mut fsteps = 0
+            while fc >= 0 && fsteps < 64
+                invariant fsteps >= 0 && fsteps <= 64
+                decreases 64 - fsteps
+            {
+                let fd = ls_val(c, fc)
+                let fname = node_s(c, fd)
+                let xfield = safe_cat("x.", fname)
+                let cexpr = cg_clone_expr_for_ty(c, cg, nd_ty(c, fd), xfield, 0)
+                if cexpr != xfield {
+                    cg_append_line(out_path, safe_cat4("    r.", fname, " = ", safe_cat(cexpr, ";")))
+                }
+                fc = ls_next(c, fc)
+                fsteps = fsteps + 1
+            }
+            cg_append_line(out_path, "    return r;")
+            cg_append_line(out_path, "}")
+            emitted = true
+        }
+        oi = oi + 1
+    }
+    if emitted { cg_append(out_path, "\n") }
+    return 0
+}
+
 fn emit_toolresult_typedefs(c Compiler, cg CGState, out_path str) int {
     let tc = cget_int(cg, 3)
     let tr_idx = slice_zeros_int(128)
@@ -1039,6 +1162,108 @@ fn emit_toolresult_typedefs(c Compiler, cg CGState, out_path str) int {
     return 0
 }
 
+fn policy_split_items(cg CGState, joined str, sep int) str {
+    let n = str_len(joined)
+    let mut out = ""
+    let mut cnt = 0
+    let mut start = 0
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && start >= 0 && start <= i && cnt >= 0 && cnt <= i
+        decreases n - i
+    {
+        if str_byte_at(joined, i) == sep {
+            let val = str_slice(joined, start, i)
+            if cnt > 0 { out = safe_cat(out, ", ") }
+            out = safe_cat(out, c_string_literal(val))
+            cnt = cnt + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if n > 0 && cnt < 1000000 {
+        let val = str_slice(joined, start, n)
+        if cnt > 0 { out = safe_cat(out, ", ") }
+        out = safe_cat(out, c_string_literal(val))
+        cnt = cnt + 1
+    }
+    cset_int(cg, 8, cnt)
+    if cnt == 0 { return "\"\"" }
+    return out
+}
+
+fn policy_items_str(cg CGState, joined str) str {
+    return policy_split_items(cg, joined, 10)
+}
+
+fn policy_find_byte(s str, b int, from int) int
+    requires from >= 0 && from <= str_len(s)
+    ensures result >= from && result <= str_len(s)
+{
+    let n = str_len(s)
+    let mut i = from
+    while i < n
+        invariant i >= from && i <= n
+        decreases n - i
+    {
+        if str_byte_at(s, i) == b { return i }
+        i = i + 1
+    }
+    return n
+}
+
+fn emit_policy_cmds(cg CGState, out_path str, encoded str) int {
+    let n = str_len(encoded)
+    let mut inits = ""
+    let mut cnt = 0
+    let mut pos = 0
+    while pos < n
+        invariant pos >= 0 && pos <= n && cnt >= 0 && cnt <= pos
+        decreases n - pos
+    {
+        let le = policy_find_byte(encoded, 10, pos)
+        let rec = str_slice(encoded, pos, le)
+        if str_len(rec) > 0 {
+            let t1 = policy_find_byte(rec, 9, 0)
+            let mut t2 = t1
+            if t1 < str_len(rec) { t2 = policy_find_byte(rec, 9, t1 + 1) }
+            let mut t3 = t2
+            if t2 < str_len(rec) { t3 = policy_find_byte(rec, 9, t2 + 1) }
+            let prog = str_slice(rec, 0, t1)
+            let mut ap = "false"
+            if t1 < t2 && str_slice(rec, t1 + 1, t2) == "1" { ap = "true" }
+            let mut subs = ""
+            if t2 < t3 { subs = str_slice(rec, t2 + 1, t3) }
+            let mut flgs = ""
+            if t3 < str_len(rec) { flgs = str_slice(rec, t3 + 1, str_len(rec)) }
+            let sname = safe_cat("kerb_policy_subs_", int_to_str(cnt))
+            let fname = safe_cat("kerb_policy_flags_", int_to_str(cnt))
+            let sitems = policy_split_items(cg, subs, 44)
+            let sc = cget_int(cg, 8)
+            let fitems = policy_split_items(cg, flgs, 44)
+            let fc = cget_int(cg, 8)
+            cg_append(out_path, safe_cat4("    static const char *const ", sname, "[] = { ", safe_cat(sitems, " };\n")))
+            cg_append(out_path, safe_cat4("    static const char *const ", fname, "[] = { ", safe_cat(fitems, " };\n")))
+            let mut sref = "NULL"
+            if sc > 0 { sref = sname }
+            let mut fref = "NULL"
+            if fc > 0 { fref = fname }
+            let entry = safe_cat4("{ ", c_string_literal(prog), safe_cat4(", ", sref, ", ", int_to_str(sc)), safe_cat4(", ", fref, ", ", safe_cat4(int_to_str(fc), ", ", ap, " }")))
+            if cnt > 0 { inits = safe_cat(inits, ", ") }
+            inits = safe_cat(inits, entry)
+            cnt = cnt + 1
+        }
+        if le < n { pos = le + 1 } else { pos = n }
+    }
+    if cnt == 0 {
+        cg_append(out_path, "    static const KerbPolicyCmd kerb_policy_cmds[] = { { NULL, NULL, 0, NULL, 0, false } };\n")
+    } else {
+        cg_append(out_path, safe_cat3("    static const KerbPolicyCmd kerb_policy_cmds[] = { ", inits, " };\n"))
+    }
+    cset_int(cg, 8, cnt)
+    return cnt
+}
+
 fn emit_fn_signatures_and_bodies(c Compiler, cg CGState, out_path str, bodies_path str) int
     requires c.meta.len > 9
 {
@@ -1070,7 +1295,19 @@ fn emit_fn_signatures_and_bodies(c Compiler, cg CGState, out_path str, bodies_pa
     }
     let mfi = find_fn_idx(c, "main")
     if mfi >= 0 && node_a(c, fn_ast(c, mfi)) < 0 {
-        cg_append(out_path, "int main(int argc, char **argv) {\n    kerb_init_args(argc, argv);\n    return (int)kerb_main();\n}\n")
+        if c.meta.len > 14 && c.meta[14] != 0 && c.diag.len > 14 {
+            let ritems = policy_items_str(cg, c.diag[12])
+            let rn = cget_int(cg, 8)
+            cg_append(out_path, "int main(int argc, char **argv) {\n")
+            cg_append(out_path, safe_cat3("    static const char *const kerb_policy_roots[] = { ", ritems, " };\n"))
+            emit_policy_cmds(cg, out_path, c.diag[13])
+            let cn = cget_int(cg, 8)
+            let mut tail = safe_cat4("    kerb_set_sandbox_policy(kerb_policy_roots, ", int_to_str(rn), ", kerb_policy_cmds, ", int_to_str(cn))
+            tail = safe_cat(tail, ");\n    kerb_init_args(argc, argv);\n    return (int)kerb_main();\n}\n")
+            cg_append(out_path, tail)
+        } else {
+            cg_append(out_path, "int main(int argc, char **argv) {\n    kerb_init_args(argc, argv);\n    return (int)kerb_main();\n}\n")
+        }
     }
     return 0
 }
@@ -1096,6 +1333,7 @@ fn generate_c_to_file(c Compiler, out_path str) int {
     cg_write(out_path, "/* Generated by kerbc (Stage 4). Do not edit. */\n#include <stdbool.h>\n#include <stdint.h>\n#include \"kerb_kernels.h\"\n#include <string.h>\n\n")
     emit_struct_typedefs(c, cg, out_path)
     emit_toolresult_typedefs(c, cg, out_path)
+    emit_struct_clone_helpers(c, cg, out_path)
     emit_fn_signatures_and_bodies(c, cg, out_path, bodies_path)
     if str_len(bodies_path) > 0 {
         let rm_cmd = safe_cat("rm -f ", bodies_path)

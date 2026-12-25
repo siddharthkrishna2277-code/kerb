@@ -63,18 +63,17 @@ fn set_type_slot(c Compiler, ty int, kind int, a int, b int, name str) int
 }
 
 fn init_types(c Compiler) int {
-    let mut st = c
-    if st.meta.len <= 30 { return 0 }
-    st.meta[4] = 13
-    st.meta[20] = 0
-    st.meta[21] = 0
-    st.meta[22] = 0
-    st.meta[23] = 0
-    st.meta[24] = 0
-    st.meta[25] = 0
-    st.meta[26] = 0
-    st.meta[29] = 0
-    st.meta[30] = 0
+    if c.meta.len <= 30 { return 0 }
+    c.meta[4] = 13
+    c.meta[20] = 0
+    c.meta[21] = 0
+    c.meta[22] = 0
+    c.meta[23] = 0
+    c.meta[24] = 0
+    c.meta[25] = 0
+    c.meta[26] = 0
+    c.meta[29] = 0
+    c.meta[30] = 0
     set_type_slot(c, 0, 0, 0, -1, "<invalid>")
     set_type_slot(c, 1, 1, 0, -1, "int")
     set_type_slot(c, 2, 2, 0, -1, "f32")
@@ -92,15 +91,14 @@ fn init_types(c Compiler) int {
 }
 
 fn new_type_entry(c Compiler, kind int, a int, b int, name str) int {
-    let mut st = c
-    if st.meta.len <= 4 { return 0 }
-    let n = st.meta[4]
+    if c.meta.len <= 4 { return 0 }
+    let n = c.meta[4]
     if n < 0 || n >= 4096 {
         set_err(c, 2, "", 1, 1, "", "", "type table capacity exceeded")
         return 0
     }
     set_type_slot(c, n, kind, a, b, name)
-    st.meta[4] = n + 1
+    c.meta[4] = n + 1
     return n
 }
 
@@ -299,9 +297,8 @@ fn fn_is_builtin(c Compiler, fi int) int {
 }
 
 fn reg_fn(c Compiler, name str, ast_nd int, is_builtin int) int {
-    let mut st = c
-    if st.meta.len <= 21 { return -1 }
-    let fi = st.meta[21]
+    if c.meta.len <= 21 { return -1 }
+    let fi = c.meta[21]
     if fi < 0 || fi >= 1024 {
         tc_fail_node(c, ast_nd, "function table capacity exceeded (max 1024)")
         return -1
@@ -309,35 +306,33 @@ fn reg_fn(c Compiler, name str, ast_nd int, is_builtin int) int {
     set_int(c, 900000 + fi * 2, ast_nd)
     set_int(c, 900000 + fi * 2 + 1, is_builtin)
     set_str(c, 345000 + fi, name)
-    st.meta[21] = fi + 1
+    c.meta[21] = fi + 1
     return fi
 }
 
 // Scope & symbolic dimensions
 
 fn push_scope(c Compiler) int {
-    let mut st = c
-    if st.meta.len > 23 && st.meta[23] >= 0 && st.meta[23] < 4096 {
-        st.meta[23] = st.meta[23] + 1
+    if c.meta.len > 23 && c.meta[23] >= 0 && c.meta[23] < 4096 {
+        c.meta[23] = c.meta[23] + 1
     }
     return 0
 }
 
 fn pop_scope(c Compiler, check_pending bool) int {
-    let mut st = c
-    if st.meta.len <= 23 { return 0 }
-    let depth = st.meta[23]
-    let mut sc = st.meta[22]
+    if c.meta.len <= 23 { return 0 }
+    let depth = c.meta[23]
+    let mut sc = c.meta[22]
     if sc < 0 || sc > 4096 { return 0 }
     while sc > 0 && sc <= 4096
-        invariant sc >= 0 && sc <= 4096 && st.meta.len > 23
+        invariant sc >= 0 && sc <= 4096 && c.meta.len > 23
         decreases sc
     {
         let bi = sc - 1
         let bd = get_int(c, 875000 + bi * 4 + 3)
         if bd < depth {
-            st.meta[22] = sc
-            if depth > 0 { st.meta[23] = depth - 1 }
+            c.meta[22] = sc
+            if depth > 0 { c.meta[23] = depth - 1 }
             return 0
         }
         if check_pending && !has_err(c) && get_int(c, 875000 + bi * 4 + 2) != 0 {
@@ -350,8 +345,8 @@ fn pop_scope(c Compiler, check_pending bool) int {
         }
         sc = sc - 1
     }
-    st.meta[22] = sc
-    if depth > 0 { st.meta[23] = depth - 1 }
+    c.meta[22] = sc
+    if depth > 0 { c.meta[23] = depth - 1 }
     return 0
 }
 
@@ -371,10 +366,9 @@ fn scope_lookup(c Compiler, name str) int {
 }
 
 fn scope_define(c Compiler, name str, ty int, file str, line int, is_mut int) int {
-    let mut st = c
-    if st.meta.len <= 23 { return -1 }
-    let sc = st.meta[22]
-    let depth = st.meta[23]
+    if c.meta.len <= 23 { return -1 }
+    let sc = c.meta[22]
+    let depth = c.meta[23]
     if sc < 0 || sc > 4096 { return -1 }
     let mut i = sc - 1
     while i >= 0 && i < 4096
@@ -406,7 +400,7 @@ fn scope_define(c Compiler, name str, ty int, file str, line int, is_mut int) in
     set_int(c, 891400 + sc, line)
     set_str(c, 335000 + sc, name)
     set_str(c, 339100 + sc, file)
-    st.meta[22] = sc + 1
+    c.meta[22] = sc + 1
     return sc
 }
 
@@ -416,7 +410,19 @@ fn scope_ty(c Compiler, bi int) int {
 }
 
 fn scope_mut(c Compiler, bi int) bool {
-    if bi >= 0 && bi < 4096 { return get_int(c, 875000 + bi * 4 + 1) != 0 }
+    if bi >= 0 && bi < 4096 { return get_int(c, 875000 + bi * 4 + 1) == 1 }
+    return false
+}
+
+// Slice-element writes are also allowed through function parameters
+// (mutability slot 2): the binding itself stays immutable, but callee
+// writes through a struct/slice parameter are modeled soundly by the
+// caller's may-mutate havoc in Stage 3.
+fn scope_elem_mut(c Compiler, bi int) bool {
+    if bi >= 0 && bi < 4096 {
+        let m = get_int(c, 875000 + bi * 4 + 1)
+        return m == 1 || m == 2
+    }
     return false
 }
 
@@ -446,12 +452,11 @@ fn has_sym_dim(c Compiler, name str) bool {
 
 fn add_sym_dim(c Compiler, name str) int {
     if has_sym_dim(c, name) { return 0 }
-    let mut st = c
-    if st.meta.len <= 24 { return 0 }
-    let dc = st.meta[24]
+    if c.meta.len <= 24 { return 0 }
+    let dc = c.meta[24]
     if dc >= 0 && dc < 256 {
         set_str(c, 344000 + dc, name)
-        st.meta[24] = dc + 1
+        c.meta[24] = dc + 1
     }
     return 0
 }
@@ -511,6 +516,7 @@ fn b_param(c Compiler, name str, ty_nd int, next_cell int) int {
 
 fn add_bc(c Compiler, fn_nd int, kind str, expr_src str) int {
     if c.meta.len == 0 { return 0 }
+    if fn_nd < 0 || fn_nd >= 65536 { return 0 }
     let t0 = c.meta[0]
     tokenize_src(c, expr_src, "<builtin>")
     let t1 = c.meta[0]
@@ -1401,7 +1407,7 @@ fn tc_index_assign(c Compiler, st int, depth int) int
             tc_fail_node(c, target, safe_cat3("undefined identifier '", rname, "'"))
             return 0
         }
-        if !scope_mut(c, bi) {
+        if !scope_elem_mut(c, bi) {
             tc_fail_node(c, st, safe_cat3("cannot assign to element of immutable slice '", rname, "' (declare with 'let mut')"))
             return 0
         }
@@ -1414,7 +1420,7 @@ fn tc_index_assign(c Compiler, st int, depth int) int
                 tc_fail_node(c, node_a(c, target), safe_cat3("undefined identifier '", rname, "'"))
                 return 0
             }
-            if !scope_mut(c, bi) {
+            if !scope_elem_mut(c, bi) {
                 tc_fail_node(c, st, safe_cat3("cannot assign to slice element of immutable variable '", rname, "' (declare with 'let mut')"))
                 return 0
             }
@@ -1466,20 +1472,19 @@ fn tc_while(c Compiler, st int, depth int) int
         tc_fail_node(c, cond, safe_cat("'while' condition must be bool, got ", format_type(c, ct)))
         return 0
     }
-    let mut st_m = c
-    if st_m.meta.len <= 30 { return 0 }
+    if c.meta.len <= 30 { return 0 }
     let mut icell = node_b(c, st)
     let mut steps = 0
     while icell >= 0 && steps < 64 && !has_err(c)
-        invariant steps >= 0 && steps <= 64 && st_m.meta.len > 30
+        invariant steps >= 0 && steps <= 64 && c.meta.len > 30
         decreases 64 - steps
     {
         let inv = ls_val(c, icell)
         check_purity_rec(c, inv, "invariant", 0)
         if has_err(c) { return 0 }
-        st_m.meta[30] = 1
+        c.meta[30] = 1
         let it = check_expr(c, inv, 2, depth + 1)
-        st_m.meta[30] = 0
+        c.meta[30] = 0
         if has_err(c) { return 0 }
         if it != 3 {
             tc_fail_node(c, inv, safe_cat("'invariant' clause must have type bool, got ", format_type(c, it)))
@@ -1491,9 +1496,9 @@ fn tc_while(c Compiler, st int, depth int) int
     let dec = node_c(c, st)
     check_purity_rec(c, dec, "decreases", 0)
     if has_err(c) { return 0 }
-    st_m.meta[30] = 1
+    c.meta[30] = 1
     let dt = check_expr(c, dec, 2, depth + 1)
-    st_m.meta[30] = 0
+    c.meta[30] = 0
     if has_err(c) { return 0 }
     if dt != 1 {
         tc_fail_node(c, dec, safe_cat("'decreases' clause must have type int, got ", format_type(c, dt)))
@@ -1672,21 +1677,20 @@ fn check_struct_cycle_dfs(c Compiler, si int, file str, line int, depth int) int
 }
 
 fn check_function_decl(c Compiler, fnd int) int {
-    let mut st = c
-    if st.meta.len <= 30 || st.diag.len <= 7 { return 0 }
+    if c.meta.len <= 30 || c.diag.len <= 7 { return 0 }
     let fname = node_s(c, fnd)
-    st.diag[7] = fname
-    st.meta[24] = 0
-    st.meta[22] = 0
-    st.meta[23] = 0
-    st.meta[29] = 0
-    st.meta[30] = 0
+    c.diag[7] = fname
+    c.meta[24] = 0
+    c.meta[22] = 0
+    c.meta[23] = 0
+    c.meta[29] = 0
+    c.meta[30] = 0
     push_scope(c)
 
     let mut pcell = node_a(c, fnd)
     let mut psteps = 0
     while pcell >= 0 && psteps < 64 && !has_err(c)
-        invariant psteps >= 0 && psteps <= 64 && st.meta.len > 30 && st.diag.len > 7
+        invariant psteps >= 0 && psteps <= 64 && c.meta.len > 30 && c.diag.len > 7
         decreases 64 - psteps
     {
         let prm = ls_val(c, pcell)
@@ -1695,11 +1699,11 @@ fn check_function_decl(c Compiler, fnd int) int {
             tc_fail_node(c, prm, safe_cat3("duplicate parameter '", pname, "'"))
             return 0
         }
-        let sc_before = st.meta[22]
+        let sc_before = c.meta[22]
         let pty = resolve_type_rec(c, node_a(c, prm), true, sc_before, 0)
         if has_err(c) { return 0 }
         set_nd_ty(c, prm, pty)
-        scope_define(c, pname, pty, node_file(c, prm), node_line(c, prm), 0)
+        scope_define(c, pname, pty, node_file(c, prm), node_line(c, prm), 2)
         pcell = ls_next(c, pcell)
         psteps = psteps + 1
     }
@@ -1708,12 +1712,12 @@ fn check_function_decl(c Compiler, fnd int) int {
     let rty = resolve_type_rec(c, node_b(c, fnd), false, 4096, 0)
     if has_err(c) { return 0 }
     set_nd_ty(c, fnd, rty)
-    st.meta[25] = rty
+    c.meta[25] = rty
 
     let mut ccell = node_c(c, fnd)
     let mut csteps = 0
     while ccell >= 0 && csteps < 64 && !has_err(c)
-        invariant csteps >= 0 && csteps <= 64 && st.meta.len > 30 && st.diag.len > 7
+        invariant csteps >= 0 && csteps <= 64 && c.meta.len > 30 && c.diag.len > 7
         decreases 64 - csteps
     {
         let cl = ls_val(c, ccell)
@@ -1721,11 +1725,11 @@ fn check_function_decl(c Compiler, fnd int) int {
         let cexpr = node_a(c, cl)
         check_purity_rec(c, cexpr, ckind, 0)
         if has_err(c) { return 0 }
-        if ckind == "ensures" { st.meta[26] = 1 } else { st.meta[26] = 0 }
-        st.meta[30] = 1
+        if ckind == "ensures" { c.meta[26] = 1 } else { c.meta[26] = 0 }
+        c.meta[30] = 1
         let ct = check_expr(c, cexpr, 0, 0)
-        st.meta[26] = 0
-        st.meta[30] = 0
+        c.meta[26] = 0
+        c.meta[30] = 0
         if has_err(c) { return 0 }
         if ckind == "decreases" {
             if ct != 1 {
@@ -1743,23 +1747,23 @@ fn check_function_decl(c Compiler, fnd int) int {
     }
     if has_err(c) { return 0 }
 
-    if fn_is_spec(c, fnd) { st.meta[29] = 1 } else { st.meta[29] = 0 }
+    if fn_is_spec(c, fnd) { c.meta[29] = 1 } else { c.meta[29] = 0 }
     let mut bcell = node_d(c, fnd)
     let mut bsteps = 0
     while bcell >= 0 && bsteps < 4096 && !has_err(c)
-        invariant bsteps >= 0 && bsteps <= 4096 && st.meta.len > 30 && st.diag.len > 7
+        invariant bsteps >= 0 && bsteps <= 4096 && c.meta.len > 30 && c.diag.len > 7
         decreases 4096 - bsteps
     {
         check_stmt(c, ls_val(c, bcell), 0)
         bcell = ls_next(c, bcell)
         bsteps = bsteps + 1
     }
-    st.meta[29] = 0
+    c.meta[29] = 0
     if !has_err(c) { pop_scope(c, true) }
     if !has_err(c) && !block_returns(c, node_d(c, fnd), 0) {
         tc_fail_node(c, fnd, safe_cat3("function '", fname, "' may finish without returning a value"))
     }
-    st.diag[7] = ""
+    c.diag[7] = ""
     return 0
 }
 
@@ -2137,11 +2141,10 @@ fn typecheck_program(c Compiler) int {
     register_builtins_std(c)
     if has_err(c) || c.meta.len <= 21 { return 0 }
 
-    let mut st = c
-    let mut scell = st.meta[11]
+    let mut scell = c.meta[11]
     let mut ssteps = 0
     while scell >= 0 && ssteps < 512 && !has_err(c)
-        invariant ssteps >= 0 && ssteps <= 512 && st.meta.len > 21
+        invariant ssteps >= 0 && ssteps <= 512 && c.meta.len > 21
         decreases 512 - ssteps
     {
         let sd = ls_val(c, scell)
@@ -2154,7 +2157,7 @@ fn typecheck_program(c Compiler) int {
             tc_fail_node(c, sd, safe_cat3("duplicate struct '", sname, "'"))
             return 0
         }
-        let si = st.meta[20]
+        let si = c.meta[20]
         if si < 0 || si >= 512 {
             tc_fail_node(c, sd, "struct table capacity exceeded")
             return 0
@@ -2166,7 +2169,7 @@ fn typecheck_program(c Compiler) int {
         set_int(c, 870000 + si * 4 + 3, sty)
         set_str(c, 333000 + si, sname)
         set_nd_ty(c, sd, sty)
-        st.meta[20] = si + 1
+        c.meta[20] = si + 1
         let mut fcell = node_a(c, sd)
         let mut fsteps = 0
         while fcell >= 0 && fsteps < 64

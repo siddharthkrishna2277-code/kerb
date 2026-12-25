@@ -1,10 +1,12 @@
 import argparse
 import dataclasses
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 from src.codegen_c import generate_c
@@ -12,11 +14,74 @@ from src.lexer import LexError
 from src.parser import ParseError, parse_file
 from src.pkg import PackageError, pkg_init, pkg_install, pkg_list, pkg_verify
 from src.typecheck import TypeCheckError, typecheck
-from src.verifier import VerificationError, expr_to_string, verify
+from src.verifier import SandboxPolicy, SandboxPolicyCmd, VerificationError, expr_to_string, verify
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 
 _PIPELINE_ERRORS = (LexError, ParseError, PackageError, TypeCheckError, VerificationError, OSError)
+_BAD_PROG_CHARS = set("/\\ \t\r\n\x00;&|$`<>()'\"")
+
+
+class PolicyError(Exception):
+    pass
+
+
+def _check_str_list(raw, label: str, path, *, require_dash: bool = False) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(v, str) and v and "\x00" not in v for v in raw):
+        raise PolicyError(f"[POLICY ERROR] {path}: '{label}' must be a list of non-empty strings")
+    if require_dash and any(not v.startswith("-") for v in raw):
+        raise PolicyError(f"[POLICY ERROR] {path}: every entry in '{label}' must start with '-'")
+    return tuple(raw)
+
+
+def _load_policy(path) -> SandboxPolicy:
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise PolicyError(f"[POLICY ERROR] cannot parse sandbox policy '{path}': {error}") from error
+    if not isinstance(data, dict) or not set(data.keys()).issubset({"sandbox"}):
+        raise PolicyError(f"[POLICY ERROR] {path}: only top-level [sandbox] table is allowed")
+    sb = data.get("sandbox")
+    if not isinstance(sb, dict) or not set(sb.keys()).issubset({"allowed_roots", "allow_cmd"}):
+        raise PolicyError(f"[POLICY ERROR] {path}: invalid [sandbox] keys (allowed: allowed_roots, allow_cmd)")
+    raw_roots = _check_str_list(sb.get("allowed_roots"), "sandbox.allowed_roots", path)
+    roots: list[str] = []
+    for r in raw_roots:
+        if not os.path.isabs(r):
+            raise PolicyError(f"[POLICY ERROR] {path}: allowed_roots entry '{r}' must be an absolute path")
+        roots.append(os.path.realpath(r))
+    raw_cmds = sb.get("allow_cmd", [])
+    if not isinstance(raw_cmds, list):
+        raise PolicyError(f"[POLICY ERROR] {path}: 'sandbox.allow_cmd' must be an array of tables")
+    allow_cmds: list[SandboxPolicyCmd] = []
+    seen_progs: set[str] = set()
+    for entry in raw_cmds:
+        if not isinstance(entry, dict) or not set(entry.keys()).issubset(
+            {"prog", "allowed_subcommands", "allowed_flags", "allow_path_args"}
+        ):
+            raise PolicyError(f"[POLICY ERROR] {path}: invalid [[sandbox.allow_cmd]] entry")
+        prog = entry.get("prog")
+        if not isinstance(prog, str) or not prog or any(ch in _BAD_PROG_CHARS for ch in prog) or ".." in prog:
+            raise PolicyError(f"[POLICY ERROR] {path}: invalid prog name {prog!r} in [[sandbox.allow_cmd]]")
+        if prog in seen_progs:
+            raise PolicyError(f"[POLICY ERROR] {path}: duplicate prog '{prog}' in [[sandbox.allow_cmd]]")
+        seen_progs.add(prog)
+        subs = _check_str_list(entry.get("allowed_subcommands"), "allowed_subcommands", path)
+        flags = _check_str_list(entry.get("allowed_flags"), "allowed_flags", path, require_dash=True)
+        allow_path = entry.get("allow_path_args", False)
+        if not isinstance(allow_path, bool):
+            raise PolicyError(f"[POLICY ERROR] {path}: 'allow_path_args' must be a boolean")
+        allow_cmds.append(SandboxPolicyCmd(prog, subs, flags, allow_path))
+    if not roots and not allow_cmds:
+        raise PolicyError(f"[POLICY ERROR] {path}: policy file has no allowlist entries")
+    return SandboxPolicy(
+        roots=tuple(roots),
+        cmds=(),
+        argvs=tuple(c.prog for c in allow_cmds),
+        allow_cmds=tuple(allow_cmds),
+    )
 
 
 class FreezeContractsError(Exception):
@@ -130,7 +195,13 @@ def _load_verified(
     dual_solver: bool = False,
     allow_tool_overrides: bool = False,
     sandbox: bool = False,
+    policy_path=None,
 ):
+    policy = _load_policy(policy_path) if policy_path is not None else None
+    if policy is not None:
+        sandbox = True
+    if sandbox and policy is None:
+        raise PolicyError("[POLICY ERROR] --sandbox requires --policy <file.toml>")
     program = parse_file(path)
     if freeze_ref is not None:
         _check_freeze(parse_file(freeze_ref), program)
@@ -140,16 +211,18 @@ def _load_verified(
         dual_solver=dual_solver,
         allow_tool_overrides=allow_tool_overrides,
         sandbox=sandbox,
+        sandbox_policy=policy,
     )
-    return program
+    codegen_policy = (policy.roots, policy.allow_cmds) if policy is not None else None
+    return program, codegen_policy
 
 
-def _build_tentative(program, tentative: Path) -> None:
+def _build_tentative(program, tentative: Path, sandbox_policy=None) -> None:
     from src.backend import compile_c
     from src.verify_binary import confirm_binary
 
     generated = tentative.with_suffix(".c")
-    generated.write_text(generate_c(program), encoding="utf-8")
+    generated.write_text(generate_c(program, sandbox_policy), encoding="utf-8")
     compile_c(generated, tentative)
     confirm_binary(tentative, program)
 
@@ -175,6 +248,8 @@ def _error_fields(error):
         return 1, error.span.line, None, None, None
     if isinstance(error, PackageError):
         return 1, None, error.package, str(error), None
+    if isinstance(error, PolicyError):
+        return 1, None, None, str(error), None
     if isinstance(error, FreezeContractsError):
         return 1, None, error.function, error.violated_contract, None
     if isinstance(error, TypeCheckError):
@@ -247,8 +322,9 @@ def cmd_check(args) -> int:
             dual_solver=dual,
             allow_tool_overrides=allow_ov,
             sandbox=sandbox,
+            policy_path=getattr(args, "policy", None),
         )
-    except _PIPELINE_ERRORS + (FreezeContractsError,) as error:
+    except _PIPELINE_ERRORS + (FreezeContractsError, PolicyError) as error:
         return _report_failure(args, args.file, error)
     if args.json:
         _json_result("verified", 3, args.file, dual_solver=dual)
@@ -262,20 +338,21 @@ def cmd_build(args) -> int:
     allow_ov = getattr(args, "allow_tool_overrides", False)
     sandbox = getattr(args, "sandbox", False)
     try:
-        program = _load_verified(
+        program, codegen_policy = _load_verified(
             args.file,
             args.freeze_contracts,
             dual_solver=dual,
             allow_tool_overrides=allow_ov,
             sandbox=sandbox,
+            policy_path=getattr(args, "policy", None),
         )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
-            _build_tentative(program, tentative)
+            _build_tentative(program, tentative, codegen_policy)
             output = Path(args.output)
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tentative), str(output))
-    except _pipeline_errors() + (FreezeContractsError,) as error:
+    except _pipeline_errors() + (FreezeContractsError, PolicyError) as error:
         _remove_output(args.output)
         return _report_failure(args, args.file, error)
     if args.json:
@@ -290,19 +367,20 @@ def cmd_run(args) -> int:
     allow_ov = getattr(args, "allow_tool_overrides", False)
     sandbox = getattr(args, "sandbox", False)
     try:
-        program = _load_verified(
+        program, codegen_policy = _load_verified(
             args.file,
             args.freeze_contracts,
             dual_solver=dual,
             allow_tool_overrides=allow_ov,
             sandbox=sandbox,
+            policy_path=getattr(args, "policy", None),
         )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
-            _build_tentative(program, tentative)
+            _build_tentative(program, tentative, codegen_policy)
             result = subprocess.run([str(tentative)])
             return result.returncode
-    except _pipeline_errors() + (FreezeContractsError,) as error:
+    except _pipeline_errors() + (FreezeContractsError, PolicyError) as error:
         print(error, file=sys.stderr)
         return 1
 
@@ -411,6 +489,7 @@ def main(argv=None) -> int:
     check_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     check_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     check_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
+    check_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
     check_parser.set_defaults(func=cmd_check)
 
     build_parser = subparsers.add_parser(
@@ -423,6 +502,7 @@ def main(argv=None) -> int:
     build_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     build_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     build_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
+    build_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
     build_parser.set_defaults(func=cmd_build)
 
     run_parser = subparsers.add_parser("run", help="build (Stages 1-6) and execute the verified binary")
@@ -431,6 +511,7 @@ def main(argv=None) -> int:
     run_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     run_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     run_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
+    run_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
     run_parser.set_defaults(func=cmd_run)
 
     pkg_parser = subparsers.add_parser("pkg", help="manage verified Kerb packages (kerb.toml / kerb.lock)")

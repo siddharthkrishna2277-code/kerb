@@ -71,8 +71,7 @@ fn vget_int(v VState, idx int) int {
 }
 
 fn vset_int(v VState, idx int, val int) int {
-    let mut mv = v
-    if idx >= 0 && idx < mv.ints.len { mv.ints[idx] = val }
+    if idx >= 0 && idx < v.ints.len { v.ints[idx] = val }
     return 0
 }
 
@@ -82,8 +81,7 @@ fn vget_str(v VState, idx int) str {
 }
 
 fn vset_str(v VState, idx int, val str) int {
-    let mut mv = v
-    if idx >= 0 && idx < mv.strs.len { mv.strs[idx] = val }
+    if idx >= 0 && idx < v.strs.len { v.strs[idx] = val }
     return 0
 }
 
@@ -1397,13 +1395,385 @@ fn eval_spec_fn(c Compiler, v VState, fnd int, arg_syms Slice<int>, argc int, de
     return out
 }
 
-fn v_record_guard2(v VState, count_slot int, base int, pred str, target_id str) int
-    requires base >= 0 && base < 24000
+// Callee may-mutate entries (v2.6.1): for each function/parameter, which
+// struct slice fields may be written through that parameter. Storage:
+// c.ints[902048 + (fi*16 + pi)*8 + chunk] (free arena gap after the
+// functions table), one byte per 8 fields; bit tests use repeated
+// division and bit values are small constants, so no pow2 overflow
+// obligations arise. Parameters at index >= 16 conservatively havoc all
+// fields. Entries only ever accumulate bits during the fixpoint.
+fn mm_bit_value(pos int) int {
+    if pos == 0 { return 1 }
+    if pos == 1 { return 2 }
+    if pos == 2 { return 4 }
+    if pos == 3 { return 8 }
+    if pos == 4 { return 16 }
+    if pos == 5 { return 32 }
+    if pos == 6 { return 64 }
+    if pos == 7 { return 128 }
+    return 0
+}
+
+fn mm_bit_at(byte int, pos int) bool {
+    let mut b = byte
+    if b < 0 { b = 0 }
+    if b > 255 { b = 255 }
+    let mut m = b
+    let mut i = 0
+    while i < pos && i < 8
+        invariant i >= 0 && m >= 0 && m <= 255
+        decreases pos - i
+    {
+        m = m / 2
+        i = i + 1
+    }
+    return m % 2 == 1
+}
+
+fn mm_byte(c Compiler, idx int) int {
+    if idx >= 0 && idx < 131072 { return get_int(c, 902048 + idx) }
+    return 0
+}
+
+fn mm_entry_has(c Compiler, fi int, pi int, fidx int) bool {
+    if pi >= 16 { return true }
+    if fi < 0 || fi >= 1024 || pi < 0 || fidx < 0 || fidx >= 64 { return true }
+    let byte = mm_byte(c, (fi * 16 + pi) * 8 + fidx / 8)
+    return mm_bit_at(byte, fidx % 8)
+}
+
+fn mm_entry_nonzero(c Compiler, fi int, pi int) bool {
+    if pi >= 16 { return true }
+    if fi < 0 || fi >= 1024 || pi < 0 { return true }
+    let mut chunk = 0
+    while chunk < 8
+        invariant chunk >= 0 && chunk <= 8
+        decreases 8 - chunk
+    {
+        let byte = mm_byte(c, (fi * 16 + pi) * 8 + chunk)
+        if byte != 0 { return true }
+        chunk = chunk + 1
+    }
+    return false
+}
+
+fn mm_entry_add(c Compiler, fi int, pi int, fidx int) bool {
+    if fi < 0 || fi >= 1024 || pi < 0 || pi >= 16 || fidx < 0 || fidx >= 64 { return false }
+    let slot = 902048 + (fi * 16 + pi) * 8 + fidx / 8
+    let mut byte = mm_byte(c, (fi * 16 + pi) * 8 + fidx / 8)
+    if byte < 0 { byte = 0 }
+    if byte > 255 { byte = 255 }
+    if mm_bit_at(byte, fidx % 8) { return false }
+    set_int(c, slot, mm_merge_byte(byte, mm_bit_value(fidx % 8)))
+    return true
+}
+
+fn mm_merge_byte(a int, b int) int {
+    let mut x = a
+    if x < 0 { x = 0 }
+    if x > 255 { x = 255 }
+    let mut y = b
+    if y < 0 { y = 0 }
+    if y > 255 { y = 255 }
+    let mut out = 0
+    if mm_bit_at(x, 0) || mm_bit_at(y, 0) { out = out + 1 }
+    if mm_bit_at(x, 1) || mm_bit_at(y, 1) { out = out + 2 }
+    if mm_bit_at(x, 2) || mm_bit_at(y, 2) { out = out + 4 }
+    if mm_bit_at(x, 3) || mm_bit_at(y, 3) { out = out + 8 }
+    if mm_bit_at(x, 4) || mm_bit_at(y, 4) { out = out + 16 }
+    if mm_bit_at(x, 5) || mm_bit_at(y, 5) { out = out + 32 }
+    if mm_bit_at(x, 6) || mm_bit_at(y, 6) { out = out + 64 }
+    if mm_bit_at(x, 7) || mm_bit_at(y, 7) { out = out + 128 }
+    return out
+}
+
+fn mm_entry_merge(c Compiler, dfi int, dpi int, sfi int, spi int) bool {
+    if dfi < 0 || dfi >= 1024 || dpi < 0 || dpi >= 16 { return false }
+    if sfi < 0 || sfi >= 1024 || spi < 0 || spi >= 16 { return false }
+    let mut changed = false
+    let mut chunk = 0
+    while chunk < 8
+        invariant chunk >= 0 && chunk <= 8
+        decreases 8 - chunk
+    {
+        let dslot = (dfi * 16 + dpi) * 8 + chunk
+        let cur = mm_byte(c, dslot)
+        let merged = mm_merge_byte(cur, mm_byte(c, (sfi * 16 + spi) * 8 + chunk))
+        if merged != cur {
+            set_int(c, 902048 + dslot, merged)
+            changed = true
+        }
+        chunk = chunk + 1
+    }
+    return changed
+}
+
+fn struct_field_index(c Compiler, si int, fname str) int {
+    if si < 0 || si >= 512 { return -1 }
+    let sd = st_ast(c, si)
+    let mut fc = node_a(c, sd)
+    let mut steps = 0
+    let mut idx = 0
+    while fc >= 0 && steps < 64
+        invariant steps >= 0 && steps <= 64 && idx >= 0 && idx <= steps
+        decreases 64 - steps
+    {
+        if node_s(c, ls_val(c, fc)) == fname { return idx }
+        idx = idx + 1
+        fc = ls_next(c, fc)
+        steps = steps + 1
+    }
+    return -1
+}
+
+fn mm_expr_scan_sub(c Compiler, fi int, pi int, param_name str, e int, depth int) bool
+    requires depth >= 0 && depth <= 64
+{
+    return mm_expr_scan(c, fi, pi, param_name, e, depth)
+}
+
+fn mm_block_scan_sub(c Compiler, fi int, pi int, param_name str, param_si int, head int, depth int) bool
+    requires depth >= 0 && depth <= 64
+{
+    return mm_block_scan(c, fi, pi, param_name, param_si, head, depth)
+}
+
+fn mm_expr_scan(c Compiler, fi int, pi int, param_name str, e int, depth int) bool
+    requires depth >= 0 && depth <= 64
+{
+    if e < 0 || depth >= 64 { return false }
+    let k = node_kind(c, e)
+    if k == 139 {
+        let mut changed = false
+        let gfi = find_fn_idx(c, node_s(c, e))
+        let mut ac = node_a(c, e)
+        let mut pos = 0
+        while ac >= 0 && pos < 64
+            invariant pos >= 0 && pos <= 64
+            decreases 64 - pos
+        {
+            let av = ls_val(c, ac)
+            if gfi >= 0 && node_kind(c, av) == 134 && node_s(c, av) == param_name {
+                if mm_entry_merge(c, fi, pi, gfi, pos) { changed = true }
+            }
+            if mm_expr_scan_sub(c, fi, pi, param_name, av, depth + 1) { changed = true }
+            ac = ls_next(c, ac)
+            pos = pos + 1
+        }
+        return changed
+    }
+    if k == 135 { return mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, e), depth + 1) }
+    if k == 137 { return mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, e), depth + 1) }
+    if k == 136 || k == 138 {
+        let ca = mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, e), depth + 1)
+        let cb = mm_expr_scan_sub(c, fi, pi, param_name, node_b(c, e), depth + 1)
+        return ca || cb
+    }
+    if k == 140 {
+        let mut changed = false
+        let mut ic = node_a(c, e)
+        let mut steps = 0
+        while ic >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            if mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, ls_val(c, ic)), depth + 1) { changed = true }
+            ic = ls_next(c, ic)
+            steps = steps + 1
+        }
+        return changed
+    }
+    return false
+}
+
+fn mm_block_scan(c Compiler, fi int, pi int, param_name str, param_si int, head int, depth int) bool
+    requires depth >= 0 && depth <= 64
+{
+    if depth >= 64 { return false }
+    let mut changed = false
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 4096
+        invariant steps >= 0 && steps <= 4096
+        decreases 4096 - steps
+    {
+        let st = ls_val(c, cell)
+        let k = node_kind(c, st)
+        if k == 120 { if mm_expr_scan_sub(c, fi, pi, param_name, node_b(c, st), depth + 1) { changed = true } }
+        if k == 121 || k == 122 || k == 124 || k == 125 {
+            if mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, st), depth + 1) { changed = true }
+        }
+        if k == 123 {
+            let tgt = node_a(c, st)
+            if node_kind(c, tgt) == 137 && node_kind(c, node_a(c, tgt)) == 134 && node_s(c, node_a(c, tgt)) == param_name && param_si >= 0 {
+                if mm_entry_add(c, fi, pi, struct_field_index(c, param_si, node_s(c, tgt))) { changed = true }
+            }
+            if mm_expr_scan_sub(c, fi, pi, param_name, node_b(c, st), depth + 1) { changed = true }
+            if mm_expr_scan_sub(c, fi, pi, param_name, node_c(c, st), depth + 1) { changed = true }
+        }
+        if k == 126 {
+            if mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, st), depth + 1) { changed = true }
+            if mm_block_scan_sub(c, fi, pi, param_name, param_si, node_b(c, st), depth + 1) { changed = true }
+            if node_d(c, st) >= 0 {
+                let nc = list_cons(c, node_d(c, st), -1)
+                if mm_block_scan_sub(c, fi, pi, param_name, param_si, nc, depth + 1) { changed = true }
+            } else {
+                if node_c(c, st) >= 0 {
+                    if mm_block_scan_sub(c, fi, pi, param_name, param_si, node_c(c, st), depth + 1) { changed = true }
+                }
+            }
+        }
+        if k == 127 {
+            if mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, st), depth + 1) { changed = true }
+            if mm_block_scan_sub(c, fi, pi, param_name, param_si, node_d(c, st), depth + 1) { changed = true }
+        }
+        if k == 128 {
+            if mm_expr_scan_sub(c, fi, pi, param_name, node_a(c, st), depth + 1) { changed = true }
+            if mm_block_scan_sub(c, fi, pi, param_name, param_si, node_b(c, st), depth + 1) { changed = true }
+            if mm_block_scan_sub(c, fi, pi, param_name, param_si, node_c(c, st), depth + 1) { changed = true }
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return changed
+}
+
+fn compute_may_mutate(c Compiler) int {
+    if c.meta.len <= 9 { return 0 }
+    let mut zi = 0
+    while zi < 131072
+        invariant zi >= 0 && zi <= 131072
+        decreases 131072 - zi
+    {
+        set_int(c, 902048 + zi, 0)
+        zi = zi + 1
+    }
+    let mut changed = true
+    let mut passes = 0
+    while changed && passes < 1100
+        invariant passes >= 0 && passes <= 1100
+        decreases 1100 - passes
+    {
+        changed = false
+        passes = passes + 1
+        let mut fc = c.meta[9]
+        let mut fsteps = 0
+        while fc >= 0 && fsteps < 1024
+            invariant fsteps >= 0 && fsteps <= 1024
+            decreases 1024 - fsteps
+        {
+            let fnd = ls_val(c, fc)
+            if !fn_is_spec(c, fnd) {
+                let fi = find_fn_idx(c, node_s(c, fnd))
+                let mut pc = node_a(c, fnd)
+                let mut pi = 0
+                while pc >= 0 && pi < 64
+                    invariant pi >= 0 && pi <= 64
+                    decreases 64 - pi
+                {
+                    let prm = ls_val(c, pc)
+                    let pty = nd_ty(c, prm)
+                    let mut psi = -1
+                    if ty_kind(c, pty) == 8 { psi = ty_a(c, pty) }
+                    if mm_block_scan(c, fi, pi, node_s(c, prm), psi, node_d(c, fnd), 0) { changed = true }
+                    pc = ls_next(c, pc)
+                    pi = pi + 1
+                }
+            }
+            fc = ls_next(c, fc)
+            fsteps = fsteps + 1
+        }
+        if fc >= 0 { changed = false }
+    }
+    return 0
+}
+
+fn havoc_all_slices_sub(c Compiler, v VState, sym int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    return havoc_all_slices(c, v, sym, depth)
+}
+
+fn havoc_all_slices(c Compiler, v VState, sym int, depth int) int
+    requires depth >= 0 && depth <= 16
+{
+    if depth >= 16 { return sym }
+    let sk = sym_kind(v, sym)
+    if sk == 7 {
+        let et = sym_a(v, sym)
+        let mut sort_s = "Int"
+        if et == 2 { sort_s = "Real" }
+        if et == 3 { sort_s = "Bool" }
+        let arr = decl_fresh_const(v, "havoc_arr", safe_cat3("(Array Int ", sort_s, ")"))
+        let ti = new_td_slot(v)
+        if et == 4 {
+            let id_arr = decl_fresh_const(v, "havoc_ids", "(Array Int Int)")
+            td_set(v, ti, 0, id_arr)
+        }
+        return new_sym(v, 7, et, ti, -1, sym_s1(v, sym), arr)
+    }
+    if sk == 8 {
+        let mut head = -1
+        let mut tail = -1
+        let mut cell = sym_b(v, sym)
+        let mut steps = 0
+        while cell >= 0 && cell < 2048 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fn_name = vget_str(v, 8500 + cell)
+            let fs = havoc_all_slices_sub(c, v, vget_int(v, 16500 + cell * 2), depth + 1)
+            let nc = fcell_push(v, fn_name, fs, -1)
+            if head < 0 { head = nc } else {
+                if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+            }
+            tail = nc
+            cell = vget_int(v, 16500 + cell * 2 + 1)
+            steps = steps + 1
+        }
+        return new_sym(v, 8, sym_a(v, sym), head, -1, "", "")
+    }
+    if sk == 9 {
+        let oks = havoc_all_slices_sub(c, v, sym_a(v, sym), depth + 1)
+        return new_sym(v, 9, oks, sym_b(v, sym), -1, "", "")
+    }
+    return sym
+}
+
+fn havoc_masked_fields(c Compiler, v VState, sym int, fi int, pi int) int {
+    if sym_kind(v, sym) != 8 { return sym }
+    let mut head = -1
+    let mut tail = -1
+    let mut cell = sym_b(v, sym)
+    let mut steps = 0
+    let mut idx = 0
+    while cell >= 0 && cell < 2048 && steps < 64
+        invariant steps >= 0 && steps <= 64 && idx >= 0 && idx <= steps
+        decreases 64 - steps
+    {
+        let fn_name = vget_str(v, 8500 + cell)
+        let mut fs = vget_int(v, 16500 + cell * 2)
+        if mm_entry_has(c, fi, pi, idx) { fs = havoc_all_slices(c, v, fs, 0) }
+        let nc = fcell_push(v, fn_name, fs, -1)
+        if head < 0 { head = nc } else {
+            if tail >= 0 && tail < 2048 { vset_int(v, 16500 + tail * 2 + 1, nc) }
+        }
+        tail = nc
+        cell = vget_int(v, 16500 + cell * 2 + 1)
+        steps = steps + 1
+        idx = idx + 1
+    }
+    return new_sym(v, 8, sym_a(v, sym), head, -1, "", "")
+}
+
+fn v_record_guard2(v VState, count_slot int, base int, extra_base int, pred str, target_id str, key_id str) int
+    requires base >= 0 && base < 24000 && extra_base >= 0 && extra_base < 24000
 {
     let cnt = vget_int(v, count_slot)
     if cnt >= 0 && cnt < 64 {
         vset_str(v, base + cnt * 2, pred)
         vset_str(v, base + cnt * 2 + 1, target_id)
+        vset_str(v, extra_base + cnt, key_id)
         vset_int(v, count_slot, cnt + 1)
     } else {
         v_cap_fail(v, "sandbox guard table exceeded 64 entries")
@@ -1411,8 +1781,32 @@ fn v_record_guard2(v VState, count_slot int, base int, pred str, target_id str) 
     return 0
 }
 
-fn v_sandbox_disj2(v VState, count_slot int, base int, target_id str) str
-    requires base >= 0 && base < 24000
+// Host `--policy` allowlist term: (or (= key lit1) (= key lit2) ...), or
+// "false" for an empty category. Joined lists live in diag[12..14].
+fn v_policy_or(v VState, joined str, key_id str) str {
+    if str_len(joined) == 0 { return "false" }
+    let n = str_len(joined)
+    let mut out = "(or"
+    let mut start = 0
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && start >= 0 && start <= i
+        decreases n - i
+    {
+        if str_byte_at(joined, i) == 10 {
+            let val = str_slice(joined, start, i)
+            out = safe_cat4(out, " (= ", key_id, safe_cat3(" ", literal_str_id(v, val), ")"))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let last = str_slice(joined, start, n)
+    out = safe_cat4(out, " (= ", key_id, safe_cat3(" ", literal_str_id(v, last), ")"))
+    return safe_cat(out, ")")
+}
+
+fn v_sandbox_disj2(c Compiler, v VState, count_slot int, base int, extra_base int, target_id str, joined str) str
+    requires base >= 0 && base < 24000 && extra_base >= 0 && extra_base < 24000
 {
     let cnt = vget_int(v, count_slot)
     if cnt <= 0 { return "false" }
@@ -1424,13 +1818,19 @@ fn v_sandbox_disj2(v VState, count_slot int, base int, target_id str) str
     {
         let p = vget_str(v, base + i * 2)
         let tid = vget_str(v, base + i * 2 + 1)
-        out = safe_cat4(out, " (and ", p, safe_cat4(" (= ", target_id, " ", safe_cat(tid, "))")))
+        let mut term = safe_cat4(" (and ", p, safe_cat4(" (= ", target_id, " ", safe_cat(tid, ")")), "")
+        if c.meta.len > 14 && c.meta[14] != 0 && c.diag.len > 14 {
+            term = safe_cat4(term, " ", v_policy_or(v, joined, vget_str(v, extra_base + i)), ")")
+        } else {
+            term = safe_cat(term, ")")
+        }
+        out = safe_cat(out, term)
         i = i + 1
     }
     return safe_cat(out, ")")
 }
 
-fn v_sandbox_argv_disj(v VState, prog_id str, alen str, aarr str) str {
+fn v_sandbox_argv_disj(c Compiler, v VState, prog_id str, alen str, aarr str) str {
     let cnt = vget_int(v, 23)
     if cnt <= 0 { return "false" }
     let mut out = "(or"
@@ -1445,7 +1845,12 @@ fn v_sandbox_argv_disj(v VState, prog_id str, alen str, aarr str) str {
         let ln = vget_str(v, b + 2)
         let ar = vget_str(v, b + 3)
         let eqs = safe_cat4(safe_cat4("(= ", prog_id, " ", pid), safe_cat4(") (= ", alen, " ", ln), safe_cat3(") (= ", aarr, " "), safe_cat(ar, ")"))
-        out = safe_cat4(out, " (and ", p, safe_cat3(" ", eqs, ")"))
+        if c.meta.len > 14 && c.meta[14] != 0 && c.diag.len > 14 {
+            let pol = v_policy_or(v, c.diag[14], vget_str(v, 22100 + i))
+            out = safe_cat4(out, " (and ", p, safe_cat4(" ", eqs, safe_cat3(" ", pol, ")"), ""))
+        } else {
+            out = safe_cat4(out, " (and ", p, safe_cat3(" ", eqs, ")"))
+        }
         i = i + 1
     }
     return safe_cat(out, ")")
@@ -1454,15 +1859,14 @@ fn v_sandbox_argv_disj(v VState, prog_id str, alen str, aarr str) str {
 fn check_sandbox_call(c Compiler, v VState, e int, fname str, margs Slice<int>, argc int) int
     requires margs.len >= 64
 {
-    if c.meta.len <= 16 || c.meta[16] == 0 || vget_int(v, 7) == 0 { return 0 }
+    if c.meta.len <= 16 || c.meta[16] == 0 || vget_int(v, 7) == 0 || c.diag.len <= 14 { return 0 }
     if (fname == "fs_read" || fname == "fs_write" || fname == "fs_append") && argc >= 1 {
-        let d = v_sandbox_disj2(v, 21, 21200, sym_s2(v, margs[0]))
+        let d = v_sandbox_disj2(c, v, 21, 21200, 21900, sym_s2(v, margs[0]), c.diag[12])
         queue_obligation(v, d, node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' requires a proven path_safe(...) guard"))
     } else if (fname == "exec_cmd" || fname == "exec_cmd_status") && argc >= 1 {
-        let d = v_sandbox_disj2(v, 22, 21400, sym_s2(v, margs[0]))
-        queue_obligation(v, d, node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' requires a proven cmd_allowed(...) guard"))
+        queue_obligation(v, "false", node_file(c, e), node_line(c, e), safe_cat3("--sandbox: legacy shell execution '", fname, "' is forbidden; use shell-less exec_argv with argv_allowed"))
     } else if fname == "exec_argv" && argc >= 2 {
-        let d = v_sandbox_argv_disj(v, sym_s2(v, margs[0]), sym_s1(v, margs[1]), td_get(v, sym_b(v, margs[1]), 0))
+        let d = v_sandbox_argv_disj(c, v, sym_s2(v, margs[0]), sym_s1(v, margs[1]), td_get(v, sym_b(v, margs[1]), 0))
         queue_obligation(v, d, node_file(c, e), node_line(c, e), "--sandbox: 'exec_argv' requires a proven argv_allowed(...) guard")
     }
     return 0
@@ -1486,9 +1890,9 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
     if (fname == "path_safe" || fname == "cmd_allowed") && argc >= 2 {
         let pexpr = safe_cat4(safe_cat("(", fname), safe_cat(" ", sym_s2(v, margs[0])), " ", safe_cat(sym_s2(v, margs[1]), ")"))
         if fname == "path_safe" {
-            v_record_guard2(v, 21, 21200, pexpr, sym_s2(v, margs[1]))
+            v_record_guard2(v, 21, 21200, 21900, pexpr, sym_s2(v, margs[1]), sym_s2(v, margs[0]))
         } else {
-            v_record_guard2(v, 22, 21400, pexpr, sym_s2(v, margs[1]))
+            v_record_guard2(v, 22, 21400, 22000, pexpr, sym_s2(v, margs[1]), sym_s2(v, margs[0]))
         }
         return new_sym(v, 2, 0, -1, -1, pexpr, "")
     }
@@ -1505,6 +1909,7 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
             vset_str(v, b + 1, aid)
             vset_str(v, b + 2, alen)
             vset_str(v, b + 3, aarr)
+            vset_str(v, 22100 + cnt, allow_id)
             vset_int(v, 23, cnt + 1)
         } else {
             v_cap_fail(v, "sandbox argv guard table exceeded 64 entries")
@@ -1539,6 +1944,27 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
     let req_c = translate_contract_conj(c, v, fnd, "requires", margs, argc, -1)
     if str_len(req_c) > 0 && vget_int(v, 7) != 0 {
         queue_obligation(v, req_c, node_file(c, e), node_line(c, e), contract_desc(c, fnd, "requires"))
+    }
+    if vget_int(v, 17) == 0 {
+        let mut hac = node_a(c, e)
+        let mut hj = 0
+        while hac >= 0 && hj < argc && hj < 64
+            invariant hj >= 0 && hj <= 64
+            decreases 64 - hj
+        {
+            let hav = ls_val(c, hac)
+            if node_kind(c, hav) == 134 {
+                if mm_entry_nonzero(c, fi, hj) {
+                    let hname = node_s(c, hav)
+                    let hcur = venv_lookup(v, hname)
+                    if hcur >= 0 && sym_kind(v, hcur) == 8 {
+                        venv_assign(v, hname, havoc_masked_fields(c, v, hcur, fi, hj))
+                    }
+                }
+            }
+            hac = ls_next(c, hac)
+            hj = hj + 1
+        }
     }
     let sp = eval_call_builtin(c, v, e, fname, margs, argc)
     if sp >= 0 { return sp }
@@ -2236,10 +2662,9 @@ fn collect_cex_diag(c Compiler, v VState, out_s str) int {
         di = di + 1
     }
     cex_json = safe_cat(cex_json, "}")
-    let mut st = c
-    if st.diag.len > 5 {
-        st.diag[4] = cex_txt
-        st.diag[5] = cex_json
+    if c.diag.len > 5 {
+        c.diag[4] = cex_txt
+        c.diag[5] = cex_json
     }
     return 0
 }
@@ -2599,8 +3024,7 @@ fn verify_function_z3(c Compiler, fnd int) int {
     let v = new_vstate()
     let mut tid = 1
     if c.meta.len > 13 && c.meta[13] >= 0 && c.meta[13] < 10000000 { tid = c.meta[13] + 1 }
-    let mut st = c
-    if st.meta.len > 13 { st.meta[13] = tid }
+    if c.meta.len > 13 { c.meta[13] = tid }
     let base = safe_cat4("/tmp/kerb_v_", int_to_str(getpid()), "_", int_to_str(tid))
     vset_str(v, 8200, safe_cat(base, "_decls.smt2"))
     vset_str(v, 8201, safe_cat(base, "_body.smt2"))
@@ -2630,6 +3054,8 @@ fn verify_function_z3(c Compiler, fnd int) int {
 
 fn verify_program(c Compiler) int {
     if c.meta.len <= 9 || c.diag.len <= 11 { return 0 }
+    compute_may_mutate(c)
+    if has_err(c) { return 0 }
     if !probe_solver_sanity(c.diag[8], false, "_z3_") {
         set_err(c, 3, "<program>", 1, 1, "<z3>", "z3 sanity probe failed", "z3 solver binary failed SMT-LIB2 sanity probe (sat/unsat)")
         return 0

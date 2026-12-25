@@ -692,7 +692,8 @@ def test_python_dual_solver_disagreement_and_missing_cvc5(tmp_path, monkeypatch)
     fake_cvc5.write_text(
         '#!/usr/bin/env bash\n'
         'if [ "$1" = "--version" ]; then echo "cvc5 fake"; exit 0; fi\n'
-        'inp=$(cat)\n'
+        'last="${@: -1}"\n'
+        'if [ -f "$last" ]; then inp=$(cat "$last"); else inp=$(cat); fi\n'
         'if echo "$inp" | grep -q "(assert true)"; then echo "sat"; exit 0; fi\n'
         'if echo "$inp" | grep -q "(assert false)"; then echo "unsat"; exit 0; fi\n'
         'echo "sat"\n',
@@ -703,4 +704,46 @@ def test_python_dual_solver_disagreement_and_missing_cvc5(tmp_path, monkeypatch)
     with pytest.raises(VerificationError) as exc_dis:
         verify(prog, dual_solver=True, allow_tool_overrides=True)
     assert "disagreement" in str(exc_dis.value)
+
+
+def test_sandbox_policy_and_havoc_mutation_suite_zero_false_accepts(tmp_path):
+    compiler = _compiler_cmd()
+    pol = tmp_path / "fuzz_policy.toml"
+    pol.write_text(
+        '[sandbox]\nallowed_roots = ["/tmp/workspace"]\n\n'
+        '[[sandbox.allow_cmd]]\nprog = "git"\nallowed_subcommands = ["status"]\nallowed_flags = ["--stat"]\nallow_path_args = true\n',
+        encoding="utf-8",
+    )
+
+    # 1. False assumption after callee mutates struct slice field (havoc check)
+    havoc = tmp_path / "mut_havoc.krb"
+    havoc.write_text(
+        "struct Box { v Slice<int> }\n"
+        "fn poison(b Box) int requires b.v.len >= 1 { b.v[0] = 100000000\n return 0 }\n"
+        "fn main() int ensures result == 0 { let b = Box { v: slice_zeros_int(4) }\n poison(b)\n return b.v[0] }\n",
+        encoding="utf-8",
+    )
+    assert subprocess.run([*compiler, "check", "--dual-solver", str(havoc)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
+
+    # 2. --sandbox without --policy must fail closed
+    ok_src = tmp_path / "mut_ok.krb"
+    ok_src.write_text("fn main() int { return 0 }\n", encoding="utf-8")
+    assert subprocess.run([*compiler, "check", "--sandbox", str(ok_src)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
+
+    # 3. Legacy exec_cmd forbidden under --sandbox --policy
+    legacy = tmp_path / "mut_legacy_exec.krb"
+    legacy.write_text(
+        'fn main() int { if cmd_allowed("ls", "ls") { match exec_cmd("ls") { ok(s) => { return 0 } err(e) => { return 1 } } } return 1 }\n',
+        encoding="utf-8",
+    )
+    assert subprocess.run([*compiler, "check", "--sandbox", "--policy", str(pol), str(legacy)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
+
+    # 4. Self-selected root "/" rejected against host policy allowlist
+    root_esc = tmp_path / "mut_root_escape.krb"
+    root_esc.write_text(
+        'fn main() int { if path_safe("/", "/etc/passwd") { match fs_read("/etc/passwd") { ok(s) => { return 0 } err(e) => { return 1 } } } return 1 }\n',
+        encoding="utf-8",
+    )
+    assert subprocess.run([*compiler, "check", "--sandbox", "--policy", str(pol), str(root_esc)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
+
 

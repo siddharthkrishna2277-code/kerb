@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.6.0 Verified Package Manager (kerb.toml, kerb.lock, kerbc pkg)
+// Self-hosted Kerb v2.6.1 Verified Package Manager (kerb.toml, kerb.lock, kerbc pkg)
 
 import "verifier.krb"
 
@@ -595,14 +595,13 @@ fn pkg_verify_dir(pkg_dir str, pkg_name str, dual_solver bool, z3bin str, c5bin 
         if str_len(rel) > 0 {
             count = count + 1
             let full = safe_cat3(pkg_dir, "/", rel)
-            let c = new_compiler()
-            let mut st = c
-            if st.diag.len <= 11 || st.meta.len <= 27 {
+            let mut c = new_compiler()
+            if c.diag.len <= 11 || c.meta.len <= 27 {
                 return "[PKG ERROR] compiler state initialization failed"
             }
-            if dual_solver { st.meta[27] = 1 } else { st.meta[27] = 0 }
-            st.diag[8] = z3bin
-            st.diag[11] = c5bin
+            if dual_solver { c.meta[27] = 1 } else { c.meta[27] = 0 }
+            c.diag[8] = z3bin
+            c.diag[11] = c5bin
             parse_program_file(c, full)
             if has_err(c) { return safe_cat4("[PKG ERROR] package '", pkg_name, "' failed Stage 1: ", c.diag[3]) }
             typecheck_program(c)
@@ -837,22 +836,21 @@ fn pkg_resolve_rec(ctx PkgCtx, base_dir str, dep_name str, dep_kind str, dep_val
     requires ctx.rows.len >= 512 && ctx.state.len >= 8 && ctx.visiting.len >= 64 && ctx.staged.len >= 64 && vtop >= 0 && vtop <= 64 && depth >= 0 && depth <= 32
 {
     if depth >= 32 { return "[PKG ERROR] dependency depth exceeded" }
-    let mut mc = ctx
     let mut vi = 0
     while vi < vtop && vi < 64
-        invariant vi >= 0 && vi <= 64 && mc.visiting.len >= 64
+        invariant vi >= 0 && vi <= 64 && ctx.visiting.len >= 64
         decreases 64 - vi
     {
-        if mc.visiting[vi] == dep_name { return safe_cat3("[PKG ERROR] circular package dependency involving '", dep_name, "'") }
+        if ctx.visiting[vi] == dep_name { return safe_cat3("[PKG ERROR] circular package dependency involving '", dep_name, "'") }
         vi = vi + 1
     }
-    let cur_cnt = mc.state[0]
+    let cur_cnt = ctx.state[0]
     let mut ei = 0
     while ei < cur_cnt && ei < 64
-        invariant ei >= 0 && ei <= 64 && mc.rows.len >= 512
+        invariant ei >= 0 && ei <= 64 && ctx.rows.len >= 512
         decreases 64 - ei
     {
-        if mc.rows[ei * 7] == dep_name { return "" }
+        if ctx.rows[ei * 7] == dep_name { return "" }
         ei = ei + 1
     }
     let mut dep_dir = ""
@@ -870,10 +868,10 @@ fn pkg_resolve_rec(ctx PkgCtx, base_dir str, dep_name str, dep_kind str, dep_val
     } else {
         dep_dir = path_normalize(safe_cat4(pkg_cache, "/", dep_name, safe_cat("@", dep_rev)))
         if !pkg_is_dir(dep_dir) {
-            let sc = mc.state[1]
+            let sc = ctx.state[1]
             if sc >= 0 && sc < 64 {
-                mc.staged[sc] = dep_dir
-                mc.state[1] = sc + 1
+                ctx.staged[sc] = dep_dir
+                ctx.state[1] = sc + 1
             }
         }
         let gerr = pkg_git_clone_pinned(dep_val, dep_rev, dep_dir, dep_name)
@@ -885,14 +883,14 @@ fn pkg_resolve_rec(ctx PkgCtx, base_dir str, dep_name str, dep_kind str, dep_val
     let mut sub_cnt = parse_uint_dec(dm[4])
     if sub_cnt > 64 { sub_cnt = 64 }
     if vtop < 64 {
-        mc.visiting[vtop] = dep_name
+        ctx.visiting[vtop] = dep_name
         let mut si = 0
         while si < sub_cnt && si < 64
-            invariant si >= 0 && si <= 64 && dm.len >= 264 && mc.rows.len >= 512 && mc.state.len >= 8 && mc.visiting.len >= 64 && mc.staged.len >= 64
+            invariant si >= 0 && si <= 64 && dm.len >= 264 && ctx.rows.len >= 512 && ctx.state.len >= 8 && ctx.visiting.len >= 64 && ctx.staged.len >= 64
             decreases 64 - si
         {
             let b = 8 + si * 4
-            let serr = pkg_resolve_rec_sub(mc, dep_dir, dm[b], dm[b + 1], dm[b + 2], dm[b + 3], pkg_cache, vtop + 1, dual, z3bin, c5bin, depth + 1)
+            let serr = pkg_resolve_rec_sub(ctx, dep_dir, dm[b], dm[b + 1], dm[b + 2], dm[b + 3], pkg_cache, vtop + 1, dual, z3bin, c5bin, depth + 1)
             if str_len(serr) > 0 { return serr }
             si = si + 1
         }
@@ -904,18 +902,18 @@ fn pkg_resolve_rec(ctx PkgCtx, base_dir str, dep_name str, dep_kind str, dep_val
     if str_len(tsha) != 64 || str_len(csha) != 64 {
         return safe_cat3("[PKG ERROR] failed to compute SHA-256 hashes for package '", dep_name, "'")
     }
-    let idx = mc.state[0]
+    let idx = ctx.state[0]
     if idx < 0 || idx >= 64 { return "[PKG ERROR] locked package limit exceeded (max 64)" }
-    let mut solver_tag = "z3 (kerbc 2.6.0)"
-    if dual { solver_tag = "z3+cvc5 (kerbc 2.6.0)" }
-    mc.rows[idx * 7] = dep_name
-    mc.rows[idx * 7 + 1] = dm[1]
-    mc.rows[idx * 7 + 2] = source
-    mc.rows[idx * 7 + 3] = dm[2]
-    mc.rows[idx * 7 + 4] = tsha
-    mc.rows[idx * 7 + 5] = csha
-    mc.rows[idx * 7 + 6] = solver_tag
-    mc.state[0] = idx + 1
+    let mut solver_tag = "z3 (kerbc 2.6.1)"
+    if dual { solver_tag = "z3+cvc5 (kerbc 2.6.1)" }
+    ctx.rows[idx * 7] = dep_name
+    ctx.rows[idx * 7 + 1] = dm[1]
+    ctx.rows[idx * 7 + 2] = source
+    ctx.rows[idx * 7 + 3] = dm[2]
+    ctx.rows[idx * 7 + 4] = tsha
+    ctx.rows[idx * 7 + 5] = csha
+    ctx.rows[idx * 7 + 6] = solver_tag
+    ctx.state[0] = idx + 1
     return ""
 }
 

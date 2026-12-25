@@ -55,8 +55,7 @@ fn node_file(c Compiler, n int) str {
 }
 
 fn set_last_node(c Compiler, n int) int {
-    let mut st = c
-    if st.meta.len > 19 { st.meta[19] = n }
+    if c.meta.len > 19 { c.meta[19] = n }
     return 0
 }
 
@@ -66,9 +65,8 @@ fn last_node(c Compiler) int {
 }
 
 fn new_node(c Compiler, kind int, a int, b int, cc int, d int, s str, s2 str, file str, line int) int {
-    let mut st = c
-    if st.meta.len <= 2 { return -1 }
-    let n = st.meta[2]
+    if c.meta.len <= 2 { return -1 }
+    let n = c.meta[2]
     if n < 0 || n >= 65536 {
         set_err(c, 1, file, line, 1, "", "", "AST node arena capacity exceeded")
         return -1
@@ -84,7 +82,7 @@ fn new_node(c Compiler, kind int, a int, b int, cc int, d int, s str, s2 str, fi
     set_str(c, sb, s)
     set_str(c, sb + 1, s2)
     set_str(c, sb + 2, file)
-    st.meta[2] = n + 1
+    c.meta[2] = n + 1
     set_last_node(c, n)
     return n
 }
@@ -100,16 +98,15 @@ fn ls_next(c Compiler, cell int) int {
 }
 
 fn list_cons(c Compiler, val int, next_cell int) int {
-    let mut st = c
-    if st.meta.len <= 3 { return -1 }
-    let l = st.meta[3]
+    if c.meta.len <= 3 { return -1 }
+    let l = c.meta[3]
     if l < 0 || l >= 65536 {
         set_err(c, 1, "", 1, 1, "", "", "list cell arena capacity exceeded")
         return -1
     }
     set_int(c, 720896 + l * 2, val)
     set_int(c, 720896 + l * 2 + 1, next_cell)
-    st.meta[3] = l + 1
+    c.meta[3] = l + 1
     return l
 }
 
@@ -141,37 +138,35 @@ fn list_append(c Compiler, head_tail Slice<int>, val int) int
 }
 
 fn add_top_fn(c Compiler, fn_node int) int {
-    let mut st = c
-    if st.meta.len <= 10 { return 0 }
+    if c.meta.len <= 10 { return 0 }
     let cell = list_cons(c, fn_node, -1)
     if cell < 0 { return 0 }
-    if st.meta[9] < 0 {
-        st.meta[9] = cell
-        st.meta[10] = cell
+    if c.meta[9] < 0 {
+        c.meta[9] = cell
+        c.meta[10] = cell
     } else {
-        let tail = st.meta[10]
+        let tail = c.meta[10]
         if tail >= 0 && tail < 65536 {
             set_int(c, 720896 + tail * 2 + 1, cell)
         }
-        st.meta[10] = cell
+        c.meta[10] = cell
     }
     return 0
 }
 
 fn add_top_struct(c Compiler, st_node int) int {
-    let mut st = c
-    if st.meta.len <= 12 { return 0 }
+    if c.meta.len <= 12 { return 0 }
     let cell = list_cons(c, st_node, -1)
     if cell < 0 { return 0 }
-    if st.meta[11] < 0 {
-        st.meta[11] = cell
-        st.meta[12] = cell
+    if c.meta[11] < 0 {
+        c.meta[11] = cell
+        c.meta[12] = cell
     } else {
-        let tail = st.meta[12]
+        let tail = c.meta[12]
         if tail >= 0 && tail < 65536 {
             set_int(c, 720896 + tail * 2 + 1, cell)
         }
-        st.meta[12] = cell
+        c.meta[12] = cell
     }
     return 0
 }
@@ -1601,10 +1596,9 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_impor
         set_err(c, 1, path, 1, 1, "", "", "import depth or module table exceeded")
         return 0
     }
-    let mut st = c
-    let vidx = st.meta[8]
+    let vidx = c.meta[8]
     set_str(c, 332032 + vidx, path)
-    st.meta[8] = vidx + 1
+    c.meta[8] = vidx + 1
 
     if str_len(path) == 0 {
         set_err(c, 1, path, 1, 1, "", "", "empty file path")
@@ -1613,9 +1607,9 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_impor
     let read_res = fs_read(path)
     match read_res {
         ok(src) => {
-            let start_tok = st.meta[0]
+            let start_tok = c.meta[0]
             tokenize_src(c, src, path)
-            let end_tok = st.meta[0]
+            let end_tok = c.meta[0]
             if !has_err(c) && start_tok >= 0 && end_tok >= start_tok && end_tok <= 131072 {
                 let mut cur = start_tok
                 while cur < end_tok && tok_kind(c, cur) == 42 && !has_err(c)
@@ -1680,13 +1674,13 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_impor
         }
     }
 
-    if st.meta[8] > 0 {
-        st.meta[8] = st.meta[8] - 1
+    if c.meta[8] > 0 {
+        c.meta[8] = c.meta[8] - 1
     }
-    if !has_err(c) && st.meta[7] >= 0 && st.meta[7] < 256 {
-        let midx = st.meta[7]
+    if !has_err(c) && c.meta[7] >= 0 && c.meta[7] < 256 {
+        let midx = c.meta[7]
         set_str(c, 331776 + midx, path)
-        st.meta[7] = midx + 1
+        c.meta[7] = midx + 1
     }
     return 0
 }

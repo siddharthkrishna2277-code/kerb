@@ -196,6 +196,24 @@ class SymToolResult:
 Sym = SymInt | SymBool | SymFloat | SymStr | SymWeights | SymTensor | SymSlice | SymStruct | SymToolResult
 
 
+@dataclass(frozen=True)
+class SandboxPolicyCmd:
+    prog: str
+    subcommands: tuple[str, ...] = ()
+    flags: tuple[str, ...] = ()
+    allow_path_args: bool = False
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+    """Host-supplied `--policy <file.toml>` allowlist (v2.6.1)."""
+
+    roots: tuple[str, ...] = ()
+    cmds: tuple[str, ...] = ()
+    argvs: tuple[str, ...] = ()
+    allow_cmds: tuple[SandboxPolicyCmd, ...] = ()
+
+
 def _abs_expr(value):
     return z3.If(value >= 0, value, -value)
 
@@ -213,12 +231,15 @@ class Verifier:
         dual_solver: bool = False,
         allow_tool_overrides: bool = False,
         sandbox: bool = False,
+        sandbox_policy: SandboxPolicy | None = None,
     ):
         self.program = program
         self.timeout_ms = timeout_ms
         self.dual_solver = dual_solver
         self.allow_tool_overrides = allow_tool_overrides
         self.sandbox = sandbox
+        self.sandbox_policy = sandbox_policy
+        self._may_mutate: dict[str, list[int]] = {}
         self.cvc5_bin: str | None = None
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         for function in program.functions:
@@ -651,9 +672,146 @@ class Verifier:
                     timed_out=True, solver_label="z3 + cvc5",
                 )
 
+    # Callee may-mutate analysis: per-param bitmask over the struct's field
+    # indices whose slice elements may be written through that parameter
+    # (directly, or transitively by passing the whole struct onward).
+
+    def _mm_expr_mask(self, expr: Expr, param_name: str, mm: dict[str, list[int]]) -> int:
+        if isinstance(expr, CallExpr):
+            mask = 0
+            muts = mm.get(expr.name)
+            if muts is not None:
+                for i, arg in enumerate(expr.args):
+                    if i < len(muts) and isinstance(arg, Ident) and arg.name == param_name:
+                        mask |= muts[i]
+            for arg in expr.args:
+                mask |= self._mm_expr_mask(arg, param_name, mm)
+            return mask
+        if isinstance(expr, UnaryOp):
+            return self._mm_expr_mask(expr.operand, param_name, mm)
+        if isinstance(expr, BinaryOp):
+            return self._mm_expr_mask(expr.left, param_name, mm) | self._mm_expr_mask(
+                expr.right, param_name, mm
+            )
+        if isinstance(expr, FieldAccess):
+            return self._mm_expr_mask(expr.obj, param_name, mm)
+        if isinstance(expr, IndexExpr):
+            return self._mm_expr_mask(expr.obj, param_name, mm) | self._mm_expr_mask(
+                expr.index, param_name, mm
+            )
+        if isinstance(expr, StructLit):
+            mask = 0
+            for _, fexpr in expr.fields:
+                mask |= self._mm_expr_mask(fexpr, param_name, mm)
+            return mask
+        return 0
+
+    def _mm_stmts_mask(self, stmts, param_name: str, field_index: dict[str, int], mm) -> int:
+        mask = 0
+        for stmt in stmts:
+            if isinstance(stmt, IndexAssignStmt):
+                if isinstance(stmt.target, FieldAccess) and isinstance(stmt.target.obj, Ident):
+                    if stmt.target.obj.name == param_name and stmt.target.field in field_index:
+                        mask |= 1 << field_index[stmt.target.field]
+                mask |= self._mm_expr_mask(stmt.index, param_name, mm)
+                mask |= self._mm_expr_mask(stmt.value, param_name, mm)
+            elif isinstance(stmt, LetStmt):
+                mask |= self._mm_expr_mask(stmt.value, param_name, mm)
+            elif isinstance(stmt, AssignStmt):
+                mask |= self._mm_expr_mask(stmt.value, param_name, mm)
+            elif isinstance(stmt, FieldAssignStmt):
+                mask |= self._mm_expr_mask(stmt.value, param_name, mm)
+            elif isinstance(stmt, ReturnStmt):
+                mask |= self._mm_expr_mask(stmt.expr, param_name, mm)
+            elif isinstance(stmt, ExprStmt):
+                mask |= self._mm_expr_mask(stmt.expr, param_name, mm)
+            elif isinstance(stmt, IfStmt):
+                mask |= self._mm_expr_mask(stmt.cond, param_name, mm)
+                mask |= self._mm_stmts_mask(stmt.then_body, param_name, field_index, mm)
+                if isinstance(stmt.else_body, IfStmt):
+                    mask |= self._mm_stmts_mask((stmt.else_body,), param_name, field_index, mm)
+                elif stmt.else_body is not None:
+                    mask |= self._mm_stmts_mask(stmt.else_body, param_name, field_index, mm)
+            elif isinstance(stmt, WhileStmt):
+                mask |= self._mm_expr_mask(stmt.cond, param_name, mm)
+                mask |= self._mm_stmts_mask(stmt.body, param_name, field_index, mm)
+            elif isinstance(stmt, MatchStmt):
+                mask |= self._mm_expr_mask(stmt.expr, param_name, mm)
+                mask |= self._mm_stmts_mask(stmt.ok_body, param_name, field_index, mm)
+                mask |= self._mm_stmts_mask(stmt.err_body, param_name, field_index, mm)
+        return mask
+
+    def _compute_may_mutate(self) -> None:
+        mm: dict[str, list[int]] = {
+            f.name: [0] * len(f.params)
+            for f in self.program.functions
+            if not f.is_spec
+        }
+        changed = True
+        while changed:
+            changed = False
+            for f in self.program.functions:
+                if f.is_spec:
+                    continue
+                for i, param in enumerate(f.params):
+                    field_index: dict[str, int] = {}
+                    if isinstance(param.type, StructType):
+                        field_index = {
+                            fld.name: idx
+                            for idx, fld in enumerate(self.structs[param.type.name].fields)
+                        }
+                    new_mask = self._mm_stmts_mask(f.body, param.name, field_index, mm)
+                    merged = mm[f.name][i] | new_mask
+                    if merged != mm[f.name][i]:
+                        mm[f.name][i] = merged
+                        changed = True
+        self._may_mutate = mm
+
+    def _havoc_slice_fields(self, sym: Sym, mask: int | None = None) -> Sym:
+        if isinstance(sym, SymStruct) and mask is not None:
+            return SymStruct(
+                sym.type_name,
+                tuple(
+                    (
+                        fname,
+                        self._havoc_slice_fields(fsym)
+                        if mask & (1 << idx)
+                        else fsym,
+                    )
+                    for idx, (fname, fsym) in enumerate(sym.fields)
+                ),
+            )
+        if isinstance(sym, SymSlice):
+            self.fresh_counter += 1
+            prefix = f"havoc#{self.fresh_counter}"
+            if sym.elem_type == "str":
+                return SymSlice(
+                    "str",
+                    sym.length,
+                    z3.Array(f"{prefix}.arr", z3.IntSort(), z3.IntSort()),
+                    z3.Array(f"{prefix}.id_arr", z3.IntSort(), z3.IntSort()),
+                )
+            sort = {"int": z3.IntSort(), "f32": z3.RealSort(), "bool": z3.BoolSort()}[
+                sym.elem_type
+            ]
+            return SymSlice(
+                sym.elem_type,
+                sym.length,
+                z3.Array(f"{prefix}.arr", z3.IntSort(), sort),
+            )
+        if isinstance(sym, SymStruct):
+            return SymStruct(
+                sym.type_name,
+                tuple((fname, self._havoc_slice_fields(fsym)) for fname, fsym in sym.fields),
+            )
+        if isinstance(sym, SymToolResult):
+            return SymToolResult(self._havoc_slice_fields(sym.ok), sym.err)
+        return sym
+
     # Function verification
 
     def verify_program(self):
+        self._compute_may_mutate()
         if self.dual_solver:
             self.cvc5_bin = self._resolve_cvc5_bin()
             self._probe_cvc5_sanity(self.cvc5_bin)
@@ -1353,9 +1511,9 @@ class Verifier:
             fn = self.path_safe_fn if expr.name == "path_safe" else self.cmd_allowed_fn
             pred = fn(args[0].sym_id, args[1].sym_id)
             if expr.name == "path_safe":
-                self._sandbox_path_guards.append((pred, args[1].sym_id))
+                self._sandbox_path_guards.append((pred, args[1].sym_id, args[0].sym_id))
             else:
-                self._sandbox_cmd_guards.append((pred, args[1].sym_id))
+                self._sandbox_cmd_guards.append((pred, args[1].sym_id, args[0].sym_id))
             return SymBool(pred)
         if expr.name == "argv_allowed":
             args = [self.eval_expr(arg) for arg in expr.args]
@@ -1363,7 +1521,9 @@ class Verifier:
             assert isinstance(prog_sym, SymStr) and isinstance(argv_sym, SymSlice) and isinstance(allowed_sym, SymStr)
             assert argv_sym.str_id_array is not None
             pred = self.argv_allowed_fn(prog_sym.sym_id, argv_sym.length, argv_sym.str_id_array, allowed_sym.sym_id)
-            self._sandbox_argv_guards.append((pred, prog_sym.sym_id, argv_sym.length, argv_sym.str_id_array))
+            self._sandbox_argv_guards.append(
+                (pred, prog_sym.sym_id, argv_sym.length, argv_sym.str_id_array, allowed_sym.sym_id)
+            )
             return SymBool(pred)
         if expr.name == "str_len":
             arg = self.eval_expr(expr.args[0])
@@ -1379,37 +1539,50 @@ class Verifier:
         param_syms = {param.name: sym for param, sym in zip(decl.params, arg_syms)}
 
         if self.sandbox and self.check_obligations:
+            policy = self.sandbox_policy
+
+            def policy_cond(key_id, values: tuple[str, ...]):
+                if policy is None:
+                    return z3.BoolVal(True)
+                if not values:
+                    return z3.BoolVal(False)
+                return z3.Or([key_id == self.literal_str_id(v) for v in values])
+
             if expr.name in ("fs_read", "fs_write", "fs_append"):
                 target_id = arg_syms[0].sym_id
                 cond = (
-                    z3.Or([z3.And(p, target_id == tid) for p, tid in self._sandbox_path_guards])
+                    z3.Or([
+                        z3.And(p, target_id == tid, policy_cond(root_id, policy.roots if policy else ()))
+                        for p, tid, root_id in self._sandbox_path_guards
+                    ])
                     if self._sandbox_path_guards
                     else z3.BoolVal(False)
                 )
                 self.prove_unsat(
                     z3.Not(cond),
                     expr.span,
-                    f"--sandbox: '{expr.name}' requires a proven path_safe(...) guard",
+                    f"--sandbox: '{expr.name}' requires a proven path_safe(...) guard"
+                    + (" under the host --policy allowlist" if policy is not None else ""),
                 )
             elif expr.name in ("exec_cmd", "exec_cmd_status"):
-                target_id = arg_syms[0].sym_id
-                cond = (
-                    z3.Or([z3.And(p, target_id == tid) for p, tid in self._sandbox_cmd_guards])
-                    if self._sandbox_cmd_guards
-                    else z3.BoolVal(False)
-                )
                 self.prove_unsat(
-                    z3.Not(cond),
+                    z3.BoolVal(True),
                     expr.span,
-                    f"--sandbox: '{expr.name}' requires a proven cmd_allowed(...) guard",
+                    f"--sandbox: legacy shell execution '{expr.name}' is forbidden; use shell-less exec_argv with argv_allowed",
                 )
             elif expr.name == "exec_argv":
                 prog_sym, argv_sym = arg_syms[0], arg_syms[1]
                 assert isinstance(prog_sym, SymStr) and isinstance(argv_sym, SymSlice) and argv_sym.str_id_array is not None
                 cond = (
                     z3.Or([
-                        z3.And(p, prog_sym.sym_id == pid, argv_sym.length == alen, argv_sym.str_id_array == aarr)
-                        for p, pid, alen, aarr in self._sandbox_argv_guards
+                        z3.And(
+                            p,
+                            prog_sym.sym_id == pid,
+                            argv_sym.length == alen,
+                            argv_sym.str_id_array == aarr,
+                            policy_cond(allowed_id, policy.argvs if policy else ()),
+                        )
+                        for p, pid, alen, aarr, allowed_id in self._sandbox_argv_guards
                     ])
                     if self._sandbox_argv_guards
                     else z3.BoolVal(False)
@@ -1417,7 +1590,8 @@ class Verifier:
                 self.prove_unsat(
                     z3.Not(cond),
                     expr.span,
-                    "--sandbox: 'exec_argv' requires a proven argv_allowed(...) guard",
+                    "--sandbox: 'exec_argv' requires a proven argv_allowed(...) guard"
+                    + (" under the host --policy allowlist" if policy is not None else ""),
                 )
 
         callee_decs = [c for c in decl.contracts if c.kind == "decreases"]
@@ -1436,6 +1610,21 @@ class Verifier:
                 expr_to_string(clause.expr) for clause in requires
             )
             self.prove_unsat(z3.Not(z3.And(translated)), expr.span, description)
+
+        if not self.in_contract:
+            # The callee may write slice elements through a whole-struct
+            # argument; havoc those fields (preserving .len) in the caller.
+            muts = self._may_mutate.get(expr.name)
+            if muts:
+                for i, arg in enumerate(expr.args):
+                    if i < len(muts) and muts[i] and isinstance(arg, Ident):
+                        for scope in reversed(self.env):
+                            if arg.name in scope:
+                                if isinstance(scope[arg.name], SymStruct):
+                                    scope[arg.name] = self._havoc_slice_fields(
+                                        scope[arg.name], muts[i]
+                                    )
+                                break
 
         if expr.name in ("slice_zeros_int", "slice_zeros_f32", "slice_zeros_bool", "slice_zeros_str"):
             n_sym = arg_syms[0]
@@ -1579,6 +1768,7 @@ def verify(
     dual_solver: bool = False,
     allow_tool_overrides: bool = False,
     sandbox: bool = False,
+    sandbox_policy: SandboxPolicy | None = None,
 ) -> None:
     Verifier(
         program,
@@ -1586,6 +1776,7 @@ def verify(
         dual_solver=dual_solver,
         allow_tool_overrides=allow_tool_overrides,
         sandbox=sandbox,
+        sandbox_policy=sandbox_policy,
     ).verify_program()
 
 

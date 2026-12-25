@@ -202,6 +202,24 @@ KerbStr kerb_str_slice(KerbStr s, int64_t start, int64_t end);
 int64_t kerb_exec_cmd_status(KerbStr cmd);
 KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args);
 bool kerb_argv_allowed(KerbStr prog, KerbSlice args, KerbStr allowed_prog);
+
+/* Host sandbox policy (`--sandbox --policy <file.toml>`, v2.6.1): generated
+ * main() installs this once before calling kerb_main(). When enabled,
+ * kerb_path_safe and fs_read/fs_write/fs_append require the canonical path
+ * to fall inside one of the policy roots; legacy exec_cmd/exec_cmd_status
+ * are denied; kerb_argv_allowed and exec_argv enforce strict allowlisting
+ * against cmds (exact prog, subcommand, flags, and path-arg containment). */
+typedef struct {
+    const char *prog;
+    const char *const *subcommands;
+    int64_t nsubcommands;
+    const char *const *flags;
+    int64_t nflags;
+    bool allow_path_args;
+} KerbPolicyCmd;
+
+void kerb_set_sandbox_policy(const char *const *roots, int64_t nroots,
+                             const KerbPolicyCmd *cmds, int64_t ncmds);
 int64_t kerb_getpid(void);
 
 #endif
