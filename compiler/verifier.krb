@@ -1397,6 +1397,77 @@ fn eval_spec_fn(c Compiler, v VState, fnd int, arg_syms Slice<int>, argc int, de
     return out
 }
 
+fn v_record_guard2(v VState, count_slot int, base int, pred str, target_id str) int
+    requires base >= 0 && base < 24000
+{
+    let cnt = vget_int(v, count_slot)
+    if cnt >= 0 && cnt < 64 {
+        vset_str(v, base + cnt * 2, pred)
+        vset_str(v, base + cnt * 2 + 1, target_id)
+        vset_int(v, count_slot, cnt + 1)
+    } else {
+        v_cap_fail(v, "sandbox guard table exceeded 64 entries")
+    }
+    return 0
+}
+
+fn v_sandbox_disj2(v VState, count_slot int, base int, target_id str) str
+    requires base >= 0 && base < 24000
+{
+    let cnt = vget_int(v, count_slot)
+    if cnt <= 0 { return "false" }
+    let mut out = "(or"
+    let mut i = 0
+    while i < cnt && i < 64
+        invariant i >= 0 && i <= 64
+        decreases 64 - i
+    {
+        let p = vget_str(v, base + i * 2)
+        let tid = vget_str(v, base + i * 2 + 1)
+        out = safe_cat4(out, " (and ", p, safe_cat4(" (= ", target_id, " ", safe_cat(tid, "))")))
+        i = i + 1
+    }
+    return safe_cat(out, ")")
+}
+
+fn v_sandbox_argv_disj(v VState, prog_id str, alen str, aarr str) str {
+    let cnt = vget_int(v, 23)
+    if cnt <= 0 { return "false" }
+    let mut out = "(or"
+    let mut i = 0
+    while i < cnt && i < 64
+        invariant i >= 0 && i <= 64
+        decreases 64 - i
+    {
+        let b = 21600 + i * 4
+        let p = vget_str(v, b)
+        let pid = vget_str(v, b + 1)
+        let ln = vget_str(v, b + 2)
+        let ar = vget_str(v, b + 3)
+        let eqs = safe_cat4(safe_cat4("(= ", prog_id, " ", pid), safe_cat4(") (= ", alen, " ", ln), safe_cat3(") (= ", aarr, " "), safe_cat(ar, ")"))
+        out = safe_cat4(out, " (and ", p, safe_cat3(" ", eqs, ")"))
+        i = i + 1
+    }
+    return safe_cat(out, ")")
+}
+
+fn check_sandbox_call(c Compiler, v VState, e int, fname str, margs Slice<int>, argc int) int
+    requires margs.len >= 64
+{
+    if c.meta.len <= 16 || c.meta[16] == 0 || vget_int(v, 7) == 0 { return 0 }
+    if (fname == "fs_read" || fname == "fs_write" || fname == "fs_append") && argc >= 1 {
+        let d = v_sandbox_disj2(v, 21, 21200, sym_s2(v, margs[0]))
+        queue_obligation(v, d, node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' requires a proven path_safe(...) guard"))
+    } else if (fname == "exec_cmd" || fname == "exec_cmd_status") && argc >= 1 {
+        let d = v_sandbox_disj2(v, 22, 21400, sym_s2(v, margs[0]))
+        queue_obligation(v, d, node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' requires a proven cmd_allowed(...) guard"))
+    } else if fname == "exec_argv" && argc >= 2 {
+        let d = v_sandbox_argv_disj(v, sym_s2(v, margs[0]), sym_s1(v, margs[1]), td_get(v, sym_b(v, margs[1]), 0))
+        queue_obligation(v, d, node_file(c, e), node_line(c, e), "--sandbox: 'exec_argv' requires a proven argv_allowed(...) guard")
+    }
+    return 0
+}
+
 fn eval_call(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
 {
@@ -1413,7 +1484,32 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
         ac = ls_next(c, ac)
     }
     if (fname == "path_safe" || fname == "cmd_allowed") && argc >= 2 {
-        return new_sym(v, 2, 0, -1, -1, safe_cat4(safe_cat("(", fname), " ", sym_s2(v, margs[0]), safe_cat3(" ", sym_s2(v, margs[1]), ")")), "")
+        let pexpr = safe_cat4(safe_cat("(", fname), safe_cat(" ", sym_s2(v, margs[0])), " ", safe_cat(sym_s2(v, margs[1]), ")"))
+        if fname == "path_safe" {
+            v_record_guard2(v, 21, 21200, pexpr, sym_s2(v, margs[1]))
+        } else {
+            v_record_guard2(v, 22, 21400, pexpr, sym_s2(v, margs[1]))
+        }
+        return new_sym(v, 2, 0, -1, -1, pexpr, "")
+    }
+    if fname == "argv_allowed" && argc >= 3 {
+        let aid = sym_s2(v, margs[0])
+        let alen = sym_s1(v, margs[1])
+        let aarr = td_get(v, sym_b(v, margs[1]), 0)
+        let allow_id = sym_s2(v, margs[2])
+        let pexpr = safe_cat4("(argv_allowed ", aid, " ", safe_cat4(alen, " ", aarr, safe_cat3(" ", allow_id, ")")))
+        let cnt = vget_int(v, 23)
+        if cnt >= 0 && cnt < 64 {
+            let b = 21600 + cnt * 4
+            vset_str(v, b, pexpr)
+            vset_str(v, b + 1, aid)
+            vset_str(v, b + 2, alen)
+            vset_str(v, b + 3, aarr)
+            vset_int(v, 23, cnt + 1)
+        } else {
+            v_cap_fail(v, "sandbox argv guard table exceeded 64 entries")
+        }
+        return new_sym(v, 2, 0, -1, -1, pexpr, "")
     }
     if fname == "str_len" && argc >= 1 {
         return new_sym(v, 1, 0, -1, -1, sym_s1(v, margs[0]), "")
@@ -1430,6 +1526,15 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
             return 0
         }
         return eval_spec_fn(c, v, fnd, margs, argc, depth + 1)
+    }
+    check_sandbox_call(c, v, e, fname, margs, argc)
+    if vget_int(v, 20) != 0 && vget_int(v, 7) != 0 {
+        let dec_c = translate_contract_conj(c, v, fnd, "decreases", margs, argc, -1)
+        if str_len(dec_c) > 0 {
+            let old_d = vget_str(v, 8207)
+            let ok_d = safe_cat4("(and (>= ", dec_c, " 0) (< ", safe_cat4(dec_c, " ", old_d, "))"))
+            queue_obligation(v, ok_d, node_file(c, e), node_line(c, e), safe_cat3("recursive call to '", fname, "' must satisfy 0 <= decreases < entry_decreases"))
+        }
     }
     let req_c = translate_contract_conj(c, v, fnd, "requires", margs, argc, -1)
     if str_len(req_c) > 0 && vget_int(v, 7) != 0 {
@@ -2422,6 +2527,13 @@ fn assume_fn_requires(c Compiler, v VState, fnd int) int {
         if node_s(c, cl) == "requires" {
             let cs = sym_s1(v, eval_spec_expr(c, v, node_a(c, cl)))
             emit_body(v, safe_cat3("(assert ", cs, ")"))
+        } else if node_s(c, cl) == "decreases" && vget_int(v, 20) == 0 {
+            let ds = sym_s1(v, eval_spec_expr(c, v, node_a(c, cl)))
+            if vget_int(v, 7) != 0 {
+                queue_obligation(v, safe_cat3("(>= ", ds, " 0)"), node_file(c, cl), node_line(c, cl), safe_cat3("function '", node_s(c, fnd), "' decreases measure must be >= 0 on entry"))
+            }
+            vset_int(v, 20, 1)
+            vset_str(v, 8207, ds)
         }
         cc = ls_next(c, cc)
         csteps = csteps + 1
@@ -2496,7 +2608,7 @@ fn verify_function_z3(c Compiler, fnd int) int {
     vset_str(v, 8203, safe_cat(base, "_out.txt"))
     vset_str(v, 8205, fname)
 
-    let hdr_decls = "(declare-fun path_safe (Int Int) Bool)\n(declare-fun cmd_allowed (Int Int) Bool)\n(declare-fun arg_at_len (Int) Int)\n(declare-fun arg_at_id (Int) Int)\n(declare-fun str_byte_at (Int Int) Int)\n"
+    let hdr_decls = "(declare-fun path_safe (Int Int) Bool)\n(declare-fun cmd_allowed (Int Int) Bool)\n(declare-fun argv_allowed (Int Int (Array Int Int) Int) Bool)\n(declare-fun arg_at_len (Int) Int)\n(declare-fun arg_at_id (Int) Int)\n(declare-fun str_byte_at (Int Int) Int)\n"
     let hdr_defs = "(set-logic ALL)\n(define-fun KMIN () Int (- 9223372036854775808))\n(define-fun KMAX () Int 9223372036854775807)\n(define-fun kerb_abs ((x Int)) Int (ite (>= x 0) x (- x)))\n(define-fun kerb_tdiv ((a Int) (b Int)) Int (ite (xor (< a 0) (< b 0)) (- (div (kerb_abs a) (kerb_abs b))) (div (kerb_abs a) (kerb_abs b))))\n"
     write_file_str(vget_str(v, 8200), safe_cat(hdr_defs, hdr_decls))
     write_file_str(vget_str(v, 8201), "")

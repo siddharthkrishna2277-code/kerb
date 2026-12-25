@@ -987,18 +987,76 @@ bool kerb_path_safe(KerbStr root, KerbStr target) {
 #endif
 }
 
+static bool kerb_has_shell_meta(const char *data, int64_t len) {
+    for (int64_t i = 0; i < len; i++) {
+        char ch = data[i];
+        if (ch == '&' || ch == '>' || ch == '<' || ch == '$' || ch == '`' ||
+            ch == ';' || ch == '|' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool kerb_tok_eq(const char *tok, size_t len, const char *lit) {
+    size_t l = strlen(lit);
+    return len == l && memcmp(tok, lit, l) == 0;
+}
+
+static bool kerb_tok_contains(const char *tok, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || len < nlen) return false;
+    for (size_t i = 0; i + nlen <= len; i++) {
+        if (memcmp(tok + i, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool kerb_is_sensitive_abs_path(const char *tok, size_t len) {
+    while (len > 0 && (tok[0] == '\'' || tok[0] == '"')) { tok++; len--; }
+    while (len > 0 && (tok[len - 1] == '\'' || tok[len - 1] == '"')) { len--; }
+    static const char *const bad_roots[] = {"/etc", "/root", "/proc", "/sys", "/dev"};
+    for (size_t i = 0; i < 5u; i++) {
+        size_t rl = strlen(bad_roots[i]);
+        if (len >= rl && memcmp(tok, bad_roots[i], rl) == 0 && (len == rl || tok[rl] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool kerb_is_dangerous_tok(const char *tok, size_t len, bool check_sys_paths) {
+    KerbStr ks = {tok, (int64_t)len};
+    if (kerb_has_dotdot_segment(ks)) return true;
+    if (kerb_tok_eq(tok, len, "-exec") || kerb_tok_eq(tok, len, "-execdir") ||
+        kerb_tok_eq(tok, len, "-ok") || kerb_tok_eq(tok, len, "-okdir") ||
+        kerb_tok_eq(tok, len, "-c") || kerb_tok_eq(tok, len, "-rf") ||
+        kerb_tok_eq(tok, len, "-fr") || kerb_tok_eq(tok, len, "-r") ||
+        kerb_tok_eq(tok, len, "-R") || kerb_tok_eq(tok, len, "--recursive")) {
+        return true;
+    }
+    if (kerb_tok_contains(tok, len, "core.pager") ||
+        kerb_tok_contains(tok, len, "core.sshCommand") ||
+        kerb_tok_contains(tok, len, "core.fsmonitor")) {
+        return true;
+    }
+    if (check_sys_paths && kerb_is_sensitive_abs_path(tok, len)) return true;
+    return false;
+}
+
 bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd) {
     if (prefix.data == NULL || cmd.data == NULL || prefix.len <= 0 || cmd.len < prefix.len) return false;
     if (memchr(prefix.data, '\0', (size_t)prefix.len) != NULL ||
         memchr(cmd.data, '\0', (size_t)cmd.len) != NULL) return false;
     if (memcmp(cmd.data, prefix.data, (size_t)prefix.len) != 0) return false;
     if (prefix.data[prefix.len - 1] != ' ' && cmd.len > prefix.len && cmd.data[prefix.len] != ' ') return false;
-    for (int64_t i = 0; i < cmd.len; i++) {
-        char ch = cmd.data[i];
-        if (ch == '&' || ch == '>' || ch == '<' || ch == '$' || ch == '`' ||
-            ch == ';' || ch == '|' || ch == '\n' || ch == '\r' || ch == '(' || ch == ')') {
-            return false;
-        }
+    if (kerb_has_shell_meta(cmd.data, cmd.len)) return false;
+    int64_t i = 0;
+    while (i < cmd.len) {
+        while (i < cmd.len && (cmd.data[i] == ' ' || cmd.data[i] == '\t')) i++;
+        int64_t start = i;
+        while (i < cmd.len && cmd.data[i] != ' ' && cmd.data[i] != '\t') i++;
+        if (i > start && kerb_is_dangerous_tok(cmd.data + start, (size_t)(i - start), true)) return false;
     }
     return true;
 }
@@ -1200,6 +1258,106 @@ int64_t kerb_exec_cmd_status(KerbStr cmd) {
         return (int64_t)(128 + WTERMSIG(status));
     }
     return -1;
+#endif
+}
+
+bool kerb_argv_allowed(KerbStr prog, KerbSlice args, KerbStr allowed_prog) {
+    if (prog.data == NULL || allowed_prog.data == NULL || prog.len <= 0 || prog.len != allowed_prog.len) return false;
+    if (memchr(prog.data, '\0', (size_t)prog.len) != NULL ||
+        memcmp(prog.data, allowed_prog.data, (size_t)prog.len) != 0) return false;
+    if (kerb_has_dotdot_segment(prog) || kerb_has_shell_meta(prog.data, prog.len)) return false;
+    for (int64_t i = 0; i < prog.len; i++) {
+        char ch = prog.data[i];
+        if (ch == '/' || ch == '\\' || ch == ' ' || ch == '\t') return false;
+    }
+    if (args.id < 0 || args.id >= g_slice_count || g_slices[args.id].elem_size != (int64_t)sizeof(KerbStr) ||
+        args.len < 0 || args.len > g_slices[args.id].len || g_slices[args.id].data == NULL) {
+        return false;
+    }
+    const KerbStr *items = (const KerbStr *)g_slices[args.id].data;
+    for (int64_t i = 0; i < args.len; i++) {
+        KerbStr a = items[i];
+        if (a.len < 0 || (a.len > 0 && a.data == NULL)) return false;
+        if (a.len > 0 && memchr(a.data, '\0', (size_t)a.len) != NULL) return false;
+        if (a.len > 0 && kerb_has_shell_meta(a.data, a.len)) return false;
+        if (a.len > 0 && kerb_is_dangerous_tok(a.data, (size_t)a.len, true)) return false;
+    }
+    return true;
+}
+
+KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args) {
+    KerbToolResultStr result;
+    result.is_ok = false;
+    result.value = kerb_str_literal("");
+    result.err = kerb_str_literal("exec_argv: command failed");
+    if (prog.data == NULL || prog.len <= 0 || memchr(prog.data, '\0', (size_t)prog.len) != NULL) return result;
+    if (args.id < 0 || args.id >= g_slice_count || g_slices[args.id].elem_size != (int64_t)sizeof(KerbStr) ||
+        args.len < 0 || args.len > g_slices[args.id].len || g_slices[args.id].data == NULL) return result;
+    char **argv = (char **)calloc((size_t)args.len + 2u, sizeof(char *));
+    if (argv == NULL) return result;
+    argv[0] = kerb_dup_cstr(prog);
+    if (argv[0] == NULL) { free(argv); return result; }
+    const KerbStr *items = (const KerbStr *)g_slices[args.id].data;
+    for (int64_t i = 0; i < args.len; i++) {
+        argv[i + 1] = kerb_dup_cstr(items[i]);
+        if (argv[i + 1] == NULL) {
+            for (int64_t j = 0; j <= i; j++) free(argv[j]);
+            free(argv);
+            return result;
+        }
+    }
+    argv[args.len + 1] = NULL;
+#if defined(_WIN32)
+    int rc = _spawnvp(_P_WAIT, argv[0], (const char *const *)argv);
+    for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
+    free(argv);
+    if (rc == 0) {
+        result.is_ok = true;
+        result.value = kerb_str_literal("");
+        result.err = kerb_str_literal("");
+    }
+    return result;
+#else
+    int fds[2];
+    if (pipe(fds) != 0) {
+        for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
+        free(argv);
+        return result;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]); close(fds[1]);
+        for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
+        free(argv);
+        return result;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        (void)dup2(fds[1], STDOUT_FILENO);
+        close(fds[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(fds[1]);
+    for (int64_t i = 0; i <= args.len; i++) free(argv[i]);
+    free(argv);
+    FILE *stream = fdopen(fds[0], "r");
+    int64_t len = 0;
+    char *buffer = stream != NULL ? kerb_read_all(stream, &len) : NULL;
+    if (stream != NULL) fclose(stream); else close(fds[0]);
+    int status = -1;
+    while (waitpid(pid, &status, 0) < 0) {
+        break;
+    }
+    if (buffer != NULL && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        result.is_ok = true;
+        result.value.data = buffer;
+        result.value.len = len;
+        result.err = kerb_str_literal("");
+    } else {
+        free(buffer);
+    }
+    return result;
 #endif
 }
 

@@ -212,11 +212,13 @@ class Verifier:
         timeout_ms: int = 5000,
         dual_solver: bool = False,
         allow_tool_overrides: bool = False,
+        sandbox: bool = False,
     ):
         self.program = program
         self.timeout_ms = timeout_ms
         self.dual_solver = dual_solver
         self.allow_tool_overrides = allow_tool_overrides
+        self.sandbox = sandbox
         self.cvc5_bin: str | None = None
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         for function in program.functions:
@@ -231,15 +233,27 @@ class Verifier:
         self.in_contract = False
         self.result_sym: Sym | None = None
         self.current_function = ""
+        self.entry_decreases_sym: z3.ArithRef | None = None
         self.literal_ids: dict[str, z3.ArithRef] = {}
         self.str_id_counter = 0
         self.argc_var: z3.ArithRef | None = None
         self.path_safe_fn = z3.Function("path_safe", z3.IntSort(), z3.IntSort(), z3.BoolSort())
         self.cmd_allowed_fn = z3.Function("cmd_allowed", z3.IntSort(), z3.IntSort(), z3.BoolSort())
+        self.argv_allowed_fn = z3.Function(
+            "argv_allowed",
+            z3.IntSort(),
+            z3.IntSort(),
+            z3.ArraySort(z3.IntSort(), z3.IntSort()),
+            z3.IntSort(),
+            z3.BoolSort(),
+        )
         self.arg_at_len_fn = z3.Function("arg_at_len", z3.IntSort(), z3.IntSort())
         self.arg_at_id_fn = z3.Function("arg_at_id", z3.IntSort(), z3.IntSort())
         self.str_byte_at_fn = z3.Function("str_byte_at", z3.IntSort(), z3.IntSort(), z3.IntSort())
         self._guard_facts: list[list] = []
+        self._sandbox_path_guards: list[tuple] = []
+        self._sandbox_cmd_guards: list[tuple] = []
+        self._sandbox_argv_guards: list[tuple] = []
 
     def add_fact(self, *conditions) -> None:
         assert self.solver is not None
@@ -662,11 +676,16 @@ class Verifier:
         self.str_id_counter = 0
         self.argc_var = None
         self._guard_facts = []
+        self._sandbox_path_guards = []
+        self._sandbox_cmd_guards = []
+        self._sandbox_argv_guards = []
+        self.entry_decreases_sym = None
 
         param_syms = self.make_param_syms(function)
         self.env[0].update(param_syms)
 
         requires = [c for c in function.contracts if c.kind == "requires"]
+        dec_clauses = [c for c in function.contracts if c.kind == "decreases"]
         outer_in_contract = self.in_contract
         self.in_contract = True
         self.env.append(dict(param_syms))
@@ -674,6 +693,15 @@ class Verifier:
             for clause in requires:
                 sym = self.eval_expr(clause.expr)
                 self.solver.add(sym.value)
+            if dec_clauses:
+                dec_sym = self.eval_expr(dec_clauses[0].expr)
+                assert isinstance(dec_sym, SymInt)
+                self.prove_unsat(
+                    dec_sym.value < 0,
+                    dec_clauses[0].span,
+                    f"function '{function.name}' decreases measure must be >= 0 on entry",
+                )
+                self.entry_decreases_sym = dec_sym.value
         finally:
             self.env.pop()
             self.in_contract = outer_in_contract
@@ -1323,7 +1351,20 @@ class Verifier:
         if expr.name in ("path_safe", "cmd_allowed"):
             args = [self.eval_expr(arg) for arg in expr.args]
             fn = self.path_safe_fn if expr.name == "path_safe" else self.cmd_allowed_fn
-            return SymBool(fn(args[0].sym_id, args[1].sym_id))
+            pred = fn(args[0].sym_id, args[1].sym_id)
+            if expr.name == "path_safe":
+                self._sandbox_path_guards.append((pred, args[1].sym_id))
+            else:
+                self._sandbox_cmd_guards.append((pred, args[1].sym_id))
+            return SymBool(pred)
+        if expr.name == "argv_allowed":
+            args = [self.eval_expr(arg) for arg in expr.args]
+            prog_sym, argv_sym, allowed_sym = args[0], args[1], args[2]
+            assert isinstance(prog_sym, SymStr) and isinstance(argv_sym, SymSlice) and isinstance(allowed_sym, SymStr)
+            assert argv_sym.str_id_array is not None
+            pred = self.argv_allowed_fn(prog_sym.sym_id, argv_sym.length, argv_sym.str_id_array, allowed_sym.sym_id)
+            self._sandbox_argv_guards.append((pred, prog_sym.sym_id, argv_sym.length, argv_sym.str_id_array))
+            return SymBool(pred)
         if expr.name == "str_len":
             arg = self.eval_expr(expr.args[0])
             assert isinstance(arg, SymStr)
@@ -1336,6 +1377,57 @@ class Verifier:
         if decl.is_spec:
             return self.eval_spec_fn(decl, arg_syms, expr.span)
         param_syms = {param.name: sym for param, sym in zip(decl.params, arg_syms)}
+
+        if self.sandbox and self.check_obligations:
+            if expr.name in ("fs_read", "fs_write", "fs_append"):
+                target_id = arg_syms[0].sym_id
+                cond = (
+                    z3.Or([z3.And(p, target_id == tid) for p, tid in self._sandbox_path_guards])
+                    if self._sandbox_path_guards
+                    else z3.BoolVal(False)
+                )
+                self.prove_unsat(
+                    z3.Not(cond),
+                    expr.span,
+                    f"--sandbox: '{expr.name}' requires a proven path_safe(...) guard",
+                )
+            elif expr.name in ("exec_cmd", "exec_cmd_status"):
+                target_id = arg_syms[0].sym_id
+                cond = (
+                    z3.Or([z3.And(p, target_id == tid) for p, tid in self._sandbox_cmd_guards])
+                    if self._sandbox_cmd_guards
+                    else z3.BoolVal(False)
+                )
+                self.prove_unsat(
+                    z3.Not(cond),
+                    expr.span,
+                    f"--sandbox: '{expr.name}' requires a proven cmd_allowed(...) guard",
+                )
+            elif expr.name == "exec_argv":
+                prog_sym, argv_sym = arg_syms[0], arg_syms[1]
+                assert isinstance(prog_sym, SymStr) and isinstance(argv_sym, SymSlice) and argv_sym.str_id_array is not None
+                cond = (
+                    z3.Or([
+                        z3.And(p, prog_sym.sym_id == pid, argv_sym.length == alen, argv_sym.str_id_array == aarr)
+                        for p, pid, alen, aarr in self._sandbox_argv_guards
+                    ])
+                    if self._sandbox_argv_guards
+                    else z3.BoolVal(False)
+                )
+                self.prove_unsat(
+                    z3.Not(cond),
+                    expr.span,
+                    "--sandbox: 'exec_argv' requires a proven argv_allowed(...) guard",
+                )
+
+        callee_decs = [c for c in decl.contracts if c.kind == "decreases"]
+        if callee_decs and self.entry_decreases_sym is not None and self.check_obligations:
+            new_dec = self.translate_contracts(decl, callee_decs, param_syms, None, check_safety=False)[0]
+            self.prove_unsat(
+                z3.Not(z3.And(new_dec >= 0, new_dec < self.entry_decreases_sym)),
+                expr.span,
+                f"recursive call to '{expr.name}' must satisfy 0 <= decreases < entry_decreases",
+            )
 
         requires = [c for c in decl.contracts if c.kind == "requires"]
         if requires and self.check_obligations:
@@ -1486,12 +1578,14 @@ def verify(
     timeout_ms: int = 5000,
     dual_solver: bool = False,
     allow_tool_overrides: bool = False,
+    sandbox: bool = False,
 ) -> None:
     Verifier(
         program,
         timeout_ms=timeout_ms,
         dual_solver=dual_solver,
         allow_tool_overrides=allow_tool_overrides,
+        sandbox=sandbox,
     ).verify_program()
 
 

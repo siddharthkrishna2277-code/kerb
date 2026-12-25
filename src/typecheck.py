@@ -454,6 +454,25 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             [("requires", "str_len(cmd) > 0")],
         ),
         _builtin(
+            "exec_argv",
+            [
+                _param("prog", _scalar("str", "exec_argv"), "exec_argv"),
+                _param("args", _slice("str", "exec_argv"), "exec_argv"),
+            ],
+            ToolResultType(_scalar("str", "exec_argv"), Span("<builtin:exec_argv>", 1, 1)),
+            [("requires", "str_len(prog) > 0")],
+        ),
+        _builtin(
+            "argv_allowed",
+            [
+                _param("prog", _scalar("str", "argv_allowed"), "argv_allowed"),
+                _param("args", _slice("str", "argv_allowed"), "argv_allowed"),
+                _param("allowed_prog", _scalar("str", "argv_allowed"), "argv_allowed"),
+            ],
+            _scalar("bool", "argv_allowed"),
+            [],
+        ),
+        _builtin(
             "getpid",
             [],
             _scalar("int", "getpid"),
@@ -492,8 +511,9 @@ def _is_scalar(type_: Type, name: str) -> bool:
 
 
 class TypeChecker:
-    def __init__(self, program: Program):
+    def __init__(self, program: Program, *, sandbox: bool = False):
         self.program = program
+        self.sandbox = sandbox
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
         self.structs: dict[str, StructDecl] = {}
         self.struct_fields: dict[str, dict[str, Type]] = {}
@@ -626,6 +646,7 @@ class TypeChecker:
         self._check_spec_recursion()
         for function in self.program.functions:
             self.check_function(function)
+        self._check_fn_recursion()
 
     def _collect_stmt_calls(self, stmts) -> list[tuple[str, Span]]:
         calls: list[tuple[str, Span]] = []
@@ -678,6 +699,62 @@ class TypeChecker:
                 calls.extend(self._collect_stmt_calls(stmt.ok_body))
                 calls.extend(self._collect_stmt_calls(stmt.err_body))
         return calls
+
+    def _check_fn_recursion(self):
+        runtime_fns = {f.name: f for f in self.program.functions if not f.is_spec}
+        adj = {
+            name: {callee for callee, _ in self._collect_stmt_calls(fn.body) if callee in runtime_fns}
+            for name, fn in runtime_fns.items()
+        }
+        # Direct self-recursion always requires a decreases clause
+        for name, fn in runtime_fns.items():
+            has_dec = any(c.kind == "decreases" for c in fn.contracts)
+            if name in adj[name] and not has_dec:
+                self.fail(
+                    fn.span,
+                    f"recursive function '{name}' requires a 'decreases' clause to prove termination",
+                )
+        # Mutual recursion requires decreases under --sandbox (or when opted in)
+        if self.sandbox:
+            index_counter = [0]
+            stack: list[str] = []
+            on_stack: set[str] = set()
+            index: dict[str, int] = {}
+            low: dict[str, int] = {}
+            recursive_set: set[str] = set()
+
+            def strong(v: str):
+                index[v] = low[v] = index_counter[0]
+                index_counter[0] += 1
+                stack.append(v)
+                on_stack.add(v)
+                for w in adj[v]:
+                    if w not in index:
+                        strong(w)
+                        low[v] = min(low[v], low[w])
+                    elif w in on_stack:
+                        low[v] = min(low[v], index[w])
+                if low[v] == index[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if len(comp) > 1 or v in adj[v]:
+                        recursive_set.update(comp)
+
+            for name in runtime_fns:
+                if name not in index:
+                    strong(name)
+            for name in sorted(recursive_set):
+                fn = runtime_fns[name]
+                if not any(c.kind == "decreases" for c in fn.contracts):
+                    self.fail(
+                        fn.span,
+                        f"mutually recursive function '{name}' requires a 'decreases' clause under --sandbox",
+                    )
 
     def _check_spec_recursion(self):
         state: dict[str, int] = {}
@@ -771,6 +848,10 @@ class TypeChecker:
         finally:
             self.allow_result = False
             self.in_contract = False
+        if kind == "decreases":
+            if not _is_scalar(expr_type, "int"):
+                self.fail(clause.expr.span, f"'decreases' clause must have type int, got {format_type(expr_type)}")
+            return
         if not _is_scalar(expr_type, "bool"):
             self.fail(clause.expr.span, f"'{kind}' clause must have type bool, got {format_type(expr_type)}")
 
@@ -784,12 +865,13 @@ class TypeChecker:
                 "str_slice",
                 "path_safe",
                 "cmd_allowed",
+                "argv_allowed",
                 "arg_count",
             ) and not is_spec_call:
                 self.fail(
                     expr.span,
                     f"impure call '{expr.name}' in '{kind}' contract: only pure expressions, "
-                    "str_len, str_byte_at, str_slice, path_safe, cmd_allowed, arg_count, and spec fns are permitted in contracts",
+                    "str_len, str_byte_at, str_slice, path_safe, cmd_allowed, argv_allowed, arg_count, and spec fns are permitted in contracts",
                 )
             for arg in expr.args:
                 self.check_purity(arg, kind)
@@ -1222,6 +1304,7 @@ class TypeChecker:
             "str_slice",
             "path_safe",
             "cmd_allowed",
+            "argv_allowed",
             "arg_count",
         )
         if decl.is_spec and not (self.in_contract or self.in_spec_fn):
@@ -1253,5 +1336,5 @@ class TypeChecker:
         return decl.return_type
 
 
-def typecheck(program: Program) -> None:
-    TypeChecker(program).check_program()
+def typecheck(program: Program, *, sandbox: bool = False) -> None:
+    TypeChecker(program, sandbox=sandbox).check_program()

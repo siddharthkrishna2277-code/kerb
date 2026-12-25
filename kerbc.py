@@ -14,7 +14,7 @@ from src.pkg import PackageError, pkg_init, pkg_install, pkg_list, pkg_verify
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import VerificationError, expr_to_string, verify
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 _PIPELINE_ERRORS = (LexError, ParseError, PackageError, TypeCheckError, VerificationError, OSError)
 
@@ -89,8 +89,6 @@ def _check_freeze(ref_program, program) -> None:
             continue
         for kind in ("requires", "ensures"):
             ref_clauses = [c for c in ref_function.contracts if c.kind == kind]
-            if not ref_clauses:
-                continue
             target_exprs = [c.expr for c in target.contracts if c.kind == kind]
             ref_norm = [_normalize(c.expr) for c in ref_clauses]
             target_norm = [_normalize(expr) for expr in target_exprs]
@@ -100,21 +98,49 @@ def _check_freeze(ref_program, program) -> None:
                     for clause, norm in zip(ref_clauses, ref_norm)
                     if norm not in target_norm
                 ]
-                shown = expr_to_string(removed[0]) if removed else expr_to_string(ref_clauses[0].expr)
-                raise FreezeContractsError(
-                    ref_function.name,
-                    f"{kind} {shown}",
-                    f"contract freeze violation: function '{ref_function.name}' {kind} clause "
-                    f"'{shown}' was removed or modified",
-                )
+                added = [
+                    expr
+                    for expr, norm in zip(target_exprs, target_norm)
+                    if norm not in ref_norm
+                ]
+                if removed:
+                    shown = expr_to_string(removed[0])
+                    msg = (
+                        f"contract freeze violation: function '{ref_function.name}' {kind} clause "
+                        f"'{shown}' was removed or modified"
+                    )
+                elif added:
+                    shown = expr_to_string(added[0])
+                    msg = (
+                        f"contract freeze violation: function '{ref_function.name}' added {kind} clause "
+                        f"'{shown}'"
+                    )
+                else:
+                    shown = expr_to_string(ref_clauses[0].expr) if ref_clauses else expr_to_string(target_exprs[0])
+                    msg = (
+                        f"contract freeze violation: function '{ref_function.name}' {kind} clauses "
+                        f"were reordered or modified"
+                    )
+                raise FreezeContractsError(ref_function.name, f"{kind} {shown}", msg)
 
 
-def _load_verified(path, freeze_ref=None, dual_solver: bool = False, allow_tool_overrides: bool = False):
+def _load_verified(
+    path,
+    freeze_ref=None,
+    dual_solver: bool = False,
+    allow_tool_overrides: bool = False,
+    sandbox: bool = False,
+):
     program = parse_file(path)
     if freeze_ref is not None:
         _check_freeze(parse_file(freeze_ref), program)
-    typecheck(program)
-    verify(program, dual_solver=dual_solver, allow_tool_overrides=allow_tool_overrides)
+    typecheck(program, sandbox=sandbox)
+    verify(
+        program,
+        dual_solver=dual_solver,
+        allow_tool_overrides=allow_tool_overrides,
+        sandbox=sandbox,
+    )
     return program
 
 
@@ -213,8 +239,15 @@ def _report_failure(args, file, error) -> int:
 def cmd_check(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
+    sandbox = getattr(args, "sandbox", False)
     try:
-        _load_verified(args.file, args.freeze_contracts, dual_solver=dual, allow_tool_overrides=allow_ov)
+        _load_verified(
+            args.file,
+            args.freeze_contracts,
+            dual_solver=dual,
+            allow_tool_overrides=allow_ov,
+            sandbox=sandbox,
+        )
     except _PIPELINE_ERRORS + (FreezeContractsError,) as error:
         return _report_failure(args, args.file, error)
     if args.json:
@@ -227,8 +260,15 @@ def cmd_check(args) -> int:
 def cmd_build(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
+    sandbox = getattr(args, "sandbox", False)
     try:
-        program = _load_verified(args.file, args.freeze_contracts, dual_solver=dual, allow_tool_overrides=allow_ov)
+        program = _load_verified(
+            args.file,
+            args.freeze_contracts,
+            dual_solver=dual,
+            allow_tool_overrides=allow_ov,
+            sandbox=sandbox,
+        )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(program, tentative)
@@ -248,8 +288,15 @@ def cmd_build(args) -> int:
 def cmd_run(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
+    sandbox = getattr(args, "sandbox", False)
     try:
-        program = _load_verified(args.file, args.freeze_contracts, dual_solver=dual, allow_tool_overrides=allow_ov)
+        program = _load_verified(
+            args.file,
+            args.freeze_contracts,
+            dual_solver=dual,
+            allow_tool_overrides=allow_ov,
+            sandbox=sandbox,
+        )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(program, tentative)
@@ -363,6 +410,7 @@ def main(argv=None) -> int:
     check_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
     check_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     check_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
+    check_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     check_parser.set_defaults(func=cmd_check)
 
     build_parser = subparsers.add_parser(
@@ -374,6 +422,7 @@ def main(argv=None) -> int:
     build_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
     build_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     build_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
+    build_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     build_parser.set_defaults(func=cmd_build)
 
     run_parser = subparsers.add_parser("run", help="build (Stages 1-6) and execute the verified binary")
@@ -381,6 +430,7 @@ def main(argv=None) -> int:
     run_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
     run_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
     run_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
+    run_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     run_parser.set_defaults(func=cmd_run)
 
     pkg_parser = subparsers.add_parser("pkg", help="manage verified Kerb packages (kerb.toml / kerb.lock)")

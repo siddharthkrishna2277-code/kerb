@@ -1,8 +1,8 @@
 # Kerb (`.krb`)
 
-![Status: v2.5.0](https://img.shields.io/badge/Status-v2.5.0-blue)
+![Status: v2.6.0](https://img.shields.io/badge/Status-v2.6.0-blue)
 
-> **Status: v2.5.0 — cross-platform Plane B (`_WIN32` / POSIX, optional OpenMP, `AVX2+FMA` → `ARM NEON` → portable scalar C99) on top of verified packages (`kerb.toml`, `kerb.lock`, `kerbc pkg`), `spec fn` equivalence proofs, and dual-solver self-hosted `kerbc` (`kerbc --version`)**
+> **Status: v2.6.0 — soundness & sandbox closure (copy-on-boundary `Slice<T>`, `--sandbox`, shell-less `exec_argv` / `argv_allowed`, `--freeze-contracts` added-`requires` fix, recursive `decreases`, full CI `pytest tests/`) on top of cross-platform Plane B, `kerbc pkg`, `spec fn`, and dual-solver self-hosted `kerbc`**
 
 A fast, auditable, formally verified Go-lite programming language built for AI-assisted software development (any project) — with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives. Contracts are proven before codegen, and machine code is confirmed before delivery.
 
@@ -73,40 +73,30 @@ kerbc run --dual-solver examples/tiny_mlp.krb                   # opt-in dual SM
 kerbc check --freeze-contracts examples/safe_file_tool.krb examples/safe_file_tool.krb
 ```
 
-**Default vs. opt-in CLI flags:** Stage 3 (`z3`), Stage 5 (`cc` GCC 13.3.0), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) are **always on by default**. Environment tool overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are **disabled by default** and require `--allow-tool-overrides`. Opt-in flags: `--dual-solver` (adds `cvc5` consensus on `check`/`build`/`run`), `--freeze-contracts REF` (locks `struct`s and `fn` contracts on `check`/`build`/`run`), `--json` (machine-readable output), and `--allow-tool-overrides`.
+**Default vs. opt-in CLI flags:** Stage 3 (`z3`), Stage 5 (`cc` GCC 13.3.0), and Stage 6 (`angr` with SHA-256 + function-count handshake and rejection of unexpected `unconstrained`/`deadended` paths) are **always on by default**. Environment tool overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are **disabled by default** and require `--allow-tool-overrides`. Opt-in flags: `--sandbox` (compulsory `path_safe`/`cmd_allowed`/`argv_allowed` guards + mutual-recursion `decreases`), `--dual-solver` (adds `cvc5` consensus on `check`/`build`/`run`), `--freeze-contracts REF` (locks `struct`s, `spec fn`s, and exact `requires`/`ensures` sets including added clauses), `--json` (machine-readable output), and `--allow-tool-overrides`.
 
-Coding agents: see [SKILL.md](SKILL.md) for contract-writing rules, the
-`--json` schema, `--freeze-contracts`, and how to fix counter-examples
-without weakening contracts.
+## Verified metrics (v2.6.0)
 
-## Verified metrics (v2.5.0)
-
-- **366 tests passing** (`python -m pytest tests/`), including `tests/test_soundness_fuzz.py`
-  (**0 / 57** false accepts across 44 Stage 3 mutations in single + `--dual-solver`
-  modes, 4 `--freeze-contracts` mutations incl. `spec fn` body edit, 5 Stage 6 ELF mutations,
-  and 4 `kerbc pkg` supply-chain mutations: unverified dep, 1-byte tamper, unpinned git rev, malicious pkg name),
-  `tests/test_cross_platform.py` (6 tests: scalar no-OpenMP `tests/test_kernels.c`, AVX2+FMA+OpenMP vs. scalar `< 1e-6` parity, 5-target flag selection, `.exe` output naming, fail-closed non-ELF Stage 6 rejection),
-  `tests/test_pkg.py` (5 tests incl. local bare-repo `git+rev` and Python/native lockfile parity),
-  `tests/test_spec_fn.py` (14 tests across Python & native),
-  `tests/test_hardening_v22.py` (9 regression tests covering every Part B audit finding),
-  `tests/test_self_host.py`, and ASan+UBSan C kernel tests.
+- **376 tests passing** (`python -m pytest tests/`), including `tests/test_hardening_v26.py`
+  (audit #1–#7 reproducers: `ret.krb`, `struct_slice_alias.krb`, `field_pass`, `--freeze-contracts` added `requires`, `--sandbox` compulsory guards, shell-less `exec_argv` + tightened `kerb_cmd_allowed`, recursive `decreases`, full CI check),
+  `tests/test_soundness_fuzz.py` (0 false accepts across Stage 3, `--freeze-contracts` incl. added `requires`, Stage 6 ELF, and `kerbc pkg` supply-chain mutations),
+  `tests/test_cross_platform.py` (6 tests), `tests/test_install.py` (2 tests), `tests/test_pkg.py` (5 tests), `tests/test_spec_fn.py` (14 tests), `tests/test_hardening_v22.py` (9 tests), `tests/test_self_host.py`, and ASan+UBSan C kernel tests.
 - **Fixed-point self-hosting (`stage1` vs `stage2` C99 `sha256sum` match):**
-  `8373ed2c4996c614cb56333100a85f3e9e893d7e7c88c757da132772bee022f0` (`9:22.75` wall, `1,423,880 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `9:19.68` wall, `1,395,088 KiB` peak RSS).
-- **`compiler/*.krb`: 9,821 LOC** (`lexer.krb` 547, `parser.krb` 1700, `typecheck.krb` 2029, `verifier.krb` 2548, `pkg.krb` 1104, `codegen_c.krb` 1087, `kerbc_main.krb` 806).
-- **`runtime/kerb_kernels.c`: 1,212 LOC** (within `<= 1,350` cap; plus `runtime/kerb_kernels.h` branch-free `static inline` unchecked slice accessors and `kerb_slice_clone_*`).
-- **Platform verification scope:** Linux x86-64 (`AVX2+FMA+OpenMP` & portable scalar no-OpenMP fallback) is **locally verified** with GCC 13.3.0; macOS ARM64 (`NEON` + scalar) and Windows MinGW (`_WIN32` `AVX2+FMA` + scalar) run via `.github/workflows/ci.yml`. CUDA/ROCm GPU backends remain unimplemented and hardware-gated.
-- **`examples/pkg_demo/`:** `pkg install --dual-solver` → `pkg verify --dual-solver` → `build --dual-solver` → `clamp=100 abs_diff=42` (identical `kerb.lock` across Python & native).
-- **`build/kerbc-stage2` and output binaries link only `libc`/`libm`/`libgomp.so.1`** (plus vdso/ld) — zero
-  Python, `libz3`, or `angr` linked at runtime.
+  `a15612e728cc818828f35e4ae03a3f101f544235bd52dc71bf29bff8f0066cc8` (`13:03.88` wall, `1,557,852 KiB` peak RSS for full 6-stage `kerbc-stage2` self-build; Stage 1: `13:39.79` wall, `1,447,896 KiB` peak RSS).
+- **`compiler/*.krb`: 10,202 LOC** (`lexer.krb` 547, `parser.krb` 1700, `typecheck.krb` 2272, `verifier.krb` 2660, `pkg.krb` 1104, `codegen_c.krb` 1105, `kerbc_main.krb` 814).
+- **`runtime/kerb_kernels.c`: 1,370 LOC** (within `<= 1,450` cap; `-Wall -Werror` clean in AVX2+FMA+OpenMP and scalar no-OpenMP modes).
+- **Explicit proof limits:** Stage 3 models `f32` as exact reals (`z3.Real`, not bit-exact IEEE-754 rounding; `f32` comparisons are forbidden in contracts). Copying a `struct` containing a `Slice<T>` (`let mut b2 = b1`) still shares the underlying slice handle because `compiler/*.krb`'s `Compiler`/`VState`/`CGState`/`PkgCtx` arenas rely on shared handles. Mutual-recursion `decreases` is enforced under `--sandbox` (direct self-recursion is always enforced).
+- **Platform verification scope:** Linux x86-64 (`AVX2+FMA+OpenMP` & portable scalar no-OpenMP fallback) is **locally verified** with GCC 13.3.0; macOS ARM64 (`NEON` + scalar) and Windows MinGW (`_WIN32` `AVX2+FMA` + scalar) run via `.github/workflows/ci.yml` (`.github/workflows/ci.yml` `ubuntu-latest` now runs the full `pytest tests/` suite). CUDA/ROCm GPU backends remain unimplemented and hardware-gated.
+- **`build/kerbc-stage2` and output binaries link only `libc`/`libm`/`libgomp.so.1`** (plus vdso/ld) — zero Python, `libz3`, or `angr` linked at runtime.
 
 ### Benchmark (`benchmarks/slice_pipeline.krb` — 40,000,000 slice transforms, `N=50000`, `rounds=800`)
 
 | Implementation | Median (ms) | vs Bounds-Checked C | vs Python 3 |
 | :--- | ---: | ---: | ---: |
-| **Kerb v2.5.0 (`z3`+`cvc5`+`angr`, unchecked)** | **134.27** | **2.75x** | **36.63x** |
-| Unproven bounds-checked C (`-O3`) | 368.92 | 1.00x | 13.33x |
-| Unproven raw pointer C (`-O3`) | 177.73 | 2.08x | 27.67x |
-| Python 3.12 | 4918.04 | 0.08x | 1.00x |
+| **Kerb v2.6.0 (`z3`+`cvc5`+`angr`, unchecked)** | **173.19** | **2.20x** | **27.66x** |
+| Unproven bounds-checked C (`-O3`) | 381.44 | 1.00x | 12.56x |
+| Unproven raw pointer C (`-O3`) | 178.15 | 2.14x | 26.89x |
+| Python 3.12 | 4790.58 | 0.08x | 1.00x |
 
 Verified identical output across all 4 variants: `checksum=167733 final_sum=812957`.
 

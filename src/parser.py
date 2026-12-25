@@ -164,7 +164,7 @@ class Parser:
         self.expect(")", "')'")
         return_type = self.parse_type()
         contracts: list[ContractClause] = []
-        while self.peek().kind in ("REQUIRES", "ENSURES"):
+        while self.peek().kind in ("REQUIRES", "ENSURES", "DECREASES"):
             contracts.append(self.parse_contract_clause())
         body = self.parse_block()
         return FunctionDecl(

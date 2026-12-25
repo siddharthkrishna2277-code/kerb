@@ -415,6 +415,26 @@ def test_freeze_contracts_mutation_suite_zero_false_accepts(tmp_path):
         ),
     }
 
+    # Also test adding a requires clause to a frozen function that originally had zero requires clauses
+    ref_no_req = tmp_path / "ref_no_req.krb"
+    ref_no_req.write_text(
+        "fn half(x int) int ensures result == x { return x }\nfn main() int { return 0 }\n",
+        encoding="utf-8",
+    )
+    added_req = tmp_path / "added_requires.krb"
+    added_req.write_text(
+        "fn half(x int) int requires x == 0 ensures result == x { return 0 }\nfn main() int { return 0 }\n",
+        encoding="utf-8",
+    )
+    res_add = subprocess.run(
+        [*compiler, "check", "--dual-solver", "--json", "--freeze-contracts", str(ref_no_req), str(added_req)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_add.returncode == 1, "added_requires unexpectedly passed freeze check"
+
     for mut_name, body in mutations.items():
         mut_path = tmp_path / f"{mut_name}.krb"
         mut_path.write_text(body, encoding="utf-8")

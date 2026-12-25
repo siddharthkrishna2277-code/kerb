@@ -213,6 +213,8 @@ fn cg_builtin_call_name(name str) str {
     if name == "str_byte_at" { return "kerb_str_byte_at" }
     if name == "str_slice" { return "kerb_str_slice" }
     if name == "exec_cmd_status" { return "kerb_exec_cmd_status" }
+    if name == "exec_argv" { return "kerb_exec_argv" }
+    if name == "argv_allowed" { return "kerb_argv_allowed" }
     if name == "getpid" { return "kerb_getpid" }
     return cg_c_fn_name(name)
 }
@@ -459,6 +461,7 @@ fn cg_call_expr(c Compiler, cg CGState, e int, depth int) str
         return safe_cat3("((", cg_expr_sub(c, cg, ls_val(c, node_a(c, e)), depth + 1), ").len)")
     }
     let cname = cg_builtin_call_name(fname)
+    let is_user = cname == cg_c_fn_name(fname)
     let mut args_s = ""
     let mut ac = node_a(c, e)
     let mut first = true
@@ -468,7 +471,12 @@ fn cg_call_expr(c Compiler, cg CGState, e int, depth int) str
         decreases 64 - steps
     {
         if !first { args_s = safe_cat(args_s, ", ") }
-        args_s = safe_cat(args_s, cg_expr_sub(c, cg, ls_val(c, ac), depth + 1))
+        let av = ls_val(c, ac)
+        let mut a_s = cg_expr_sub(c, cg, av, depth + 1)
+        if is_user && node_kind(c, av) == 137 {
+            a_s = cg_maybe_slice_clone(c, nd_ty(c, av), av, a_s)
+        }
+        args_s = safe_cat(args_s, a_s)
         first = false
         ac = ls_next(c, ac)
         steps = steps + 1
@@ -508,7 +516,11 @@ fn cg_struct_lit(c Compiler, cg CGState, e int, depth int) str
             s2 = s2 + 1
         }
         if !first { inits = safe_cat(inits, ", ") }
-        inits = safe_cat4(inits, ".", fname, safe_cat(" = ", cg_expr_sub(c, cg, fval_e, depth + 1)))
+        let mut fvs = cg_expr_sub(c, cg, fval_e, depth + 1)
+        if fval_e >= 0 {
+            fvs = cg_maybe_slice_clone(c, nd_ty(c, ls_val(c, df)), fval_e, fvs)
+        }
+        inits = safe_cat4(inits, ".", fname, safe_cat(" = ", fvs))
         first = false
         df = ls_next(c, df)
         steps = steps + 1
@@ -697,7 +709,9 @@ fn cg_stmt_inner(c Compiler, cg CGState, st int, indent int, depth int) int
         return 0
     }
     if k == 124 {
-        cg_emit_body(cg, safe_cat4(pad, "return ", cg_expr(c, cg, node_a(c, st), 0), ";"))
+        let re = node_a(c, st)
+        let rvs = cg_maybe_slice_clone(c, nd_ty(c, re), re, cg_expr(c, cg, re, 0))
+        cg_emit_body(cg, safe_cat4(pad, "return ", rvs, ";"))
         return 0
     }
     if k == 125 {
@@ -803,8 +817,12 @@ fn cg_block_mut_param(c Compiler, name str, head int, depth int) bool
         if k == 121 {
             if node_s(c, st) == name || cg_expr_passes_param(c, name, node_a(c, st), 0) { return true }
         }
-        if k == 122 || k == 124 || k == 125 {
+        if k == 122 || k == 125 {
             if cg_expr_passes_param(c, name, node_a(c, st), 0) { return true }
+        }
+        if k == 124 {
+            let re = node_a(c, st)
+            if (node_kind(c, re) == 134 && node_s(c, re) == name) || cg_expr_passes_param(c, name, re, 0) { return true }
         }
         if k == 123 {
             let tgt = node_a(c, st)

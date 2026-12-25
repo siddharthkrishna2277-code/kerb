@@ -94,7 +94,7 @@ def test_stage2_runtime_dependencies_and_version(tmp_path):
         timeout=30,
     )
     assert ver.returncode == 0, ver.stderr
-    assert ver.stdout.strip() == "kerbc 2.5.0"
+    assert ver.stdout.strip() == "kerbc 2.6.0"
 
     ldd = subprocess.run(["ldd", str(stage2)], capture_output=True, text=True, timeout=30)
     assert ldd.returncode == 0, ldd.stderr

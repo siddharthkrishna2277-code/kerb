@@ -34,7 +34,7 @@ def test_builtin_registry_has_exact_names():
         "path_safe", "cmd_allowed", "slice_zeros_int", "slice_zeros_f32",
         "slice_zeros_bool", "slice_zeros_str", "arg_count", "arg_at",
         "str_concat", "int_to_str", "env_get", "str_byte_at", "str_slice",
-        "exec_cmd_status", "getpid",
+        "exec_cmd_status", "exec_argv", "argv_allowed", "getpid",
     }
 
 
@@ -75,6 +75,8 @@ def test_builtin_registry_signatures_exact():
         "str_byte_at": (["str", "int"], "int"),
         "str_slice": (["str", "int", "int"], "str"),
         "exec_cmd_status": (["str"], "int"),
+        "exec_argv": (["str", "Slice<str>"], "ToolResult<str>"),
+        "argv_allowed": (["str", "Slice<str>", "str"], "bool"),
     }
     for name, (param_types, return_type) in expected.items():
         decl = BUILTINS[name]

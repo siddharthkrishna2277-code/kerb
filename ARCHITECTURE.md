@@ -193,13 +193,13 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v2.5 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.5.0 & hardware-gated GPU future work)
+├── SPEC.md                   # Formal v2.6 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.6.0 & hardware-gated GPU future work)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
-├── SKILL.md                  # Coding-agent guide (contracts, spec fn, kerbc pkg, --json, --freeze-contracts)
-├── kerbc.py                  # Python bootstrap CLI driver (v2.5.0)
-├── .github/workflows/ci.yml  # Cross-platform CI matrix (ubuntu-latest, macos-latest, windows-latest)
-├── compiler/                 # Self-hosted Kerb v2.5.0 compiler written in Kerb
+├── SKILL.md                  # Coding-agent guide (contracts, --sandbox, exec_argv, spec fn, kerbc pkg, --freeze-contracts)
+├── kerbc.py                  # Python bootstrap CLI driver (v2.6.0)
+├── .github/workflows/ci.yml  # Cross-platform CI matrix (ubuntu-latest full pytest, macos-latest, windows-latest)
+├── compiler/                 # Self-hosted Kerb v2.6.0 compiler written in Kerb
 │   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state (131,072 tokens)
 │   ├── parser.krb            # Recursive-descent parser, module loader & lockfile-verified pkg imports
 │   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker (1,024 fns)
@@ -271,7 +271,10 @@ Kerb is transparent about what is machine-checked versus what is trusted in v2.2
 
 ---
 
-## 7. Hardware-Gated Future Work (Post-`v2.5.0`)
+## 7. Known Limits & Hardware-Gated Future Work (Post-`v2.6.0`)
 
-With `v2.5.0`, cross-platform Plane B (`_WIN32` / POSIX, optional `_OPENMP`, `AVX2+FMA` → `ARM NEON` → scalar C99) and host OS/arch flag selection are implemented, with Linux x86-64 (`AVX2+FMA+OpenMP` and scalar no-OpenMP fallback, parity `< 1e-6`) **locally verified** and macOS ARM64 (`NEON` + scalar) / Windows MinGW (`_WIN32` `AVX2+FMA` + scalar) wired into `.github/workflows/ci.yml`. The remaining future seam is explicitly hardware-gated:
-* **Hardware-Gated GPU Plane B Seams (`dlopen` CUDA + ROCm):** Optional `dlopen`-loaded CUDA and ROCm tensor kernels behind the `KerbTensor` handle ABI remain strictly **hardware-gated** (unimplemented) until real NVIDIA/AMD GPUs are available to verify `< 1e-5` numerical parity against CPU AVX2/OpenMP.
+With `v2.6.0`, `--sandbox`, shell-less `exec_argv` / `argv_allowed`, tightened `kerb_cmd_allowed`, `--freeze-contracts` added-`requires` closure, copy-on-boundary `Slice<T>` cloning (`return`, `StructLit` fields, `FieldAccess` user args, mutated/forwarded/returned params), direct-recursion `decreases`, and full `pytest tests/` CI coverage are implemented in lockstep across `src/`, `compiler/*.krb`, and `runtime/kerb_kernels.{h,c}`. Remaining explicit boundaries:
+* **Struct-copy `Slice<T>` aliasing:** Copying a `struct` containing a `Slice<T>` field (`let mut b2 = b1`) or passing such a struct into a function still shares the underlying slice handle because `compiler/*.krb`'s `Compiler`, `VState`, `CGState`, and `PkgCtx` arena structs intentionally mutate shared slices without a mutable-handle/arena language feature.
+* **Mutual-recursion `decreases`:** Enforced under `--sandbox` (not unconditionally) because `compiler/*.krb` contains 117 mutually recursive `*_sub` functions.
+* **`f32` exact real model:** Stage 3 models `f32` as `z3.Real` (no bit-exact IEEE-754 rounding); `f32` comparisons remain forbidden in contracts.
+* **Hardware-Gated GPU Plane B Seams (`dlopen` CUDA + ROCm):** Unimplemented until real NVIDIA/AMD GPUs are available to verify `< 1e-5` numerical parity against CPU AVX2/OpenMP.

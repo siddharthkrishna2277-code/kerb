@@ -28,8 +28,8 @@ jobs:
           /tmp/test_kernels_scalar
       - name: Verify toolchain
         run: bash scripts/verify_toolchain.sh
-      - name: Run Python frontend, verifier, and cross-platform tests
-        run: python -m pytest tests/test_cross_platform.py tests/test_pkg.py tests/test_soundness_fuzz.py
+      - name: Run full Python & self-hosted test suite
+        run: python -m pytest tests/
 
   macos-arm64:
     name: macOS ARM64 (NEON + Scalar Plane B)

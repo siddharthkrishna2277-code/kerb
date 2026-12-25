@@ -102,6 +102,8 @@ KERNEL_HOOKS = [
     "kerb_str_byte_at",
     "kerb_str_slice",
     "kerb_exec_cmd_status",
+    "kerb_exec_argv",
+    "kerb_argv_allowed",
     "kerb_getpid",
     "kerb_gen_str_equal",
 ]
@@ -283,6 +285,7 @@ class BinaryVerifier:
         self.project = None
         self.current_function = ""
         self.predicate_cache: dict[tuple, object] = {}
+        self.argv_predicate_cache: dict[tuple, object] = {}
         self.byte_cache: dict[tuple, object] = {}
         self.literal_addrs: dict[str, int] = {}
         self.hook_counter = 0
@@ -1102,6 +1105,9 @@ class BinaryVerifier:
             pred = "path_safe" if kind == "kerb_path_safe" else "cmd_allowed"
             return self._predicate_var(state, pred, regs[0], regs[1], regs[2], regs[3])
 
+        if kind == "kerb_argv_allowed":
+            return self._argv_predicate_var(state, regs[0], regs[1], regs[2], regs[3], regs[4], regs[5])
+
         if kind == "kerb_str_byte_at":
             assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
             return self._str_byte_var(state, regs[0], regs[1], regs[2])
@@ -1158,7 +1164,15 @@ class BinaryVerifier:
             assume(regs[0].SGE(0))
             state.regs.rdx = regs[0]
             elem_name = kind.rsplit("_", 1)[-1]
-            return self.alloc_slice_backing(state, elem_name, regs[0])
+            new_id = self.alloc_slice_backing(state, elem_name, regs[0])
+            if self.slice_table_addr is not None and not regs[0].symbolic:
+                n_val = state.solver.eval(regs[0], cast_to=int)
+                elem_sz = {"int": 8, "f32": 4, "bool": 1, "str": 16}[elem_name]
+                if 0 < n_val <= 64:
+                    dst_slot = state.solver.eval(new_id, cast_to=int)
+                    dst_ptr = self.load64(state, self.slice_table_addr + dst_slot * 8)
+                    state.memory.store(dst_ptr, claripy.BVV(0, n_val * elem_sz * 8))
+            return new_id
 
         if kind == "kerb_slice_get_str":
             assume(regs[2].SGE(0), regs[2].SLT(regs[1]))
@@ -1306,7 +1320,7 @@ class BinaryVerifier:
                 (x.rows, x.cols, zero64, zero64),
             )
             return self._write_memory_return(state, TENSOR_F32, result, hidden)
-        if kind in ("kerb_fs_read", "kerb_exec_cmd", "kerb_env_get"):
+        if kind in ("kerb_fs_read", "kerb_exec_cmd", "kerb_env_get", "kerb_exec_argv"):
             assume(regs[2].SGT(0))
             sym = BinToolResult(
                 self.fresh_bv(state, "tool_isok", 8),
@@ -1363,6 +1377,25 @@ class BinaryVerifier:
                     state.solver.add(
                         claripy.Or(
                             claripy.Not(claripy.And(d0 == od0, l0 == ol0, d1 == od1, l1 == ol1)),
+                            var == ovar,
+                        )
+                    )
+        return var
+
+    def _argv_predicate_var(self, state, pd, pl, aid, alen, ad, al):
+        key = (str(pd), str(pl), str(aid), str(alen), str(ad), str(al))
+        if key not in self.argv_predicate_cache:
+            name = f"bin_argv_allowed_{len(self.argv_predicate_cache)}"
+            var = state.solver.BVS(name, 64) if state is not None else claripy.BVS(name, 64)
+            self.argv_predicate_cache[key] = (pd, pl, aid, alen, ad, al, var)
+        _, _, _, _, _, _, var = self.argv_predicate_cache[key]
+        if state is not None:
+            state.solver.add(var.ULE(1))
+            for other_key, (opd, opl, oaid, oalen, oad, oal, ovar) in self.argv_predicate_cache.items():
+                if other_key != key:
+                    state.solver.add(
+                        claripy.Or(
+                            claripy.Not(claripy.And(pd == opd, pl == opl, aid == oaid, alen == oalen, ad == oad, al == oal)),
                             var == ovar,
                         )
                     )
@@ -1451,6 +1484,13 @@ class BinaryVerifier:
                 return BinBool(
                     self._predicate_var(
                         state, expr.name, args[0].data, args[0].length, args[1].data, args[1].length
+                    )
+                )
+            if expr.name == "argv_allowed":
+                args = [self.eval_binary_expr(arg, env, result_sym, function, state) for arg in expr.args]
+                return BinBool(
+                    self._argv_predicate_var(
+                        state, args[0].data, args[0].length, args[1].id, args[1].length, args[2].data, args[2].length
                     )
                 )
             spec_decl = self.functions.get(expr.name)
@@ -1639,6 +1679,7 @@ class BinaryVerifier:
         tbl_sym = self.project.loader.find_symbol("g_kerb_slice_ptrs")
         self.slice_table_addr = tbl_sym.rebased_addr if tbl_sym is not None else None
         self.predicate_cache = {}
+        self.argv_predicate_cache = {}
         self.byte_cache = {}
         self.literal_addrs = {}
         self.loop_infos = self.collect_loop_infos(function)

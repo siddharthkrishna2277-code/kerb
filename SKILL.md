@@ -46,7 +46,9 @@ kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
 kerbc run <file.krb>                             # build (incl. angr) and execute
 kerbc check --freeze-contracts <ref.krb> <file.krb>
 kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
-kerbc --version                                  # kerbc 2.5.0
+kerbc check --sandbox --dual-solver <file.krb>  # compulsory sandbox guards + dual SMT
+kerbc build --sandbox --dual-solver <file.krb> -o <out>
+kerbc --version                                  # kerbc 2.6.0
 kerbc pkg init <name>                            # scaffold kerb.toml + src/main.krb
 kerbc pkg install --dual-solver                  # verify (Stages 1-3) & lock deps in kerb.lock
 kerbc pkg verify --dual-solver                   # re-hash & re-verify locked deps
@@ -207,6 +209,21 @@ removed, weakened, or modified (normalized AST comparison).
   fails closed with `[PKG ERROR]`.
 - Zero network access occurs during `check`, `build`, or `run` (git cloning happens only in
   `kerbc pkg install` and cleans up `.kerb/pkg/` if any dependency fails verification).
+
+## Sandbox mode (`--sandbox`), `exec_argv` & recursive `decreases` (`v2.6`)
+
+- Pass `--sandbox` on `check`, `build`, and `run` for AI-agent / untrusted code:
+  every `fs_read`/`fs_write`/`fs_append` must be guarded by a proven `path_safe(root, path)`,
+  every `exec_cmd`/`exec_cmd_status` by `cmd_allowed(prefix, cmd)`, and every
+  `exec_argv(prog, args)` by `argv_allowed(prog, args, allowed_prog)`. Negated or
+  disjunctive guards fail closed at Stage 3.
+- Prefer shell-less `exec_argv(prog str, args Slice<str>) ToolResult<str>` (POSIX
+  `fork`+`execvp`+`pipe`, zero `/bin/sh -c`) over `exec_cmd`.
+- Direct self-recursion requires a `decreases <int>` clause on `fn` (`entry_dec >= 0`
+  and `0 <= callee_dec < entry_dec` proven in Stage 3); mutual recursion also requires
+  `decreases` under `--sandbox`.
+- `--freeze-contracts` rejects **added** `requires`/`ensures` clauses as well as removed
+  or modified ones (even when the frozen reference had zero `requires` clauses).
 
 ## Sandbox predicates
 

@@ -69,6 +69,8 @@ BUILTIN_CALLS = {
     "str_byte_at": "kerb_str_byte_at",
     "str_slice": "kerb_str_slice",
     "exec_cmd_status": "kerb_exec_cmd_status",
+    "exec_argv": "kerb_exec_argv",
+    "argv_allowed": "kerb_argv_allowed",
     "getpid": "kerb_getpid",
 }
 
@@ -352,6 +354,8 @@ class CodeGen:
                 if expr_passes_to_user_fn(stmt.value):
                     return True
             elif isinstance(stmt, ReturnStmt):
+                if isinstance(stmt.expr, Ident) and stmt.expr.name == name:
+                    return True
                 if expr_passes_to_user_fn(stmt.expr):
                     return True
             elif isinstance(stmt, ExprStmt):
@@ -431,7 +435,9 @@ class CodeGen:
                 f"{self.gen_expr(stmt.target)}, {self.gen_expr(stmt.index)}, {self.gen_expr(stmt.value)});"
             ]
         if isinstance(stmt, ReturnStmt):
-            return [f"{pad}return {self.gen_expr(stmt.expr)};"]
+            ret_type = self.infer(stmt.expr)
+            ret_c = self._slice_clone_expr(ret_type, stmt.expr, self.gen_expr(stmt.expr))
+            return [f"{pad}return {ret_c};"]
         if isinstance(stmt, ExprStmt):
             return [f"{pad}{self.gen_expr(stmt.expr)};"]
         if isinstance(stmt, IfStmt):
@@ -551,7 +557,8 @@ class CodeGen:
             by_name = dict(expr.fields)
             if decl.fields:
                 inits = ", ".join(
-                    f".{f.name} = {self.gen_expr(by_name[f.name])}" for f in decl.fields
+                    f".{f.name} = {self._slice_clone_expr(f.type, by_name[f.name], self.gen_expr(by_name[f.name]))}"
+                    for f in decl.fields
                 )
             else:
                 inits = "._empty = 0"
@@ -578,9 +585,15 @@ class CodeGen:
     def gen_call(self, expr: CallExpr) -> str:
         if expr.name == "str_len":
             return f"(({self.gen_expr(expr.args[0])}).len)"
+        is_user = expr.name not in BUILTINS
         c_name = BUILTIN_CALLS.get(expr.name, self.c_function_name(expr.name))
-        args = ", ".join(self.gen_expr(arg) for arg in expr.args)
-        return f"{c_name}({args})"
+        parts: list[str] = []
+        for arg in expr.args:
+            arg_c = self.gen_expr(arg)
+            if is_user and isinstance(arg, FieldAccess):
+                arg_c = self._slice_clone_expr(self.infer(arg), arg, arg_c)
+            parts.append(arg_c)
+        return f"{c_name}({', '.join(parts)})"
 
 
 def generate_c(program: Program) -> str:

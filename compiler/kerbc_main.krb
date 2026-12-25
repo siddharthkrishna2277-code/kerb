@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.5.0 CLI Driver (Stages 1-6 + kerbc pkg)
+// Self-hosted Kerb v2.6.0 CLI Driver (Stages 1-6 + kerbc pkg)
 
 import "pkg.krb"
 import "codegen_c.krb"
@@ -174,7 +174,7 @@ fn resolve_cvc5_bin(kh str, allow_ov bool) str {
     return ""
 }
 
-fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool, allow_ov bool) int {
+fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool) int {
     let kh = resolve_kerb_home(allow_ov)
     let z3 = resolve_tool_bin("KERB_Z3", safe_cat(kh, "/.venv/bin/z3"), "z3", allow_ov)
     let py = resolve_tool_bin("KERB_PYTHON", safe_cat(kh, "/.venv/bin/python"), "python3", allow_ov)
@@ -182,6 +182,7 @@ fn setup_compiler_tools(c Compiler, json_mode bool, dual_solver bool, allow_ov b
     let mut st = c
     if st.meta.len > 28 {
         if json_mode { st.meta[15] = 1 } else { st.meta[15] = 0 }
+        if sandbox { st.meta[16] = 1 } else { st.meta[16] = 0 }
         if dual_solver { st.meta[27] = 1 } else { st.meta[27] = 0 }
         if allow_ov { st.meta[28] = 1 } else { st.meta[28] = 0 }
     }
@@ -263,9 +264,13 @@ fn check_freeze_fn_clauses(prog Compiler, rc Compiler, rfnd int, tfnd int, fname
             if !found && str_len(shown) == 0 { shown = a_r[idx] }
             idx = idx + 1
         }
-        if mismatch && rn > 0 {
-            if str_len(shown) == 0 { shown = a_r[0] }
-            let msg = safe_cat4("contract freeze violation: function '", fname, "' ", safe_cat4(kname, " clause '", shown, "' was removed or modified"))
+        if mismatch {
+            if str_len(shown) == 0 && rn > 0 { shown = a_r[0] }
+            if str_len(shown) == 0 && tn > 0 { shown = a_t[0] }
+            let mut msg = safe_cat4("contract freeze violation: function '", fname, "' ", safe_cat4(kname, " clause '", shown, "' was removed or modified"))
+            if rn == 0 && tn > 0 {
+                msg = safe_cat4("contract freeze violation: function '", fname, "' added ", safe_cat4(kname, " clause '", shown, "'"))
+            }
             set_err(prog, 1, ref_path, 1, 1, fname, safe_cat3(kname, " ", shown), msg)
             return 1
         }
@@ -410,9 +415,9 @@ fn check_freeze_against(prog Compiler, ref_path str) int {
     return 0
 }
 
-fn load_and_verify(entry_path str, freeze_ref str, json_mode bool, dual_solver bool, allow_ov bool) Compiler {
+fn load_and_verify(entry_path str, freeze_ref str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool) Compiler {
     let c = new_compiler()
-    setup_compiler_tools(c, json_mode, dual_solver, allow_ov)
+    setup_compiler_tools(c, json_mode, dual_solver, allow_ov, sandbox)
     parse_program_file(c, entry_path)
     if has_err(c) { return c }
     typecheck_program(c)
@@ -630,8 +635,8 @@ fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
     return bin_p
 }
 
-fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov)
+fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov, sandbox)
     if has_err(c) {
         return report_failure(c, entry_path, json_mode)
     }
@@ -646,8 +651,8 @@ fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool
     return 0
 }
 
-fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov)
+fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov, sandbox)
     if has_err(c) {
         remove_file_if_any(out_path)
         return report_failure(c, entry_path, json_mode)
@@ -686,8 +691,8 @@ fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, 
     return 0
 }
 
-fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool, allow_ov bool) int {
-    let c = load_and_verify(entry_path, freeze_ref, false, dual_solver, allow_ov)
+fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool, allow_ov bool, sandbox bool) int {
+    let c = load_and_verify(entry_path, freeze_ref, false, dual_solver, allow_ov, sandbox)
     if has_err(c) {
         return report_failure(c, entry_path, false)
     }
@@ -751,6 +756,7 @@ fn main() int {
     let mut json_mode = false
     let mut dual_solver = false
     let mut allow_ov = false
+    let mut sandbox = false
     let mut i = 1
     while i < ac
         invariant i >= 1 && i <= ac && ac == arg_count()
@@ -758,13 +764,15 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.5.0\n")
+            print("kerbc 2.6.0\n")
             return 0
         }
         if a == "--json" {
             json_mode = true
         } else if a == "--dual-solver" {
             dual_solver = true
+        } else if a == "--sandbox" {
+            sandbox = true
         } else if a == "--allow-tool-overrides" {
             allow_ov = true
         } else if (a == "-o" || a == "--output") && i + 1 < ac {
@@ -789,18 +797,18 @@ fn main() int {
         return run_cmd_pkg(file_arg, extra_arg, json_mode, dual_solver, allow_ov)
     }
     if (subcmd != "check" && subcmd != "build" && subcmd != "run") || str_len(file_arg) == 0 {
-        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")
+        print("usage: kerbc [--version] {check,build,run} FILE [-o OUTPUT] [--json] [--dual-solver] [--sandbox] [--freeze-contracts REF] [--allow-tool-overrides] [--emit-c PATH]\n")
         return 2
     }
     if subcmd == "check" {
-        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov)
+        return run_cmd_check(file_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox)
     }
     if subcmd == "build" {
         if str_len(out_arg) == 0 {
             print("kerbc build: error: the following arguments are required: -o/--output\n")
             return 2
         }
-        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov)
+        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox)
     }
-    return run_cmd_run(file_arg, freeze_arg, emit_c_arg, dual_solver, allow_ov)
+    return run_cmd_run(file_arg, freeze_arg, emit_c_arg, dual_solver, allow_ov, sandbox)
 }

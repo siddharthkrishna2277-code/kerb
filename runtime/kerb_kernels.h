@@ -200,6 +200,8 @@ KerbToolResultStr kerb_env_get(KerbStr name);
 int64_t kerb_str_byte_at(KerbStr s, int64_t i);
 KerbStr kerb_str_slice(KerbStr s, int64_t start, int64_t end);
 int64_t kerb_exec_cmd_status(KerbStr cmd);
+KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args);
+bool kerb_argv_allowed(KerbStr prog, KerbSlice args, KerbStr allowed_prog);
 int64_t kerb_getpid(void);
 
 #endif

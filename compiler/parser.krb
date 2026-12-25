@@ -997,7 +997,7 @@ fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool, is_spec bool) int
     let mut chd = -1
     let mut ctl = -1
     if !is_spec {
-        while cur < limit && (tok_kind(c, cur) == 51 || tok_kind(c, cur) == 52) && !has_err(c)
+        while cur < limit && (tok_kind(c, cur) == 51 || tok_kind(c, cur) == 52 || tok_kind(c, cur) == 49) && !has_err(c)
             invariant cur >= p && cur <= limit
             decreases limit - cur
         {

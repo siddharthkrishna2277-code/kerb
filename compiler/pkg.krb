@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.5.0 Verified Package Manager (kerb.toml, kerb.lock, kerbc pkg)
+// Self-hosted Kerb v2.6.0 Verified Package Manager (kerb.toml, kerb.lock, kerbc pkg)
 
 import "verifier.krb"
 
@@ -906,8 +906,8 @@ fn pkg_resolve_rec(ctx PkgCtx, base_dir str, dep_name str, dep_kind str, dep_val
     }
     let idx = mc.state[0]
     if idx < 0 || idx >= 64 { return "[PKG ERROR] locked package limit exceeded (max 64)" }
-    let mut solver_tag = "z3 (kerbc 2.5.0)"
-    if dual { solver_tag = "z3+cvc5 (kerbc 2.5.0)" }
+    let mut solver_tag = "z3 (kerbc 2.6.0)"
+    if dual { solver_tag = "z3+cvc5 (kerbc 2.6.0)" }
     mc.rows[idx * 7] = dep_name
     mc.rows[idx * 7 + 1] = dm[1]
     mc.rows[idx * 7 + 2] = source
