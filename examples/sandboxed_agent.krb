@@ -6,12 +6,11 @@ fn write_in_sandbox(root str, target str, content str) ToolResult<bool>
     return fs_write(target, content)
 }
 
-fn run_allowed(prefix str, cmd str) ToolResult<str>
-    requires cmd_allowed(prefix, cmd)
-    requires str_len(prefix) > 0
-    requires str_len(cmd) > 0
+fn run_allowed(prog str, args Slice<str>, allowed str) ToolResult<str>
+    requires argv_allowed(prog, args, allowed)
+    requires str_len(prog) > 0
 {
-    return exec_cmd(cmd)
+    return exec_argv(prog, args)
 }
 
 fn main() int {
@@ -21,8 +20,11 @@ fn main() int {
         let written = write_in_sandbox(root, target, "sandboxed hello")
         match written {
             ok(saved) => {
-                if cmd_allowed("printf ", "printf 'sandbox ok'") {
-                    let ran = run_allowed("printf ", "printf 'sandbox ok'")
+                let mut args = slice_zeros_str(2)
+                args[0] = "%s"
+                args[1] = "sandbox ok"
+                if argv_allowed("printf", args, "printf") {
+                    let ran = run_allowed("printf", args, "printf")
                     match ran {
                         ok(out) => {
                             print(out)

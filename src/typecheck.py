@@ -85,6 +85,17 @@ def types_equal(left: Type, right: Type) -> bool:
     return False
 
 
+PURE_CONTRACT_BUILTINS = {
+    "str_len",
+    "str_byte_at",
+    "str_slice",
+    "path_safe",
+    "cmd_allowed",
+    "argv_allowed",
+    "arg_count",
+}
+
+
 # Built-in registry (SPEC Section 6). Signatures and contract ASTs are exact;
 # bodies are empty because built-ins are implemented by the kernel runtime.
 
@@ -478,6 +489,89 @@ def _build_builtins() -> dict[str, FunctionDecl]:
             _scalar("int", "getpid"),
             [("ensures", "result > 0")],
         ),
+        _builtin(
+            "exec_argv_status",
+            [
+                _param("prog", _scalar("str", "exec_argv_status"), "exec_argv_status"),
+                _param("args", _slice("str", "exec_argv_status"), "exec_argv_status"),
+                _param("out_path", _scalar("str", "exec_argv_status"), "exec_argv_status"),
+                _param("err_path", _scalar("str", "exec_argv_status"), "exec_argv_status"),
+            ],
+            _scalar("int", "exec_argv_status"),
+            [("requires", "str_len(prog) > 0")],
+        ),
+        _builtin(
+            "fs_unlink",
+            [_param("path", _scalar("str", "fs_unlink"), "fs_unlink")],
+            _scalar("int", "fs_unlink"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_mkdir",
+            [_param("path", _scalar("str", "fs_mkdir"), "fs_mkdir")],
+            _scalar("int", "fs_mkdir"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_mkdtemp",
+            [_param("prefix", _scalar("str", "fs_mkdtemp"), "fs_mkdtemp")],
+            _scalar("str", "fs_mkdtemp"),
+            [("requires", "str_len(prefix) > 0")],
+        ),
+        _builtin(
+            "fs_rmdir_tree",
+            [_param("path", _scalar("str", "fs_rmdir_tree"), "fs_rmdir_tree")],
+            _scalar("int", "fs_rmdir_tree"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_realpath",
+            [_param("path", _scalar("str", "fs_realpath"), "fs_realpath")],
+            _scalar("str", "fs_realpath"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_cwd",
+            [],
+            _scalar("str", "fs_cwd"),
+            [],
+        ),
+        _builtin(
+            "fs_is_dir",
+            [_param("path", _scalar("str", "fs_is_dir"), "fs_is_dir")],
+            _scalar("bool", "fs_is_dir"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_is_symlink",
+            [_param("path", _scalar("str", "fs_is_symlink"), "fs_is_symlink")],
+            _scalar("bool", "fs_is_symlink"),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_list_dir",
+            [_param("path", _scalar("str", "fs_list_dir"), "fs_list_dir")],
+            ToolResultType(_scalar("str", "fs_list_dir"), Span("<builtin:fs_list_dir>", 1, 1)),
+            [("requires", "str_len(path) > 0")],
+        ),
+        _builtin(
+            "fs_copy",
+            [
+                _param("src", _scalar("str", "fs_copy"), "fs_copy"),
+                _param("dst", _scalar("str", "fs_copy"), "fs_copy"),
+            ],
+            _scalar("int", "fs_copy"),
+            [("requires", "str_len(src) > 0 && str_len(dst) > 0")],
+        ),
+        _builtin(
+            "fs_rename",
+            [
+                _param("src", _scalar("str", "fs_rename"), "fs_rename"),
+                _param("dst", _scalar("str", "fs_rename"), "fs_rename"),
+            ],
+            _scalar("int", "fs_rename"),
+            [("requires", "str_len(src) > 0 && str_len(dst) > 0")],
+        ),
     ]
     return {decl.name: decl for decl in decls}
 
@@ -719,47 +813,46 @@ class TypeChecker:
                     fn.span,
                     f"recursive function '{name}' requires a 'decreases' clause to prove termination",
                 )
-        # Mutual recursion requires decreases under --sandbox (or when opted in)
-        if self.sandbox:
-            index_counter = [0]
-            stack: list[str] = []
-            on_stack: set[str] = set()
-            index: dict[str, int] = {}
-            low: dict[str, int] = {}
-            recursive_set: set[str] = set()
+        # Mutual recursion always requires a decreases clause (SCC-based, not gated on --sandbox).
+        index_counter = [0]
+        stack: list[str] = []
+        on_stack: set[str] = set()
+        index: dict[str, int] = {}
+        low: dict[str, int] = {}
+        recursive_set: set[str] = set()
 
-            def strong(v: str):
-                index[v] = low[v] = index_counter[0]
-                index_counter[0] += 1
-                stack.append(v)
-                on_stack.add(v)
-                for w in adj[v]:
-                    if w not in index:
-                        strong(w)
-                        low[v] = min(low[v], low[w])
-                    elif w in on_stack:
-                        low[v] = min(low[v], index[w])
-                if low[v] == index[v]:
-                    comp: list[str] = []
-                    while True:
-                        w = stack.pop()
-                        on_stack.remove(w)
-                        comp.append(w)
-                        if w == v:
-                            break
-                    if len(comp) > 1 or v in adj[v]:
-                        recursive_set.update(comp)
+        def strong(v: str):
+            index[v] = low[v] = index_counter[0]
+            index_counter[0] += 1
+            stack.append(v)
+            on_stack.add(v)
+            for w in adj[v]:
+                if w not in index:
+                    strong(w)
+                    low[v] = min(low[v], low[w])
+                elif w in on_stack:
+                    low[v] = min(low[v], index[w])
+            if low[v] == index[v]:
+                comp: list[str] = []
+                while True:
+                    w = stack.pop()
+                    on_stack.remove(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) > 1:
+                    recursive_set.update(comp)
 
-            for name in runtime_fns:
-                if name not in index:
-                    strong(name)
-            for name in sorted(recursive_set):
-                fn = runtime_fns[name]
-                if not any(c.kind == "decreases" for c in fn.contracts):
-                    self.fail(
-                        fn.span,
-                        f"mutually recursive function '{name}' requires a 'decreases' clause under --sandbox",
-                    )
+        for name in runtime_fns:
+            if name not in index:
+                strong(name)
+        for name in sorted(recursive_set):
+            fn = runtime_fns[name]
+            if not any(c.kind == "decreases" for c in fn.contracts):
+                self.fail(
+                    fn.span,
+                    f"mutually recursive function '{name}' requires a 'decreases' clause",
+                )
 
     def _check_spec_recursion(self):
         state: dict[str, int] = {}
@@ -827,6 +920,8 @@ class TypeChecker:
         self.return_type = function.return_type
         self.in_spec_fn = False
         self.in_contract = False
+        if sum(1 for c in function.contracts if c.kind == "decreases") > 1:
+            self.fail(function.span, f"function '{function.name}' may have at most one 'decreases' clause")
         for clause in function.contracts:
             self.check_contract(clause, function)
         self.allow_result = False
@@ -860,33 +955,99 @@ class TypeChecker:
         if not _is_scalar(expr_type, "bool"):
             self.fail(clause.expr.span, f"'{kind}' clause must have type bool, got {format_type(expr_type)}")
 
-    def check_purity(self, expr: Expr, kind: str):
+    def _pure_helper_expr(self, expr: Expr, visiting: set[str]) -> bool:
+        if isinstance(expr, (IntLit, FloatLit, BoolLit, StrLit, Ident)):
+            return True
+        if isinstance(expr, CallExpr):
+            if expr.name in PURE_CONTRACT_BUILTINS:
+                pass
+            else:
+                decl = self.functions.get(expr.name)
+                if decl is None:
+                    return False
+                if decl.is_spec:
+                    pass
+                elif decl.name in visiting or not self._pure_helper_decl(decl, visiting):
+                    return False
+            return all(self._pure_helper_expr(arg, visiting) for arg in expr.args)
+        if isinstance(expr, UnaryOp):
+            return self._pure_helper_expr(expr.operand, visiting)
+        if isinstance(expr, BinaryOp):
+            return self._pure_helper_expr(expr.left, visiting) and self._pure_helper_expr(expr.right, visiting)
+        if isinstance(expr, FieldAccess):
+            return self._pure_helper_expr(expr.obj, visiting)
+        if isinstance(expr, IndexExpr):
+            return self._pure_helper_expr(expr.obj, visiting) and self._pure_helper_expr(expr.index, visiting)
+        if isinstance(expr, StructLit):
+            return all(self._pure_helper_expr(v, visiting) for _, v in expr.fields)
+        return False
+
+    def _pure_helper_stmts(self, stmts, visiting: set[str]) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, LetStmt):
+                if stmt.mutable or not self._pure_helper_expr(stmt.value, visiting):
+                    return False
+            elif isinstance(stmt, ReturnStmt):
+                if not self._pure_helper_expr(stmt.expr, visiting):
+                    return False
+            elif isinstance(stmt, IfStmt):
+                if not self._pure_helper_expr(stmt.cond, visiting):
+                    return False
+                if not self._pure_helper_stmts(stmt.then_body, visiting):
+                    return False
+                if isinstance(stmt.else_body, IfStmt):
+                    if not self._pure_helper_stmts((stmt.else_body,), visiting):
+                        return False
+                elif stmt.else_body is not None:
+                    if not self._pure_helper_stmts(stmt.else_body, visiting):
+                        return False
+            else:
+                return False
+        return True
+
+    def _pure_helper_decl(self, decl: FunctionDecl, visiting: set[str]) -> bool:
+        if decl.name in BUILTINS or not decl.body or decl.contracts:
+            return False
+        if decl.name in visiting:
+            return False
+        visiting.add(decl.name)
+        try:
+            return self._pure_helper_stmts(decl.body, visiting)
+        finally:
+            visiting.remove(decl.name)
+
+    def _is_pure_while_helper(self, name: str) -> bool:
+        decl = self.functions.get(name)
+        if decl is None or decl.is_spec or decl.name in BUILTINS or not decl.body or decl.contracts:
+            return False
+        return self._pure_helper_decl(decl, set())
+
+    def check_purity(self, expr: Expr, kind: str, allow_pure_helpers: bool = False):
         if isinstance(expr, CallExpr):
             decl = self.functions.get(expr.name)
             is_spec_call = decl is not None and decl.is_spec
-            if expr.name not in (
-                "str_len",
-                "str_byte_at",
-                "str_slice",
-                "path_safe",
-                "cmd_allowed",
-                "argv_allowed",
-                "arg_count",
-            ) and not is_spec_call:
+            allowed = expr.name in PURE_CONTRACT_BUILTINS or is_spec_call
+            if not allowed and allow_pure_helpers:
+                allowed = self._is_pure_while_helper(expr.name)
+            if not allowed:
+                allowed_note = (
+                    "str_len, str_byte_at, str_slice, path_safe, cmd_allowed, argv_allowed, arg_count, and spec fns"
+                )
+                if allow_pure_helpers:
+                    allowed_note += " (plus side-effect-free helper fns)"
                 self.fail(
                     expr.span,
-                    f"impure call '{expr.name}' in '{kind}' contract: only pure expressions, "
-                    "str_len, str_byte_at, str_slice, path_safe, cmd_allowed, argv_allowed, arg_count, and spec fns are permitted in contracts",
+                    f"impure call '{expr.name}' in '{kind}' contract: only pure expressions, {allowed_note} are permitted in contracts",
                 )
             for arg in expr.args:
-                self.check_purity(arg, kind)
+                self.check_purity(arg, kind, allow_pure_helpers)
         elif isinstance(expr, UnaryOp):
-            self.check_purity(expr.operand, kind)
+            self.check_purity(expr.operand, kind, allow_pure_helpers)
         elif isinstance(expr, BinaryOp):
-            self.check_purity(expr.left, kind)
-            self.check_purity(expr.right, kind)
+            self.check_purity(expr.left, kind, allow_pure_helpers)
+            self.check_purity(expr.right, kind, allow_pure_helpers)
         elif isinstance(expr, FieldAccess):
-            self.check_purity(expr.obj, kind)
+            self.check_purity(expr.obj, kind, allow_pure_helpers)
         elif isinstance(expr, IndexExpr):
             self.fail(
                 expr.span,
@@ -894,7 +1055,7 @@ class TypeChecker:
             )
         elif isinstance(expr, StructLit):
             for _, fval in expr.fields:
-                self.check_purity(fval, kind)
+                self.check_purity(fval, kind, allow_pure_helpers)
 
     # Statements
 
@@ -1013,7 +1174,12 @@ class TypeChecker:
                 f"struct '{binding.type.name}' has no field '{stmt.field}'",
             )
         expected = fields[stmt.field]
-        mode = "allow" if isinstance(expected, ToolResultType) else "defer"
+        if isinstance(expected, ToolResultType):
+            self.fail(
+                stmt.span,
+                f"cannot overwrite unhandled {format_type(expected)} field '{stmt.obj_name}.{stmt.field}'",
+            )
+        mode = "defer"
         value_type = self.check_expr(stmt.value, toolresult=mode)
         if not types_equal(value_type, expected):
             self.fail(
@@ -1073,6 +1239,7 @@ class TypeChecker:
             )
 
     def check_while(self, stmt: WhileStmt):
+        self.check_purity(stmt.cond, "while condition", allow_pure_helpers=True)
         cond_type = self.check_expr(stmt.cond, toolresult="defer")
         if not _is_scalar(cond_type, "bool"):
             self.fail(stmt.cond.span, f"'while' condition must be bool, got {format_type(cond_type)}")
@@ -1139,9 +1306,23 @@ class TypeChecker:
 
     # Expressions
 
+    def _type_contains_toolresult(self, type_: Type, visited: set[str] | None = None) -> bool:
+        if isinstance(type_, ToolResultType):
+            return True
+        if isinstance(type_, SliceType):
+            return self._type_contains_toolresult(type_.elem, visited)
+        if isinstance(type_, StructType):
+            seen = set() if visited is None else visited
+            if type_.name in seen:
+                return False
+            seen.add(type_.name)
+            fields = self.struct_fields.get(type_.name, {})
+            return any(self._type_contains_toolresult(ft, seen) for ft in fields.values())
+        return False
+
     def check_expr(self, expr: Expr, toolresult: str = "forbid") -> Type:
         result = self.check_expr_inner(expr, toolresult)
-        if isinstance(result, ToolResultType) and toolresult == "forbid" and isinstance(expr, (Ident, CallExpr)):
+        if toolresult == "forbid" and self._type_contains_toolresult(result):
             self.fail(
                 expr.span,
                 f"unhandled {format_type(result)} value: ToolResult must be explicitly "

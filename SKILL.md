@@ -38,12 +38,15 @@ cannot prove them, nothing is compiled.
 ## Commands
 
 ```sh
-kerbc check <file.krb>                           # Stages 1-3, [VERIFIED] on success
-kerbc check --json <file.krb>                    # single JSON object on stdout
+kerbc check <file.krb>                           # Stages 1-3 (incremental proof cache on by default)
+kerbc check --no-cache <file.krb>                # Stages 1-3 bypassing the proof cache
+kerbc check --json <file.krb>                    # single JSON object on stdout (incl. cached_functions/checked_functions)
 kerbc check --dual-solver <file.krb>             # fail-closed z3 + cvc5 consensus
-kerbc build --dual-solver <file.krb> -o <out>    # Stages 1-6 with dual SMT consensus
+kerbc cache status [--json]                      # report out-of-repo proof cache dir, entries, and bytes
+kerbc cache clear [--json]                       # clear all cached proof receipts
+kerbc build --dual-solver <file.krb> -o <out>    # Stages 1-6 (ALWAYS uncached) with dual SMT consensus
 kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
-kerbc run <file.krb>                             # build (incl. angr) and execute
+kerbc run <file.krb>                             # build (Stages 1-6, ALWAYS uncached) and execute
 kerbc check --freeze-contracts <ref.krb> <file.krb>
 kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
 kerbc check --sandbox --policy <policy.toml> --dual-solver <file.krb>  # host policy + dual SMT
@@ -55,12 +58,20 @@ kerbc pkg verify --dual-solver                   # re-hash & re-verify locked de
 kerbc pkg list --json                            # inspect locked packages & SHA-256 hashes
 ```
 
-Stage 3 (`z3`), Stage 5 (`cc`, locally tested with GCC 13.3.0 on Linux x86-64; `clang`/MinGW/`aarch64` cross-compilers not installed locally — macOS ARM64 NEON and Windows MinGW run in `.github/workflows/ci.yml`), and Stage 6 (`angr` with SHA-256 + function-count handshake, strict rejection of unexpected `unconstrained`/`deadended` paths, and fail-closed rejection of non-ELF binaries) run by default. Tool environment overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`) are disabled unless `--allow-tool-overrides` is passed. `--dual-solver` and `--freeze-contracts` (which locks both `struct` definitions and `fn` contracts) are opt-in on `check`, `build`, and `run`. Note: `f32` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are forbidden inside contracts, `weights_slice_f32*` require `offset % 4 == 0`, and OOM/arena exhaustion for slices and strings aborts fail-closed.
+Stage 3 (`z3`), Stage 5 (`cc`, locally tested with GCC 13.3.0 on Linux x86-64; `clang`/MinGW/`aarch64` cross-compilers not installed locally — macOS ARM64 NEON and Windows MinGW run in `.github/workflows/ci.yml`), and Stage 6 (`angr` with SHA-256 + function-count handshake, strict rejection of unexpected `unconstrained`/`deadended` paths, and fail-closed rejection of non-ELF binaries) run by default. Tool environment overrides (`KERB_PYTHON`, `KERB_Z3`, `KERB_CVC5`, `KERB_HOME`, `KERB_CACHE_DIR`) are disabled unless `--allow-tool-overrides` is passed. `--dual-solver` and `--freeze-contracts` (which locks both `struct` definitions and `fn` contracts) are opt-in on `check`, `build`, and `run`. Note: `f32` comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) are forbidden inside contracts, `weights_slice_f32*` require `offset % 4 == 0`, and OOM/arena exhaustion for slices and strings aborts fail-closed.
 
 Exit code is `1` on any failure. With `--json` the single stdout object has
 `status` (`verified`/`failed`), `stage` (1–6), `file`, `line`, `function`,
 `violated_contract`, `counter_example` (or `null`), `binary_path`, `error`,
-`solvers` (`["z3"]` or `["z3", "cvc5"]`). Parse JSON instead of scraping stderr in automation.
+`solvers` (`["z3"]` or `["z3", "cvc5"]`), plus `cached_functions` and
+`checked_functions` integers on `kerbc check --json`. Parse JSON instead of scraping stderr in automation.
+
+## Two-speed pipeline & tamper-resistant proof cache (`v3.0` Phase 1)
+
+- **Fast inner loop (`kerbc check`):** Caches per-function Stage 3 proof receipts out-of-repo (`$XDG_CACHE_HOME/kerb/v1` or `~/.cache/kerb/v1` on Linux/macOS; `%LOCALAPPDATA%\kerb\cache\v1` on Windows) unless `--no-cache` is passed.
+- **Canonical SHA-256 proof key per function:** Covers `kerbc` version, active solvers, `--sandbox` + canonical `--policy` allowlist hash, span-free normalized function AST, and transitive hashes of referenced `struct`s, `spec fn`s, and callee signatures/contracts/`may_mutate` masks/SCC cycle bits (excluding callee bodies). Editing a function body re-verifies only that function; editing a contract, signature, `may_mutate` mask, `struct`, or `spec fn` invalidates dependents.
+- **Security invariants:** Repo-local `.kerb/` directories are **never** read or trusted; cache receipts are plain UTF-8 JSON (`version`, `key`, `function`, `solvers`, `status`) written atomically and validated fail-closed; `KERB_CACHE_DIR` requires `--allow-tool-overrides`.
+- **Uncached release gate (`kerbc build` / `kerbc run`):** Always passes `use_cache=False` and runs a full Stage 3 + Stage 6 proof so a poisoned or stale cache can never produce a binary.
 
 ## Writing contracts
 
@@ -226,9 +237,7 @@ removed, weakened, or modified (normalized AST comparison).
 - Under `--sandbox`, legacy shell execution (`exec_cmd` / `exec_cmd_status`) and `env_get` are **forbidden** at Stage 3; every `fs_read`/`fs_write`/`fs_append`/`weights_open` must be guarded by a proven `path_safe(root, path)`, and every `exec_argv(prog, args)` by `argv_allowed(prog, args, allowed_prog)`. Negated or disjunctive guards fail closed at Stage 3.
 - At runtime, the host policy is baked as static read-only `kerb_policy_roots[]` / `KerbPolicyCmd` tables (`kerb_set_sandbox_policy`): `kerb_path_safe` and `kerb_weights_open` enforce `allowed_roots` (normalizing `//`, `..`, and symlinks via `realpath`+`lstat` on POSIX and `GetFinalPathNameByHandleA`+`FILE_ATTRIBUTE_REPARSE_POINT` on `_WIN32`, so `path_safe("/", "/etc/passwd")` returns `false`), `kerb_env_get` fails closed, policy denials allocate zero heap memory, successful `fs_read`/`exec_cmd`/`exec_argv` buffers are arena-interned via `kerb_intern_owned` (LSan-clean), and `kerb_argv_allowed`/`kerb_exec_argv` enforce the strict deny-by-default command/subcommand/flag/path allowlist (requiring a subcommand when `allowed_subcommands` is non-empty, rejecting `-rfv`, `'-rf'`, `-delete`, `//etc/passwd`, and leading `'`/`"` arguments, and retrying `waitpid` on `EINTR`).
 - Prefer shell-less `exec_argv(prog str, args Slice<str>) ToolResult<str>` (POSIX `fork`+`execvp`+`pipe` and `_WIN32` `CreatePipe`+`CreateProcessA` stdout capture, zero `/bin/sh -c`) over `exec_cmd`.
-- Direct self-recursion requires a `decreases <int>` clause on `fn` (`entry_dec >= 0`
-  and `0 <= callee_dec < entry_dec` proven in Stage 3); mutual recursion also requires
-  `decreases` under `--sandbox`.
+- Both direct self-recursion and SCC mutual recursion unconditionally require a single `decreases <int>` clause on `fn` (`entry_dec >= 0` and `0 <= callee_dec < entry_dec` proven in Stage 3; multiple `decreases` clauses on the same function are rejected).
 - `--freeze-contracts` rejects **added** `requires`/`ensures` clauses as well as removed
   or modified ones (even when the frozen reference had zero `requires` clauses).
 

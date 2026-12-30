@@ -779,3 +779,93 @@ def test_sandbox_policy_and_havoc_mutation_suite_zero_false_accepts(tmp_path):
     assert subprocess.run([*compiler, "check", "--sandbox", "--policy", str(pol), str(env_esc)], cwd=ROOT, capture_output=True, text=True, timeout=60).returncode == 1
 
 
+def test_poisoned_cache_mutation_suite_zero_false_accepts(tmp_path):
+    from src.cache import compute_function_proof_key, write_cache_receipt
+    from src.verifier import Verifier
+
+    compiler = _compiler_cmd()
+    proj = tmp_path / "poison_proj"
+    proj.mkdir()
+    bad_src = proj / "bad_cached.krb"
+    bad_src.write_text(
+        "fn bad_fn(x int) int requires x >= 0 && x <= 10 ensures result == x + 1 { return x + 2 }\n"
+        "fn main() int { return bad_fn(1) }\n",
+        encoding="utf-8",
+    )
+
+    # 1. Poisoned in-repo .kerb/ directory must never be read or trusted.
+    repo_kerb = proj / ".kerb"
+    repo_kerb.mkdir()
+    (repo_kerb / "forged.json").write_text(
+        json.dumps(
+            {
+                "version": "2.6.3",
+                "key": "0" * 64,
+                "function": "bad_fn",
+                "solvers": ["z3"],
+                "status": "verified",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert subprocess.run([*compiler, "check", str(bad_src)], cwd=proj, capture_output=True, text=True, timeout=60).returncode == 1
+
+    # 2. Forged cache receipt for broken function placed in KERB_CACHE_DIR:
+    #    kerbc build MUST ignore cache completely and fail closed at Stage 3.
+    cache_dir = tmp_path / "poison_cache"
+    prog = parse(bad_src.read_text(encoding="utf-8"), filename=str(bad_src))
+    typecheck(prog)
+    v = Verifier(prog)
+    scc = v._compute_sccs()
+    v._compute_may_mutate()
+    for fn in prog.functions:
+        if not fn.is_spec:
+            for solvers in (["z3"], ["z3", "cvc5"]):
+                k = compute_function_proof_key(
+                    prog,
+                    fn,
+                    version="2.6.3",
+                    solvers=solvers,
+                    sandbox=False,
+                    sandbox_policy=None,
+                    may_mutate=v._may_mutate,
+                    scc_map=scc,
+                )
+                write_cache_receipt(
+                    cache_dir,
+                    k,
+                    version="2.6.3",
+                    solvers=solvers,
+                    function_name=fn.name,
+                )
+    env = dict(os.environ)
+    env["KERB_CACHE_DIR"] = str(cache_dir)
+    out_bin = tmp_path / "poison_out"
+    r_bld = subprocess.run(
+        [*compiler, "build", "--allow-tool-overrides", "--dual-solver", str(bad_src), "-o", str(out_bin)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r_bld.returncode == 1
+    assert not out_bin.exists()
+
+    # 3. Corrupted / symlinked / wrong-key / wrong-version receipt in cache dir never causes false accept on check.
+    for bad_receipt in (
+        "{not json",
+        json.dumps({"version": "2.6.3", "key": "a" * 64, "function": "bad_fn", "solvers": ["z3"], "status": "verified"}),
+        json.dumps({"version": "0.0.0", "key": "0" * 64, "function": "bad_fn", "solvers": ["z3"], "status": "verified"}),
+    ):
+        for p in cache_dir.glob("*.json"):
+            p.write_text(bad_receipt, encoding="utf-8")
+        r_chk = subprocess.run(
+            [*compiler, "check", "--allow-tool-overrides", str(bad_src)],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert r_chk.returncode == 1

@@ -9,6 +9,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+from src.cache import cache_clear, cache_status, resolve_cache_dir
 from src.codegen_c import generate_c
 from src.lexer import LexError
 from src.parser import ParseError, parse_file
@@ -196,6 +197,8 @@ def _load_verified(
     allow_tool_overrides: bool = False,
     sandbox: bool = False,
     policy_path=None,
+    use_cache: bool = False,
+    cache_stats: dict[str, int] | None = None,
 ):
     policy = _load_policy(policy_path) if policy_path is not None else None
     if policy is not None:
@@ -212,18 +215,45 @@ def _load_verified(
         allow_tool_overrides=allow_tool_overrides,
         sandbox=sandbox,
         sandbox_policy=policy,
+        use_cache=use_cache,
+        cache_stats=cache_stats,
+        version=VERSION,
     )
     codegen_policy = (policy.roots, policy.allow_cmds) if policy is not None else None
     return program, codegen_policy
 
 
-def _build_tentative(program, tentative: Path, sandbox_policy=None) -> None:
+def _resolve_emit_c(args, allow_tool_overrides: bool) -> str | None:
+    explicit = getattr(args, "emit_c", None)
+    if explicit:
+        return explicit
+    if allow_tool_overrides:
+        env_path = os.environ.get("KERB_EMIT_C", "")
+        if env_path:
+            return env_path
+    return None
+
+
+def _build_tentative(
+    program,
+    tentative: Path,
+    sandbox_policy=None,
+    *,
+    emit_c_path: str | Path | None = None,
+    allow_tool_overrides: bool = False,
+) -> None:
     from src.backend import compile_c
     from src.verify_binary import confirm_binary
 
+    c_source = generate_c(program, sandbox_policy)
     generated = tentative.with_suffix(".c")
-    generated.write_text(generate_c(program, sandbox_policy), encoding="utf-8")
-    compile_c(generated, tentative)
+    generated.write_text(c_source, encoding="utf-8")
+    if emit_c_path:
+        emit_dest = Path(emit_c_path)
+        if emit_dest.parent and str(emit_dest.parent) != ".":
+            emit_dest.parent.mkdir(parents=True, exist_ok=True)
+        emit_dest.write_text(c_source, encoding="utf-8")
+    compile_c(generated, tentative, allow_tool_overrides=allow_tool_overrides)
     confirm_binary(tentative, program)
 
 
@@ -275,6 +305,8 @@ def _json_result(
     binary_path=None,
     error=None,
     dual_solver=False,
+    cached_functions=None,
+    checked_functions=None,
 ):
     payload = {
         "status": status,
@@ -288,10 +320,14 @@ def _json_result(
         "error": error,
         "solvers": ["z3", "cvc5"] if dual_solver else ["z3"],
     }
+    if cached_functions is not None:
+        payload["cached_functions"] = cached_functions
+    if checked_functions is not None:
+        payload["checked_functions"] = checked_functions
     print(json.dumps(payload))
 
 
-def _report_failure(args, file, error) -> int:
+def _report_failure(args, file, error, cache_stats=None) -> int:
     if getattr(args, "json", False):
         stage, line, function, violated, counter = _error_fields(error)
         _json_result(
@@ -305,6 +341,8 @@ def _report_failure(args, file, error) -> int:
             None,
             str(error),
             dual_solver=getattr(args, "dual_solver", False),
+            cached_functions=cache_stats["cached_functions"] if cache_stats is not None else None,
+            checked_functions=cache_stats["checked_functions"] if cache_stats is not None else None,
         )
     else:
         print(error, file=sys.stderr)
@@ -315,19 +353,36 @@ def cmd_check(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
     sandbox = getattr(args, "sandbox", False)
+    use_cache = not getattr(args, "no_cache", False)
+    emit_c_path = _resolve_emit_c(args, allow_ov)
+    cache_stats = {"cached_functions": 0, "checked_functions": 0}
     try:
-        _load_verified(
+        program, codegen_policy = _load_verified(
             args.file,
             args.freeze_contracts,
             dual_solver=dual,
             allow_tool_overrides=allow_ov,
             sandbox=sandbox,
             policy_path=getattr(args, "policy", None),
+            use_cache=use_cache,
+            cache_stats=cache_stats,
         )
+        if emit_c_path:
+            emit_dest = Path(emit_c_path)
+            if emit_dest.parent and str(emit_dest.parent) != ".":
+                emit_dest.parent.mkdir(parents=True, exist_ok=True)
+            emit_dest.write_text(generate_c(program, codegen_policy), encoding="utf-8")
     except _PIPELINE_ERRORS + (FreezeContractsError, PolicyError) as error:
-        return _report_failure(args, args.file, error)
+        return _report_failure(args, args.file, error, cache_stats=cache_stats)
     if args.json:
-        _json_result("verified", 3, args.file, dual_solver=dual)
+        _json_result(
+            "verified",
+            3,
+            args.file,
+            dual_solver=dual,
+            cached_functions=cache_stats["cached_functions"],
+            checked_functions=cache_stats["checked_functions"],
+        )
     else:
         print(f"[VERIFIED] {args.file}")
     return 0
@@ -337,6 +392,7 @@ def cmd_build(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
     sandbox = getattr(args, "sandbox", False)
+    emit_c_path = _resolve_emit_c(args, allow_ov)
     try:
         program, codegen_policy = _load_verified(
             args.file,
@@ -345,10 +401,17 @@ def cmd_build(args) -> int:
             allow_tool_overrides=allow_ov,
             sandbox=sandbox,
             policy_path=getattr(args, "policy", None),
+            use_cache=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
-            _build_tentative(program, tentative, codegen_policy)
+            _build_tentative(
+                program,
+                tentative,
+                codegen_policy,
+                emit_c_path=emit_c_path,
+                allow_tool_overrides=allow_ov,
+            )
             output = Path(args.output)
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tentative), str(output))
@@ -366,6 +429,7 @@ def cmd_run(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
     sandbox = getattr(args, "sandbox", False)
+    emit_c_path = _resolve_emit_c(args, allow_ov)
     try:
         program, codegen_policy = _load_verified(
             args.file,
@@ -374,10 +438,17 @@ def cmd_run(args) -> int:
             allow_tool_overrides=allow_ov,
             sandbox=sandbox,
             policy_path=getattr(args, "policy", None),
+            use_cache=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
-            _build_tentative(program, tentative, codegen_policy)
+            _build_tentative(
+                program,
+                tentative,
+                codegen_policy,
+                emit_c_path=emit_c_path,
+                allow_tool_overrides=allow_ov,
+            )
             result = subprocess.run([str(tentative)])
             return result.returncode
     except _pipeline_errors() + (FreezeContractsError, PolicyError) as error:
@@ -477,6 +548,50 @@ def cmd_pkg_list(args) -> int:
     return 0
 
 
+def cmd_cache_status(args) -> int:
+    allow_ov = getattr(args, "allow_tool_overrides", False)
+    cdir = resolve_cache_dir(allow_ov)
+    entries, size_bytes = cache_status(cdir)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "command": "cache status",
+                    "cache_dir": str(cdir),
+                    "entries": entries,
+                    "size_bytes": size_bytes,
+                    "error": None,
+                }
+            )
+        )
+    else:
+        print(f"cache_dir: {cdir}\nentries: {entries}\nsize_bytes: {size_bytes}")
+    return 0
+
+
+def cmd_cache_clear(args) -> int:
+    allow_ov = getattr(args, "allow_tool_overrides", False)
+    cdir = resolve_cache_dir(allow_ov)
+    cleared_entries, cleared_bytes = cache_clear(cdir)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "command": "cache clear",
+                    "cache_dir": str(cdir),
+                    "cleared_entries": cleared_entries,
+                    "cleared_bytes": cleared_bytes,
+                    "error": None,
+                }
+            )
+        )
+    else:
+        print(f"[CACHE CLEARED] {cdir} ({cleared_entries} entries, {cleared_bytes} bytes)")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="kerbc")
     parser.add_argument("--version", action="version", version=f"kerbc {VERSION}")
@@ -486,10 +601,12 @@ def main(argv=None) -> int:
     check_parser.add_argument("file")
     check_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
     check_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
-    check_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
+    check_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME/KERB_CACHE_DIR/CC/KERB_EMIT_C env overrides")
+    check_parser.add_argument("--emit-c", metavar="PATH", help="write generated C99 code to PATH")
     check_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     check_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     check_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
+    check_parser.add_argument("--no-cache", action="store_true", help="disable the per-function incremental proof cache")
     check_parser.set_defaults(func=cmd_check)
 
     build_parser = subparsers.add_parser(
@@ -499,7 +616,8 @@ def main(argv=None) -> int:
     build_parser.add_argument("-o", "--output", required=True)
     build_parser.add_argument("--json", action="store_true", help="emit a single JSON result object")
     build_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
-    build_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
+    build_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME/CC/KERB_EMIT_C env overrides")
+    build_parser.add_argument("--emit-c", metavar="PATH", help="write generated C99 code to PATH")
     build_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     build_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     build_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
@@ -508,7 +626,8 @@ def main(argv=None) -> int:
     run_parser = subparsers.add_parser("run", help="build (Stages 1-6) and execute the verified binary")
     run_parser.add_argument("file")
     run_parser.add_argument("--dual-solver", action="store_true", help="require consensus between z3 and cvc5 in Stage 3")
-    run_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME env overrides")
+    run_parser.add_argument("--allow-tool-overrides", action="store_true", help="allow KERB_PYTHON/KERB_Z3/KERB_CVC5/KERB_HOME/CC/KERB_EMIT_C env overrides")
+    run_parser.add_argument("--emit-c", metavar="PATH", help="write generated C99 code to PATH")
     run_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     run_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     run_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
@@ -537,6 +656,19 @@ def main(argv=None) -> int:
     pl = pkg_sub.add_parser("list", help="list locked dependencies from kerb.lock")
     pl.add_argument("--json", action="store_true")
     pl.set_defaults(func=cmd_pkg_list)
+
+    cache_parser = subparsers.add_parser("cache", help="inspect or clear the out-of-repo proof cache")
+    cache_sub = cache_parser.add_subparsers(dest="cache_command", required=True)
+
+    cs = cache_sub.add_parser("status", help="report proof cache directory, entry count, and total size in bytes")
+    cs.add_argument("--json", action="store_true")
+    cs.add_argument("--allow-tool-overrides", action="store_true")
+    cs.set_defaults(func=cmd_cache_status)
+
+    cc = cache_sub.add_parser("clear", help="delete all cached proof receipts in the proof cache directory")
+    cc.add_argument("--json", action="store_true")
+    cc.add_argument("--allow-tool-overrides", action="store_true")
+    cc.set_defaults(func=cmd_cache_clear)
 
     args = parser.parse_args(argv)
     return args.func(args)

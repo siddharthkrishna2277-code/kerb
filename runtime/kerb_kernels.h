@@ -7,7 +7,13 @@
 
 /* Handles exchanged with generated Kerb C99. Tensor and weights handles
  * carry small integer ids that index fixed-capacity arena tables inside
- * kerb_kernels.c; generated code never sees kernel-internal pointers. */
+ * kerb_kernels.c; generated code never sees kernel-internal pointers.
+ * Single-threaded execution model: the runtime arena tables (weights,
+ * tensors, slices, and interned strings) use unsynchronized static globals
+ * bounded by fixed process-lifetime caps (KERB_MAX_WEIGHTS=256,
+ * KERB_MAX_TENSORS=16384, KERB_MAX_SLICES=131072, KERB_MAX_STRINGS=262144);
+ * generated Kerb programs must not spawn threads calling runtime APIs, and
+ * arena slots are reclaimed only at process exit. */
 typedef struct {
     const char *data;
     int64_t len;
@@ -47,15 +53,19 @@ typedef struct {
     KerbStr err;
 } KerbToolResultBool;
 
-/* On success-with-allocation (kerb_fs_read, kerb_exec_cmd), value.data is
- * malloc-owned by the caller. err.data on failure points to a string
- * literal and must not be freed. Tensor/weights arena entries are owned
- * by the runtime for the lifetime of the process. SIMD dispatch selects
- * AVX2+FMA -> ARM NEON -> portable scalar C99 (override with -DKERB_FORCE_SCALAR). */
+/* Strings returned by value (kerb_fs_read, kerb_exec_cmd, kerb_exec_argv,
+ * kerb_env_get, kerb_str_concat, kerb_int_to_str, kerb_arg_at) are owned by
+ * the runtime string arena for the lifetime of the process and must not be
+ * freed by callers. err.data on failure points to a string literal and must
+ * not be freed. Tensor/weights arena entries are owned by the runtime for
+ * the lifetime of the process. SIMD dispatch selects AVX2+FMA -> ARM NEON ->
+ * portable scalar C99 (override with -DKERB_FORCE_SCALAR). */
 
 /* weights_open: requires path.len > 0.
  * Ensures ok -> value.size is the file size; err -> err.len > 0.
- * weights_close releases the mapping (UnmapViewOfFile on _WIN32, munmap on POSIX). */
+ * weights_close releases the mapping (UnmapViewOfFile on _WIN32, munmap on POSIX)
+ * and invalidates every previously derived tensor view for that weights handle
+ * (further access through stale views fails closed with id == -1 / NULL data). */
 KerbToolResultWeights kerb_weights_open(KerbStr path);
 void kerb_weights_close(KerbWeights w);
 
@@ -132,9 +142,12 @@ int64_t kerb_print(KerbStr msg);
  * resolved target to equal root or start with root + "/". */
 bool kerb_path_safe(KerbStr root, KerbStr target);
 
-/* cmd_allowed: pure sandbox predicate. Rejects NUL bytes and shell
- * metacharacters (&, >, <, $, `, ;, |, \n, \r, (, )), and requires cmd
- * to match prefix on a word boundary (exact match or followed by ' '). */
+/* cmd_allowed: pure sandbox predicate for legacy shell strings. Rejects NUL
+ * bytes, shell metacharacters (&, >, <, $, `, ;, |, \n, \r, (, )), and
+ * shell quoting/escaping (", ', \), rejects wrapper programs (sh, bash, dash,
+ * zsh, env, xargs, interpreters, ...) and dangerous flags/clusters/=-flags or
+ * normalized paths resolving to sensitive system roots, and requires cmd to
+ * match prefix on a word boundary (exact match or followed by ' '). */
 bool kerb_cmd_allowed(KerbStr prefix, KerbStr cmd);
 
 /* kerb_loop_cutpoint: no-op cut-point marker emitted around generated
@@ -145,7 +158,7 @@ void kerb_loop_cutpoint(int64_t phase, int64_t loop_id, void **ptrs, int64_t cou
 /* Verified slices: zero-initialized constructors, value-copy clone helpers,
  * checked accessors (for C tests), and zero-cost proven-unchecked inline
  * accessors (for Stage 4 C99). OOM/arena exhaustion fails closed via abort(). */
-#define KERB_MAX_SLICES 65536
+#define KERB_MAX_SLICES 131072
 extern void *g_kerb_slice_ptrs[KERB_MAX_SLICES];
 
 KerbSlice kerb_slice_zeros_int(int64_t n);
@@ -194,14 +207,30 @@ static inline void kerb_slice_set_str_unchecked(KerbSlice s, int64_t idx, KerbSt
 void kerb_init_args(int argc, char **argv);
 int64_t kerb_arg_count(void);
 KerbStr kerb_arg_at(int64_t i);
+/* All returned selected strings are arena-owned copies, valid until exit. */
 KerbStr kerb_str_concat(KerbStr a, KerbStr b);
 KerbStr kerb_int_to_str(int64_t n);
+/* env_get copies the variable value into the runtime string arena so later
+ * setenv/unsetenv calls cannot invalidate a previously returned string. */
 KerbToolResultStr kerb_env_get(KerbStr name);
 int64_t kerb_str_byte_at(KerbStr s, int64_t i);
 KerbStr kerb_str_slice(KerbStr s, int64_t start, int64_t end);
 int64_t kerb_exec_cmd_status(KerbStr cmd);
+/* exec_argv runs without a shell; returned strings use the runtime string arena. */
 KerbToolResultStr kerb_exec_argv(KerbStr prog, KerbSlice args);
 bool kerb_argv_allowed(KerbStr prog, KerbSlice args, KerbStr allowed_prog);
+int64_t kerb_exec_argv_status(KerbStr prog, KerbSlice args, KerbStr out_path, KerbStr err_path);
+int64_t kerb_fs_unlink(KerbStr path);
+int64_t kerb_fs_mkdir(KerbStr path);
+KerbStr kerb_fs_mkdtemp(KerbStr prefix);
+int64_t kerb_fs_rmdir_tree(KerbStr path);
+KerbStr kerb_fs_realpath(KerbStr path);
+KerbStr kerb_fs_cwd(void);
+bool kerb_fs_is_dir(KerbStr path);
+bool kerb_fs_is_symlink(KerbStr path);
+KerbToolResultStr kerb_fs_list_dir(KerbStr path);
+int64_t kerb_fs_copy(KerbStr src, KerbStr dst);
+int64_t kerb_fs_rename(KerbStr src, KerbStr dst);
 
 /* Host sandbox policy (`--sandbox --policy <file.toml>`, v2.6.1): generated
  * main() installs this once before calling kerb_main(). When enabled,

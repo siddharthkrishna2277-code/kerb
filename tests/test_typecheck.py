@@ -35,6 +35,9 @@ def test_builtin_registry_has_exact_names():
         "slice_zeros_bool", "slice_zeros_str", "arg_count", "arg_at",
         "str_concat", "int_to_str", "env_get", "str_byte_at", "str_slice",
         "exec_cmd_status", "exec_argv", "argv_allowed", "getpid",
+        "exec_argv_status", "fs_unlink", "fs_mkdir", "fs_mkdtemp",
+        "fs_rmdir_tree", "fs_realpath", "fs_cwd", "fs_is_dir",
+        "fs_is_symlink", "fs_list_dir", "fs_copy", "fs_rename",
     }
 
 

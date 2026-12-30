@@ -106,6 +106,18 @@ KERNEL_HOOKS = [
     "kerb_argv_allowed",
     "kerb_getpid",
     "kerb_gen_str_equal",
+    "kerb_exec_argv_status",
+    "kerb_fs_unlink",
+    "kerb_fs_mkdir",
+    "kerb_fs_mkdtemp",
+    "kerb_fs_rmdir_tree",
+    "kerb_fs_realpath",
+    "kerb_fs_cwd",
+    "kerb_fs_is_dir",
+    "kerb_fs_is_symlink",
+    "kerb_fs_list_dir",
+    "kerb_fs_copy",
+    "kerb_fs_rename",
 ]
 
 
@@ -274,8 +286,31 @@ def _is_memory_class(type_: Type, structs: dict[str, StructDecl] | None = None) 
     return _size_align(type_, structs)[0] > 16
 
 
+_C_COLLISION_NAMES = frozenset({
+    "auto", "break", "case", "char", "const", "continue", "default", "do",
+    "double", "else", "enum", "extern", "float", "for", "goto", "if",
+    "inline", "int", "long", "register", "restrict", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary",
+    "bool", "true", "false", "int64_t", "uint64_t", "size_t",
+    "printf", "malloc", "free", "memcpy", "memcmp", "memset", "strcmp",
+    "strncmp", "strlen", "fopen", "fclose", "exit", "abort", "system",
+    "getenv", "popen", "pclose", "atoi", "abs", "div", "open", "close",
+    "read", "write", "stat", "unlink", "mkdir", "rename",
+})
+
+
 def _c_name(name: str) -> str:
-    return "kerb_main" if name == "main" else name
+    if name == "main":
+        return "kerb_main"
+    if (
+        name in _C_COLLISION_NAMES
+        or name.startswith("kerb_")
+        or name.startswith("Kerb")
+        or name.startswith("g_kerb_")
+    ):
+        return f"kerb_u_{name}"
+    return name
 
 
 class BinaryVerifier:
@@ -294,6 +329,7 @@ class BinaryVerifier:
         self.slice_table_addr: int | None = None
         self.slice_next_slot = 1
         self.slice_regions: dict[int, tuple[str, object]] = {}
+        self._in_hook = False
         self.loop_infos: dict[int, LoopInfo] = {}
         self.current_base_env: dict[str, BinSym] = {}
         self.functions: dict[str, FunctionDecl] = {f.name: f for f in program.functions}
@@ -367,6 +403,8 @@ class BinaryVerifier:
         return None
 
     def _on_slice_mem_before(self, state, is_write: bool):
+        if self._in_hook:
+            return
         if self.project is not None and not self.project.loader.main_object.contains_addr(state.addr):
             return
         addr = state.inspect.attrs.mem_write_address if is_write else state.inspect.attrs.mem_read_address
@@ -379,7 +417,20 @@ class BinaryVerifier:
         addr_bv = claripy.BVV(addr, 64) if isinstance(addr, int) else addr
         byte_off = (addr_bv - base).sign_extend(64)
         max_bytes = length_bv.zero_extend(64) * elem_sz
-        if state.solver.satisfiable(extra_constraints=[claripy.Or(byte_off.SLT(0), byte_off.SGE(max_bytes))]):
+        raw_sz = state.inspect.attrs.mem_write_length if is_write else state.inspect.attrs.mem_read_length
+        if raw_sz is None:
+            sz_bv = claripy.BVV(elem_sz, 128)
+        elif isinstance(raw_sz, int):
+            sz_bv = claripy.BVV(raw_sz, 128)
+        elif raw_sz.size() == 128:
+            sz_bv = raw_sz
+        elif raw_sz.size() < 128:
+            sz_bv = raw_sz.zero_extend(128 - raw_sz.size())
+        else:
+            sz_bv = raw_sz[127:0]
+        if state.solver.satisfiable(
+            extra_constraints=[claripy.Or(byte_off.SLT(0), byte_off.SGE(max_bytes), sz_bv.SLE(0), (byte_off + sz_bv).SGT(max_bytes))]
+        ):
             self.fail(self.current_function, f"slice access out of bounds in binary ({elem_name})")
         if not is_concrete:
             dummy_off = 0x7FFFF000
@@ -391,6 +442,8 @@ class BinaryVerifier:
                 state.inspect.attrs.mem_read_address = claripy.BVV(base + dummy_off, 64)
 
     def _on_slice_mem_read_after(self, state):
+        if self._in_hook:
+            return
         addr = state.inspect.attrs.mem_read_address
         found = self._slice_slot_info(state, addr)
         if found is None:
@@ -848,6 +901,17 @@ class BinaryVerifier:
             stack_off[0] += 8
             return val
 
+        def next_pair_gp():
+            if gp_idx[0] + 2 <= len(GP_REGS):
+                a = getattr(state.regs, GP_REGS[gp_idx[0]])
+                b = getattr(state.regs, GP_REGS[gp_idx[0] + 1])
+                gp_idx[0] += 2
+                return a, b
+            a = self.load64(state, stack_rsp + stack_off[0])
+            b = self.load64(state, stack_rsp + stack_off[0] + 8)
+            stack_off[0] += 16
+            return a, b
+
         def next_sse(bits: int = 32):
             if sse_idx[0] < len(SSE_REGS):
                 val = claripy.Extract(bits - 1, 0, getattr(state.regs, SSE_REGS[sse_idx[0]]))
@@ -868,11 +932,18 @@ class BinaryVerifier:
                 sym = self.read_value(state, t, stack_rsp + stack_off[0])
                 stack_off[0] += _align_up(_size_align(t, self.structs)[0], 8)
             elif isinstance(t, StructType):
-                ebs = [
-                    next_gp() if cls == "INTEGER" else next_sse(64)
-                    for cls in self._eightbyte_classes(t)
-                ]
-                sym = self._unpack_struct_eightbytes(t, ebs)
+                classes = self._eightbyte_classes(t)
+                need_gp = sum(1 for c in classes if c == "INTEGER")
+                need_sse = sum(1 for c in classes if c != "INTEGER")
+                if gp_idx[0] + need_gp <= len(GP_REGS) and sse_idx[0] + need_sse <= len(SSE_REGS):
+                    ebs = [
+                        next_gp() if cls == "INTEGER" else next_sse(64)
+                        for cls in classes
+                    ]
+                    sym = self._unpack_struct_eightbytes(t, ebs)
+                else:
+                    sym = self.read_value(state, t, stack_rsp + stack_off[0])
+                    stack_off[0] += _align_up(_size_align(t, self.structs)[0], 8)
             elif isinstance(t, ScalarType):
                 if t.name == "f32":
                     sym = BinFloat(next_sse(32))
@@ -881,13 +952,16 @@ class BinaryVerifier:
                 elif t.name == "int":
                     sym = BinInt(next_gp())
                 else:
-                    sym = BinStr(next_gp(), next_gp())
+                    d0, l0 = next_pair_gp()
+                    sym = BinStr(d0, l0)
             elif isinstance(t, WeightsType):
-                sym = BinWeights(next_gp(), next_gp())
+                w0, w1 = next_pair_gp()
+                sym = BinWeights(w0, w1)
             elif isinstance(t, SliceType):
-                sym = BinSlice(next_gp(), next_gp())
+                s0, s1 = next_pair_gp()
+                sym = BinSlice(s0, s1)
             elif isinstance(t, ToolResultType):
-                r0, r1 = next_gp(), next_gp()
+                r0, r1 = next_pair_gp()
                 sym = BinToolResult(
                     claripy.Extract(7, 0, r0),
                     BinInt(r1),
@@ -1121,6 +1195,30 @@ class BinaryVerifier:
             assume(regs[1].SGT(0))
             return self.fresh_bv(state, "cmd_status")
 
+        if kind == "kerb_exec_argv_status":
+            assume(regs[1].SGT(0))
+            return self.fresh_bv(state, "argv_status")
+
+        if kind in ("kerb_fs_unlink", "kerb_fs_mkdir", "kerb_fs_rmdir_tree"):
+            assume(regs[1].SGT(0))
+            return self.fresh_bv(state, "fs_status")
+
+        if kind in ("kerb_fs_copy", "kerb_fs_rename"):
+            assume(regs[1].SGT(0), regs[3].SGT(0))
+            return self.fresh_bv(state, "fs_status2")
+
+        if kind in ("kerb_fs_is_dir", "kerb_fs_is_symlink"):
+            assume(regs[1].SGT(0))
+            b = self.fresh_bv(state, "fs_bool")
+            assume(b.ULE(1))
+            return b
+
+        if kind in ("kerb_fs_mkdtemp", "kerb_fs_realpath", "kerb_fs_cwd"):
+            if kind != "kerb_fs_cwd":
+                assume(regs[1].SGT(0))
+            state.regs.rdx = self._fresh_nonneg(state, "fs_str_len")
+            return claripy.BVV(self.scratch_addr(state), 64)
+
         if kind == "kerb_getpid":
             pid = self.fresh_bv(state, "getpid")
             assume(pid.SGT(0))
@@ -1149,15 +1247,31 @@ class BinaryVerifier:
             new_id = self.alloc_slice_backing(state, elem_name, regs[1])
             state.regs.rdx = regs[1]
             elem_sz = {"int": 8, "f32": 4, "bool": 1, "str": 16}[elem_name]
+            dst_slot = state.solver.eval(new_id, cast_to=int)
+            copied = False
             if self.slice_table_addr is not None and not regs[0].symbolic and not regs[1].symbolic:
                 src_slot = state.solver.eval(regs[0], cast_to=int)
                 src_len = state.solver.eval(regs[1], cast_to=int)
                 if 0 < src_slot < MAX_SLICE_SLOTS and 0 < src_len <= 64:
-                    src_ptr = self.load64(state, self.slice_table_addr + src_slot * 8)
-                    dst_slot = state.solver.eval(new_id, cast_to=int)
+                    self._in_hook = True
+                    try:
+                        src_ptr = self.load64(state, self.slice_table_addr + src_slot * 8)
+                        dst_ptr = self.load64(state, self.slice_table_addr + dst_slot * 8)
+                        data = state.memory.load(src_ptr, src_len * elem_sz)
+                        state.memory.store(dst_ptr, data)
+                    finally:
+                        self._in_hook = False
+                    copied = True
+            if not copied and self.slice_table_addr is not None and 0 < dst_slot < MAX_SLICE_SLOTS:
+                is_empty_slice = not regs[1].symbolic and state.solver.eval(regs[1], cast_to=int) <= 0
+                if not is_empty_slice:
                     dst_ptr = self.load64(state, self.slice_table_addr + dst_slot * 8)
-                    data = state.memory.load(src_ptr, src_len * elem_sz)
-                    state.memory.store(dst_ptr, data)
+                    sym_bytes = 64 * elem_sz
+                    self._in_hook = True
+                    try:
+                        state.memory.store(dst_ptr, self.fresh_bv(state, f"slice_clone_{elem_name}", sym_bytes * 8))
+                    finally:
+                        self._in_hook = False
             return new_id
 
         if kind in ("kerb_slice_zeros_int", "kerb_slice_zeros_f32", "kerb_slice_zeros_bool", "kerb_slice_zeros_str"):
@@ -1169,9 +1283,13 @@ class BinaryVerifier:
                 n_val = state.solver.eval(regs[0], cast_to=int)
                 elem_sz = {"int": 8, "f32": 4, "bool": 1, "str": 16}[elem_name]
                 if 0 < n_val <= 64:
-                    dst_slot = state.solver.eval(new_id, cast_to=int)
-                    dst_ptr = self.load64(state, self.slice_table_addr + dst_slot * 8)
-                    state.memory.store(dst_ptr, claripy.BVV(0, n_val * elem_sz * 8))
+                    self._in_hook = True
+                    try:
+                        dst_slot = state.solver.eval(new_id, cast_to=int)
+                        dst_ptr = self.load64(state, self.slice_table_addr + dst_slot * 8)
+                        state.memory.store(dst_ptr, claripy.BVV(0, n_val * elem_sz * 8))
+                    finally:
+                        self._in_hook = False
             return new_id
 
         if kind == "kerb_slice_get_str":
@@ -1320,7 +1438,7 @@ class BinaryVerifier:
                 (x.rows, x.cols, zero64, zero64),
             )
             return self._write_memory_return(state, TENSOR_F32, result, hidden)
-        if kind in ("kerb_fs_read", "kerb_exec_cmd", "kerb_env_get", "kerb_exec_argv"):
+        if kind in ("kerb_fs_read", "kerb_fs_list_dir", "kerb_exec_cmd", "kerb_env_get", "kerb_exec_argv"):
             assume(regs[2].SGT(0))
             sym = BinToolResult(
                 self.fresh_bv(state, "tool_isok", 8),
@@ -1727,6 +1845,16 @@ class BinaryVerifier:
             else:
                 state.memory.store(alloc_stack(8), value, endness=LE)
 
+        def next_pair_gp(v0, v1):
+            if gp_index[0] + 2 <= len(GP_REGS):
+                setattr(state.regs, GP_REGS[gp_index[0]], v0)
+                setattr(state.regs, GP_REGS[gp_index[0] + 1], v1)
+                gp_index[0] += 2
+            else:
+                addr = alloc_stack(16)
+                state.memory.store(addr, v0, endness=LE)
+                state.memory.store(addr + 8, v1, endness=LE)
+
         def next_sse(value, bits: int = 32):
             if sse_index[0] < len(SSE_REGS):
                 setattr(state.regs, SSE_REGS[sse_index[0]], value.zero_extend(128 - bits))
@@ -1751,7 +1879,18 @@ class BinaryVerifier:
             if isinstance(param.type, TensorType):
                 env[param.name] = self.fresh_sym(state, param.type, f"{function.name}_{param.name}", dim_bvs)
         for param in function.params:
-            self.place_arg(state, param.type, env[param.name], next_gp, next_sse, alloc_down, alloc_stack)
+            self.place_arg(
+                state,
+                param.type,
+                env[param.name],
+                next_gp,
+                next_sse,
+                alloc_down,
+                alloc_stack,
+                next_pair_gp,
+                gp_index,
+                sse_index,
+            )
 
         for clause in function.contracts:
             if clause.kind == "requires":
@@ -1836,7 +1975,19 @@ class BinaryVerifier:
             record(param.name, env[param.name])
         return values
 
-    def place_arg(self, state, type_: Type, sym: BinSym, next_gp, next_sse, alloc_down, alloc_stack):
+    def place_arg(
+        self,
+        state,
+        type_: Type,
+        sym: BinSym,
+        next_gp,
+        next_sse,
+        alloc_down,
+        alloc_stack,
+        next_pair_gp,
+        gp_index,
+        sse_index,
+    ):
         if _is_memory_class(type_, self.structs):
             # SysV MEMORY-class arguments are passed by stack contents in
             # the stack argument area, not by pointer (only returns use
@@ -1846,11 +1997,17 @@ class BinaryVerifier:
             return
         if isinstance(type_, StructType):
             assert isinstance(sym, BinStruct)
-            for cls, bv in self._pack_struct_eightbytes(type_, sym):
-                if cls == "INTEGER":
-                    next_gp(bv)
-                else:
-                    next_sse(bv, 64)
+            ebs = self._pack_struct_eightbytes(type_, sym)
+            need_gp = sum(1 for cls, _ in ebs if cls == "INTEGER")
+            need_sse = sum(1 for cls, _ in ebs if cls != "INTEGER")
+            if gp_index[0] + need_gp <= len(GP_REGS) and sse_index[0] + need_sse <= len(SSE_REGS):
+                for cls, bv in ebs:
+                    if cls == "INTEGER":
+                        next_gp(bv)
+                    else:
+                        next_sse(bv, 64)
+            else:
+                self.write_value(state, type_, sym, alloc_stack(_size_align(type_, self.structs)[0]))
             return
         if isinstance(type_, ScalarType):
             if type_.name == "f32":
@@ -1860,16 +2017,13 @@ class BinaryVerifier:
             elif type_.name == "int":
                 next_gp(sym.value)
             else:
-                next_gp(sym.data)
-                next_gp(sym.length)
+                next_pair_gp(sym.data, sym.length)
             return
         if isinstance(type_, WeightsType):
-            next_gp(sym.id)
-            next_gp(sym.size)
+            next_pair_gp(sym.id, sym.size)
             return
         if isinstance(type_, SliceType):
-            next_gp(sym.id)
-            next_gp(sym.length)
+            next_pair_gp(sym.id, sym.length)
             return
         if isinstance(type_, ToolResultType):
             # The only register-class ToolResult in practice is
@@ -1877,8 +2031,7 @@ class BinaryVerifier:
             # in its low byte, eightbyte 1 carries the value.
             if not (isinstance(type_.inner, ScalarType) and type_.inner.name == "int"):
                 self.fail(self.current_function, f"unsupported register-class ToolResult argument {type_!r}")
-            next_gp(sym.is_ok.zero_extend(56))
-            next_gp(sym.value.value)
+            next_pair_gp(sym.is_ok.zero_extend(56), sym.value.value)
             return
         raise AssertionError(type_)
 

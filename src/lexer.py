@@ -132,12 +132,12 @@ def tokenize(source: str, filename: str = "<input>") -> list[Token]:
                     advance()
                     closed = True
                     break
-                if current == "\n":
+                if current in ("\n", "\r"):
                     break
                 if current == "\\":
                     escape_span = span()
                     advance()
-                    if i >= len(source) or source[i] == "\n":
+                    if i >= len(source) or source[i] in ("\n", "\r"):
                         break
                     esc = advance()
                     if esc not in ESCAPES:

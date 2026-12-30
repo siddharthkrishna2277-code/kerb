@@ -2,55 +2,55 @@
 
 import "lexer.krb"
 
-// AST node base offsets in c.ints / c.strs:
-// c.ints: nodes start at 262144 + n*6 (0:kind, 1:a, 2:b, 3:c, 4:d, 5:line)
-// c.ints: node types at 655360 + n
-// c.ints: list cells at 720896 + l*2 (0:val, 1:next)
-// c.strs: nodes start at 131072 + n*3 (0:s, 1:s2, 2:file)
+// AST node base offsets in c.ints / c.strs (131072-entry capacity):
+// c.ints: nodes start at 1572864 + n*6 (0:kind, 1:a, 2:b, 3:c, 4:d, 5:line)
+// c.ints: node types at 2359296 + n
+// c.ints: list cells at 2490368 + l*2 (0:val, 1:next)
+// c.strs: nodes start at 655360 + n*3 (0:s, 1:s2, 2:file)
 // c.strs: mod_paths at 331776 + i (len 256), vis_paths at 332032 + i (len 256)
 
 fn node_kind(c Compiler, n int) int {
-    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6) }
+    if n >= 0 && n < 131072 { return get_int(c, 1572864 + n * 6) }
     return 0
 }
 
 fn node_a(c Compiler, n int) int {
-    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 1) }
+    if n >= 0 && n < 131072 { return get_int(c, 1572864 + n * 6 + 1) }
     return -1
 }
 
 fn node_b(c Compiler, n int) int {
-    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 2) }
+    if n >= 0 && n < 131072 { return get_int(c, 1572864 + n * 6 + 2) }
     return -1
 }
 
 fn node_c(c Compiler, n int) int {
-    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 3) }
+    if n >= 0 && n < 131072 { return get_int(c, 1572864 + n * 6 + 3) }
     return -1
 }
 
 fn node_d(c Compiler, n int) int {
-    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 4) }
+    if n >= 0 && n < 131072 { return get_int(c, 1572864 + n * 6 + 4) }
     return -1
 }
 
 fn node_line(c Compiler, n int) int {
-    if n >= 0 && n < 65536 { return get_int(c, 262144 + n * 6 + 5) }
+    if n >= 0 && n < 131072 { return get_int(c, 1572864 + n * 6 + 5) }
     return 0
 }
 
 fn node_s(c Compiler, n int) str {
-    if n >= 0 && n < 65536 { return get_str(c, 131072 + n * 3) }
+    if n >= 0 && n < 131072 { return get_str(c, 655360 + n * 3) }
     return ""
 }
 
 fn node_s2(c Compiler, n int) str {
-    if n >= 0 && n < 65536 { return get_str(c, 131072 + n * 3 + 1) }
+    if n >= 0 && n < 131072 { return get_str(c, 655360 + n * 3 + 1) }
     return ""
 }
 
 fn node_file(c Compiler, n int) str {
-    if n >= 0 && n < 65536 { return get_str(c, 131072 + n * 3 + 2) }
+    if n >= 0 && n < 131072 { return get_str(c, 655360 + n * 3 + 2) }
     return ""
 }
 
@@ -67,18 +67,18 @@ fn last_node(c Compiler) int {
 fn new_node(c Compiler, kind int, a int, b int, cc int, d int, s str, s2 str, file str, line int) int {
     if c.meta.len <= 2 { return -1 }
     let n = c.meta[2]
-    if n < 0 || n >= 65536 {
+    if n < 0 || n >= 131072 {
         set_err(c, 1, file, line, 1, "", "", "AST node arena capacity exceeded")
         return -1
     }
-    let base = 262144 + n * 6
+    let base = 1572864 + n * 6
     set_int(c, base, kind)
     set_int(c, base + 1, a)
     set_int(c, base + 2, b)
     set_int(c, base + 3, cc)
     set_int(c, base + 4, d)
     set_int(c, base + 5, line)
-    let sb = 131072 + n * 3
+    let sb = 655360 + n * 3
     set_str(c, sb, s)
     set_str(c, sb + 1, s2)
     set_str(c, sb + 2, file)
@@ -88,24 +88,24 @@ fn new_node(c Compiler, kind int, a int, b int, cc int, d int, s str, s2 str, fi
 }
 
 fn ls_val(c Compiler, cell int) int {
-    if cell >= 0 && cell < 65536 { return get_int(c, 720896 + cell * 2) }
+    if cell >= 0 && cell < 131072 { return get_int(c, 2490368 + cell * 2) }
     return -1
 }
 
 fn ls_next(c Compiler, cell int) int {
-    if cell >= 0 && cell < 65536 { return get_int(c, 720896 + cell * 2 + 1) }
+    if cell >= 0 && cell < 131072 { return get_int(c, 2490368 + cell * 2 + 1) }
     return -1
 }
 
 fn list_cons(c Compiler, val int, next_cell int) int {
     if c.meta.len <= 3 { return -1 }
     let l = c.meta[3]
-    if l < 0 || l >= 65536 {
+    if l < 0 || l >= 131072 {
         set_err(c, 1, "", 1, 1, "", "", "list cell arena capacity exceeded")
         return -1
     }
-    set_int(c, 720896 + l * 2, val)
-    set_int(c, 720896 + l * 2 + 1, next_cell)
+    set_int(c, 2490368 + l * 2, val)
+    set_int(c, 2490368 + l * 2 + 1, next_cell)
     c.meta[3] = l + 1
     return l
 }
@@ -113,8 +113,8 @@ fn list_cons(c Compiler, val int, next_cell int) int {
 fn list_append_tail(c Compiler, tail int, val int) int {
     let cell = list_cons(c, val, -1)
     if cell < 0 { return tail }
-    if tail >= 0 && tail < 65536 {
-        set_int(c, 720896 + tail * 2 + 1, cell)
+    if tail >= 0 && tail < 131072 {
+        set_int(c, 2490368 + tail * 2 + 1, cell)
     }
     return cell
 }
@@ -129,8 +129,8 @@ fn list_append(c Compiler, head_tail Slice<int>, val int) int
         ht[0] = cell
         ht[1] = cell
     } else {
-        if ht[1] >= 0 && ht[1] < 65536 {
-            set_int(c, 720896 + ht[1] * 2 + 1, cell)
+        if ht[1] >= 0 && ht[1] < 131072 {
+            set_int(c, 2490368 + ht[1] * 2 + 1, cell)
         }
         ht[1] = cell
     }
@@ -146,8 +146,8 @@ fn add_top_fn(c Compiler, fn_node int) int {
         c.meta[10] = cell
     } else {
         let tail = c.meta[10]
-        if tail >= 0 && tail < 65536 {
-            set_int(c, 720896 + tail * 2 + 1, cell)
+        if tail >= 0 && tail < 131072 {
+            set_int(c, 2490368 + tail * 2 + 1, cell)
         }
         c.meta[10] = cell
     }
@@ -163,8 +163,8 @@ fn add_top_struct(c Compiler, st_node int) int {
         c.meta[12] = cell
     } else {
         let tail = c.meta[12]
-        if tail >= 0 && tail < 65536 {
-            set_int(c, 720896 + tail * 2 + 1, cell)
+        if tail >= 0 && tail < 131072 {
+            set_int(c, 2490368 + tail * 2 + 1, cell)
         }
         c.meta[12] = cell
     }
@@ -214,11 +214,16 @@ fn parse_dim(c Compiler, p int, limit int) int
     return limit
 }
 
-fn parse_type_sub(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_type_sub(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 64
     ensures  result >= p && result <= limit
+    decreases (64 - depth) * 2 + 1
 {
-    return parse_type_node(c, p, limit)
+    if depth >= 64 {
+        fail_tok(c, p, "type nesting depth exceeded")
+        return limit
+    }
+    return parse_type_node(c, p, limit, depth)
 }
 
 fn parse_tensor_type(c Compiler, p int, limit int) int
@@ -267,10 +272,15 @@ fn parse_tensor_type(c Compiler, p int, limit int) int
     return cur
 }
 
-fn parse_type_node(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_type_node(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 64
     ensures  result >= p && result <= limit
+    decreases (64 - depth) * 2
 {
+    if depth >= 64 {
+        fail_tok(c, p, "type nesting depth exceeded")
+        return limit
+    }
     if p >= limit {
         fail_tok(c, p, "type")
         return limit
@@ -293,7 +303,7 @@ fn parse_type_node(c Compiler, p int, limit int) int
     if k == 66 {
         let mut cur = expect_tok(c, p + 1, limit, 18, "'<'")
         if has_err(c) { return limit }
-        cur = parse_type_sub(c, cur, limit)
+        cur = parse_type_sub(c, cur, limit, depth + 1)
         let inner = last_node(c)
         if has_err(c) { return limit }
         cur = expect_tok(c, cur, limit, 19, "'>'")
@@ -303,7 +313,7 @@ fn parse_type_node(c Compiler, p int, limit int) int
     if k == 65 {
         let mut cur = expect_tok(c, p + 1, limit, 18, "'<'")
         if has_err(c) { return limit }
-        cur = parse_type_sub(c, cur, limit)
+        cur = parse_type_sub(c, cur, limit, depth + 1)
         let inner = last_node(c)
         if has_err(c) { return limit }
         cur = expect_tok(c, cur, limit, 19, "'>'")
@@ -319,17 +329,27 @@ fn parse_type_node(c Compiler, p int, limit int) int
 
 // Expressions (lowest to highest precedence)
 
-fn parse_expr_mode(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_expr_mode(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    return parse_or(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    return parse_or(c, p, limit, allow_struct, depth + 1)
 }
 
-fn parse_struct_lit(c Compiler, p int, limit int, name str, file str, line int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_struct_lit(c Compiler, p int, limit int, name str, file str, line int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
     let mut cur = expect_tok(c, p, limit, 12, "'{'")
     if has_err(c) { return limit }
     let mut hd = -1
@@ -351,7 +371,7 @@ fn parse_struct_lit(c Compiler, p int, limit int, name str, file str, line int) 
         let fline = tok_line(c, cur)
         cur = expect_tok(c, cur + 1, limit, 17, "':'")
         if has_err(c) { return limit }
-        let nx = parse_expr_mode(c, cur, limit, true)
+        let nx = parse_expr_mode(c, cur, limit, true, depth + 1)
         let val_nd = last_node(c)
         if has_err(c) || nx <= cur { return limit }
         cur = nx
@@ -376,10 +396,15 @@ fn parse_struct_lit(c Compiler, p int, limit int, name str, file str, line int) 
     return cur
 }
 
-fn parse_primary(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_primary(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
     if p >= limit {
         fail_tok(c, p, "expression")
         return limit
@@ -393,6 +418,43 @@ fn parse_primary(c Compiler, p int, limit int, allow_struct bool) int
         return p + 1
     }
     if k == 4 {
+        let mut dot = str_len(s)
+        let mut fi = 0
+        while fi < str_len(s) && dot == str_len(s)
+            invariant fi >= 0 && fi <= str_len(s) && dot >= 0 && dot <= str_len(s)
+            decreases str_len(s) - fi
+        {
+            if str_byte_at(s, fi) == 46 { dot = fi }
+            fi = fi + 1
+        }
+        let mut nz = 0
+        while nz < dot && str_byte_at(s, nz) == 48
+            invariant nz >= 0 && nz <= dot
+            decreases dot - nz
+        { nz = nz + 1 }
+        let sig_len = dot - nz
+        if sig_len > 39 {
+            fail_tok(c, p, safe_cat3("float literal ", s, " out of range for f32"))
+            return limit
+        }
+        if sig_len == 39 {
+            let fmax = "340282356779733661637539395458142568447"
+            let mut di = 0
+            let mut cmp = 0
+            while di < 39 && cmp == 0
+                invariant di >= 0 && di <= 39
+                decreases 39 - di
+            {
+                let db = str_byte_at(s, nz + di)
+                let mb = str_byte_at(fmax, di)
+                if db > mb { cmp = 1 } else if db < mb { cmp = -1 }
+                di = di + 1
+            }
+            if cmp >= 0 {
+                fail_tok(c, p, safe_cat3("float literal ", s, " out of range for f32"))
+                return limit
+            }
+        }
         new_node(c, 131, 0, 0, 0, 0, s, "", file, line)
         return p + 1
     }
@@ -414,13 +476,13 @@ fn parse_primary(c Compiler, p int, limit int, allow_struct bool) int
     }
     if k == 2 {
         if allow_struct && p + 1 < limit && tok_kind(c, p + 1) == 12 {
-            return parse_struct_lit(c, p + 1, limit, s, file, line)
+            return parse_struct_lit(c, p + 1, limit, s, file, line, depth + 1)
         }
         new_node(c, 134, 0, 0, 0, 0, s, "", file, line)
         return p + 1
     }
     if k == 10 {
-        let mut cur = parse_expr_mode(c, p + 1, limit, true)
+        let mut cur = parse_expr_mode(c, p + 1, limit, true, depth + 1)
         if has_err(c) { return limit }
         cur = expect_tok(c, cur, limit, 11, "')'")
         return cur
@@ -429,16 +491,21 @@ fn parse_primary(c Compiler, p int, limit int, allow_struct bool) int
     return limit
 }
 
-fn parse_call_args(c Compiler, p int, limit int, fn_name str, file str, line int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_call_args(c Compiler, p int, limit int, fn_name str, file str, line int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
     let mut cur = expect_tok(c, p, limit, 10, "'('")
     if has_err(c) { return limit }
     let mut hd = -1
     let mut tl = -1
     if cur < limit && tok_kind(c, cur) != 11 {
-        let nx = parse_expr_mode(c, cur, limit, true)
+        let nx = parse_expr_mode(c, cur, limit, true, depth + 1)
         if has_err(c) || nx <= cur { return limit }
         tl = list_append_tail(c, tl, last_node(c))
         if hd < 0 { hd = tl }
@@ -447,7 +514,7 @@ fn parse_call_args(c Compiler, p int, limit int, fn_name str, file str, line int
             invariant cur >= p && cur <= limit
             decreases limit - cur
         {
-            let nx2 = parse_expr_mode(c, cur + 1, limit, true)
+            let nx2 = parse_expr_mode(c, cur + 1, limit, true, depth + 1)
             if has_err(c) || nx2 <= cur + 1 { return limit }
             tl = list_append_tail(c, tl, last_node(c))
             if hd < 0 { hd = tl }
@@ -459,11 +526,16 @@ fn parse_call_args(c Compiler, p int, limit int, fn_name str, file str, line int
     return cur
 }
 
-fn parse_postfix(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_postfix(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    let mut cur = parse_primary(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    let mut cur = parse_primary(c, p, limit, allow_struct, depth + 1)
     let mut expr = last_node(c)
     while cur < limit && !has_err(c)
         invariant cur >= p && cur <= limit
@@ -479,7 +551,7 @@ fn parse_postfix(c Compiler, p int, limit int, allow_struct bool) int
             cur = cur + 2
         } else {
             if k == 14 {
-                let nx = parse_expr_mode(c, cur + 1, limit, true)
+                let nx = parse_expr_mode(c, cur + 1, limit, true, depth + 1)
                 let idx_nd = last_node(c)
                 if has_err(c) || nx <= cur + 1 { return limit }
                 cur = expect_tok(c, nx, limit, 15, "']'")
@@ -490,7 +562,7 @@ fn parse_postfix(c Compiler, p int, limit int, allow_struct bool) int
                         fail_tok(c, cur, "field name or '['")
                         return limit
                     }
-                    let nx = parse_call_args(c, cur, limit, node_s(c, expr), node_file(c, expr), node_line(c, expr))
+                    let nx = parse_call_args(c, cur, limit, node_s(c, expr), node_file(c, expr), node_line(c, expr), depth + 1)
                     if has_err(c) || nx <= cur { return limit }
                     expr = last_node(c)
                     cur = nx
@@ -505,42 +577,57 @@ fn parse_postfix(c Compiler, p int, limit int, allow_struct bool) int
     return cur
 }
 
-fn parse_unary_sub(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_unary_sub(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    return parse_unary(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    return parse_unary(c, p, limit, allow_struct, depth + 1)
 }
 
-fn parse_unary(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_unary(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
     if p < limit {
         let k = tok_kind(c, p)
         if k == 26 || k == 22 {
             let op = tok_str(c, p)
-            let nx = parse_unary_sub(c, p + 1, limit, allow_struct)
+            let nx = parse_unary_sub(c, p + 1, limit, allow_struct, depth + 1)
             let opd = last_node(c)
             new_node(c, 135, opd, 0, 0, 0, op, "", tok_file(c, p), tok_line(c, p))
             return nx
         }
     }
-    return parse_postfix(c, p, limit, allow_struct)
+    return parse_postfix(c, p, limit, allow_struct, depth + 1)
 }
 
-fn parse_mul(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_mul(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    let mut cur = parse_unary(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    let mut cur = parse_unary(c, p, limit, allow_struct, depth + 1)
     let mut left = last_node(c)
     while cur < limit && (tok_kind(c, cur) == 23 || tok_kind(c, cur) == 24 || tok_kind(c, cur) == 25) && !has_err(c)
         invariant cur >= p && cur <= limit
         decreases limit - cur
     {
         let op = tok_str(c, cur)
-        let nx = parse_unary(c, cur + 1, limit, allow_struct)
+        let nx = parse_unary(c, cur + 1, limit, allow_struct, depth + 1)
         if has_err(c) || nx <= cur + 1 { return limit }
         left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
         cur = nx
@@ -549,18 +636,23 @@ fn parse_mul(c Compiler, p int, limit int, allow_struct bool) int
     return cur
 }
 
-fn parse_add(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_add(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    let mut cur = parse_mul(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    let mut cur = parse_mul(c, p, limit, allow_struct, depth + 1)
     let mut left = last_node(c)
     while cur < limit && (tok_kind(c, cur) == 21 || tok_kind(c, cur) == 22) && !has_err(c)
         invariant cur >= p && cur <= limit
         decreases limit - cur
     {
         let op = tok_str(c, cur)
-        let nx = parse_mul(c, cur + 1, limit, allow_struct)
+        let nx = parse_mul(c, cur + 1, limit, allow_struct, depth + 1)
         if has_err(c) || nx <= cur + 1 { return limit }
         left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
         cur = nx
@@ -569,18 +661,23 @@ fn parse_add(c Compiler, p int, limit int, allow_struct bool) int
     return cur
 }
 
-fn parse_rel(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_rel(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    let mut cur = parse_add(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    let mut cur = parse_add(c, p, limit, allow_struct, depth + 1)
     let mut left = last_node(c)
     while cur < limit && (tok_kind(c, cur) == 18 || tok_kind(c, cur) == 19 || tok_kind(c, cur) == 32 || tok_kind(c, cur) == 33) && !has_err(c)
         invariant cur >= p && cur <= limit
         decreases limit - cur
     {
         let op = tok_str(c, cur)
-        let nx = parse_add(c, cur + 1, limit, allow_struct)
+        let nx = parse_add(c, cur + 1, limit, allow_struct, depth + 1)
         if has_err(c) || nx <= cur + 1 { return limit }
         left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
         cur = nx
@@ -589,18 +686,23 @@ fn parse_rel(c Compiler, p int, limit int, allow_struct bool) int
     return cur
 }
 
-fn parse_eq(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_eq(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    let mut cur = parse_rel(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    let mut cur = parse_rel(c, p, limit, allow_struct, depth + 1)
     let mut left = last_node(c)
     while cur < limit && (tok_kind(c, cur) == 30 || tok_kind(c, cur) == 31) && !has_err(c)
         invariant cur >= p && cur <= limit
         decreases limit - cur
     {
         let op = tok_str(c, cur)
-        let nx = parse_rel(c, cur + 1, limit, allow_struct)
+        let nx = parse_rel(c, cur + 1, limit, allow_struct, depth + 1)
         if has_err(c) || nx <= cur + 1 { return limit }
         left = new_node(c, 136, left, last_node(c), 0, 0, op, "", node_file(c, left), node_line(c, left))
         cur = nx
@@ -609,17 +711,22 @@ fn parse_eq(c Compiler, p int, limit int, allow_struct bool) int
     return cur
 }
 
-fn parse_and(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_and(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    let mut cur = parse_eq(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    let mut cur = parse_eq(c, p, limit, allow_struct, depth + 1)
     let mut left = last_node(c)
     while cur < limit && tok_kind(c, cur) == 34 && !has_err(c)
         invariant cur >= p && cur <= limit
         decreases limit - cur
     {
-        let nx = parse_eq(c, cur + 1, limit, allow_struct)
+        let nx = parse_eq(c, cur + 1, limit, allow_struct, depth + 1)
         if has_err(c) || nx <= cur + 1 { return limit }
         left = new_node(c, 136, left, last_node(c), 0, 0, "&&", "", node_file(c, left), node_line(c, left))
         cur = nx
@@ -628,17 +735,22 @@ fn parse_and(c Compiler, p int, limit int, allow_struct bool) int
     return cur
 }
 
-fn parse_or(c Compiler, p int, limit int, allow_struct bool) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_or(c Compiler, p int, limit int, allow_struct bool, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 512
     ensures  result >= p && result <= limit
+    decreases 512 - depth
 {
-    let mut cur = parse_and(c, p, limit, allow_struct)
+    if depth >= 500 {
+        fail_tok(c, p, "expression nesting depth exceeded")
+        return limit
+    }
+    let mut cur = parse_and(c, p, limit, allow_struct, depth + 1)
     let mut left = last_node(c)
     while cur < limit && tok_kind(c, cur) == 35 && !has_err(c)
         invariant cur >= p && cur <= limit
         decreases limit - cur
     {
-        let nx = parse_and(c, cur + 1, limit, allow_struct)
+        let nx = parse_and(c, cur + 1, limit, allow_struct, depth + 1)
         if has_err(c) || nx <= cur + 1 { return limit }
         left = new_node(c, 136, left, last_node(c), 0, 0, "||", "", node_file(c, left), node_line(c, left))
         cur = nx
@@ -649,10 +761,15 @@ fn parse_or(c Compiler, p int, limit int, allow_struct bool) int
 
 // Statements & Blocks
 
-fn parse_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_stmt(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 128
     ensures  result >= p && result <= limit
+    decreases 128 - depth
 {
+    if depth >= 120 {
+        fail_tok(c, p, "statement nesting depth exceeded")
+        return limit
+    }
     if p >= limit {
         fail_tok(c, p, "statement")
         return limit
@@ -675,36 +792,36 @@ fn parse_stmt(c Compiler, p int, limit int) int
         cur = cur + 1
         let mut ty_nd = -1
         if cur < limit && is_type_start(tok_kind(c, cur)) {
-            let nx_ty = parse_type_node(c, cur, limit)
+            let nx_ty = parse_type_node(c, cur, limit, 0)
             ty_nd = last_node(c)
             if has_err(c) || nx_ty <= cur { return limit }
             cur = nx_ty
         }
         cur = expect_tok(c, cur, limit, 20, "'='")
         if has_err(c) { return limit }
-        cur = parse_expr_mode(c, cur, limit, true)
+        cur = parse_expr_mode(c, cur, limit, true, 0)
         new_node(c, 120, ty_nd, last_node(c), is_mut, 0, vname, "", file, line)
         return cur
     }
     if k == 50 {
-        let cur = parse_expr_mode(c, p + 1, limit, true)
+        let cur = parse_expr_mode(c, p + 1, limit, true, 0)
         new_node(c, 124, last_node(c), 0, 0, 0, "", "", file, line)
         return cur
     }
     if k == 45 {
-        return parse_if_stmt(c, p, limit)
+        return parse_if_stmt(c, p, limit, depth + 1)
     }
     if k == 47 {
-        return parse_while_stmt(c, p, limit)
+        return parse_while_stmt(c, p, limit, depth + 1)
     }
     if k == 56 {
-        return parse_match_stmt(c, p, limit)
+        return parse_match_stmt(c, p, limit, depth + 1)
     }
-    let mut cur = parse_expr_mode(c, p, limit, true)
+    let mut cur = parse_expr_mode(c, p, limit, true, 0)
     let lhs = last_node(c)
     if has_err(c) { return limit }
     if cur < limit && tok_kind(c, cur) == 20 {
-        let nx = parse_expr_mode(c, cur + 1, limit, true)
+        let nx = parse_expr_mode(c, cur + 1, limit, true, 0)
         let rhs = last_node(c)
         if has_err(c) { return limit }
         let lk = node_kind(c, lhs)
@@ -741,10 +858,15 @@ fn parse_stmt(c Compiler, p int, limit int) int
     return cur
 }
 
-fn parse_block(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_block(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 128
     ensures  result >= p && result <= limit
+    decreases 128 - depth
 {
+    if depth >= 120 {
+        fail_tok(c, p, "block nesting depth exceeded")
+        return limit
+    }
     let mut cur = expect_tok(c, p, limit, 12, "'{'")
     if has_err(c) { return limit }
     let mut hd = -1
@@ -757,7 +879,7 @@ fn parse_block(c Compiler, p int, limit int) int
             fail_tok(c, cur, "statement or '}'")
             return limit
         }
-        let nx = parse_stmt(c, cur, limit)
+        let nx = parse_stmt(c, cur, limit, depth + 1)
         if has_err(c) { return limit }
         if nx <= cur {
             fail_tok(c, cur, "statement")
@@ -772,27 +894,37 @@ fn parse_block(c Compiler, p int, limit int) int
     return cur
 }
 
-fn parse_else_if(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_else_if(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 128
     ensures  result >= p && result <= limit
+    decreases 128 - depth
 {
-    return parse_if_stmt(c, p, limit)
+    if depth >= 120 {
+        fail_tok(c, p, "statement nesting depth exceeded")
+        return limit
+    }
+    return parse_if_stmt(c, p, limit, depth + 1)
 }
 
-fn parse_if_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_if_stmt(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 128
     ensures  result >= p && result <= limit
+    decreases 128 - depth
 {
+    if depth >= 120 {
+        fail_tok(c, p, "statement nesting depth exceeded")
+        return limit
+    }
     if p >= limit {
         fail_tok(c, p, "'if'")
         return limit
     }
     let file = tok_file(c, p)
     let line = tok_line(c, p)
-    let mut cur = parse_expr_mode(c, p + 1, limit, false)
+    let mut cur = parse_expr_mode(c, p + 1, limit, false, 0)
     let cond = last_node(c)
     if has_err(c) { return limit }
-    cur = parse_block(c, cur, limit)
+    cur = parse_block(c, cur, limit, depth + 1)
     let then_blk = last_node(c)
     if has_err(c) { return limit }
     let mut else_blk = -1
@@ -800,10 +932,10 @@ fn parse_if_stmt(c Compiler, p int, limit int) int
     if cur < limit && tok_kind(c, cur) == 46 {
         cur = cur + 1
         if cur < limit && tok_kind(c, cur) == 45 {
-            cur = parse_else_if(c, cur, limit)
+            cur = parse_else_if(c, cur, limit, depth + 1)
             else_if = last_node(c)
         } else {
-            cur = parse_block(c, cur, limit)
+            cur = parse_block(c, cur, limit, depth + 1)
             else_blk = last_node(c)
         }
     }
@@ -811,17 +943,22 @@ fn parse_if_stmt(c Compiler, p int, limit int) int
     return cur
 }
 
-fn parse_while_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_while_stmt(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 128
     ensures  result >= p && result <= limit
+    decreases 128 - depth
 {
+    if depth >= 120 {
+        fail_tok(c, p, "statement nesting depth exceeded")
+        return limit
+    }
     if p >= limit {
         fail_tok(c, p, "'while'")
         return limit
     }
     let file = tok_file(c, p)
     let line = tok_line(c, p)
-    let mut cur = parse_expr_mode(c, p + 1, limit, false)
+    let mut cur = parse_expr_mode(c, p + 1, limit, false, 0)
     let cond = last_node(c)
     if has_err(c) { return limit }
     if cur >= limit || tok_kind(c, cur) != 48 {
@@ -834,7 +971,7 @@ fn parse_while_stmt(c Compiler, p int, limit int) int
         invariant cur >= p && cur <= limit
         decreases limit - cur
     {
-        let nx = parse_expr_mode(c, cur + 1, limit, false)
+        let nx = parse_expr_mode(c, cur + 1, limit, false, 0)
         if has_err(c) || nx <= cur + 1 { return limit }
         itl = list_append_tail(c, itl, last_node(c))
         if ihd < 0 { ihd = itl }
@@ -842,26 +979,31 @@ fn parse_while_stmt(c Compiler, p int, limit int) int
     }
     cur = expect_tok(c, cur, limit, 49, "'decreases' clause in 'while' loop")
     if has_err(c) { return limit }
-    cur = parse_expr_mode(c, cur, limit, false)
+    cur = parse_expr_mode(c, cur, limit, false, 0)
     let dec = last_node(c)
     if has_err(c) { return limit }
-    cur = parse_block(c, cur, limit)
+    cur = parse_block(c, cur, limit, depth + 1)
     let body = last_node(c)
     new_node(c, 127, cond, ihd, dec, body, "", "", file, line)
     return cur
 }
 
-fn parse_match_stmt(c Compiler, p int, limit int) int
-    requires p >= 0 && p <= limit && limit <= 131072
+fn parse_match_stmt(c Compiler, p int, limit int, depth int) int
+    requires p >= 0 && p <= limit && limit <= 131072 && depth >= 0 && depth <= 128
     ensures  result >= p && result <= limit
+    decreases 128 - depth
 {
+    if depth >= 120 {
+        fail_tok(c, p, "statement nesting depth exceeded")
+        return limit
+    }
     if p >= limit {
         fail_tok(c, p, "'match'")
         return limit
     }
     let file = tok_file(c, p)
     let line = tok_line(c, p)
-    let mut cur = parse_expr_mode(c, p + 1, limit, false)
+    let mut cur = parse_expr_mode(c, p + 1, limit, false, 0)
     let expr = last_node(c)
     if has_err(c) { return limit }
     cur = expect_tok(c, cur, limit, 12, "'{'")
@@ -875,7 +1017,7 @@ fn parse_match_stmt(c Compiler, p int, limit int) int
     cur = expect_tok(c, cur + 1, limit, 11, "')'")
     cur = expect_tok(c, cur, limit, 36, "'=>'")
     if has_err(c) { return limit }
-    cur = parse_block(c, cur, limit)
+    cur = parse_block(c, cur, limit, depth + 1)
     let ok_body = last_node(c)
     cur = expect_tok(c, cur, limit, 58, "'err'")
     cur = expect_tok(c, cur, limit, 10, "'('")
@@ -887,7 +1029,7 @@ fn parse_match_stmt(c Compiler, p int, limit int) int
     cur = expect_tok(c, cur + 1, limit, 11, "')'")
     cur = expect_tok(c, cur, limit, 36, "'=>'")
     if has_err(c) { return limit }
-    cur = parse_block(c, cur, limit)
+    cur = parse_block(c, cur, limit, depth + 1)
     let err_body = last_node(c)
     cur = expect_tok(c, cur, limit, 13, "'}'")
     new_node(c, 128, expr, ok_body, err_body, 0, ok_param, err_param, file, line)
@@ -925,7 +1067,7 @@ fn parse_struct_decl(c Compiler, p int, limit int) int
         }
         let fname = tok_str(c, cur)
         let fline = tok_line(c, cur)
-        let nx = parse_type_node(c, cur + 1, limit)
+        let nx = parse_type_node(c, cur + 1, limit, 0)
         if has_err(c) || nx <= cur + 1 { return limit }
         let fnode = new_node(c, 111, last_node(c), 0, 0, 0, fname, "", file, fline)
         tl = list_append_tail(c, tl, fnode)
@@ -974,7 +1116,7 @@ fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool, is_spec bool) int
         }
         let pname = tok_str(c, cur)
         let pline = tok_line(c, cur)
-        let nx = parse_type_node(c, cur + 1, limit)
+        let nx = parse_type_node(c, cur + 1, limit, 0)
         if has_err(c) || nx <= cur + 1 { return limit }
         let pnd = new_node(c, 113, last_node(c), 0, 0, 0, pname, "", file, pline)
         ptl = list_append_tail(c, ptl, pnd)
@@ -986,7 +1128,7 @@ fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool, is_spec bool) int
     }
     cur = expect_tok(c, cur, limit, 11, "')'")
     if has_err(c) { return limit }
-    cur = parse_type_node(c, cur, limit)
+    cur = parse_type_node(c, cur, limit, 0)
     let ret_ty = last_node(c)
     if has_err(c) { return limit }
     let mut chd = -1
@@ -998,7 +1140,7 @@ fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool, is_spec bool) int
         {
             let ckind = tok_str(c, cur)
             let cline = tok_line(c, cur)
-            let nx = parse_expr_mode(c, cur + 1, limit, false)
+            let nx = parse_expr_mode(c, cur + 1, limit, false, 0)
             if has_err(c) || nx <= cur + 1 { return limit }
             let cnd = new_node(c, 114, last_node(c), 0, 0, 0, ckind, "", file, cline)
             ctl = list_append_tail(c, ctl, cnd)
@@ -1006,7 +1148,7 @@ fn parse_fn_decl(c Compiler, p int, limit int, is_entry bool, is_spec bool) int
             cur = nx
         }
     }
-    cur = parse_block(c, cur, limit)
+    cur = parse_block(c, cur, limit, 0)
     let body = last_node(c)
     let mut s2_tag = ""
     if is_spec { s2_tag = "spec" }
@@ -1385,32 +1527,72 @@ fn pkg_fs_exists(path str) bool {
     match r { ok(s) => { return true } err(e) => { return false } }
 }
 
-fn pkg_exec_status(cmd str) int {
-    if str_len(cmd) > 0 { return exec_cmd_status(cmd) }
-    return -1
+fn pkg_str_starts_with(s str, p str) bool {
+    let sn = str_len(s)
+    let pn = str_len(p)
+    if pn == 0 { return true }
+    if sn < pn { return false }
+    return str_slice(s, 0, pn) == p
 }
 
-fn pkg_exec_out(cmd str) str {
-    if str_len(cmd) > 0 {
-        let r = exec_cmd(cmd)
-        match r { ok(s) => { return s } err(e) => { return "" } }
+fn pkg_str_less(a str, b str) bool {
+    let la = str_len(a)
+    let lb = str_len(b)
+    let mut ml = la
+    if lb < ml { ml = lb }
+    let mut i = 0
+    while i < ml
+        invariant i >= 0 && i <= ml
+        decreases ml - i
+    {
+        let ba = str_byte_at(a, i)
+        let bb = str_byte_at(b, i)
+        if ba < bb { return true }
+        if ba > bb { return false }
+        i = i + 1
     }
-    return ""
+    return la < lb
+}
+
+fn pkg_path_within(root str, target str) bool {
+    let rn = str_len(root)
+    let tn = str_len(target)
+    if rn == 0 || tn < rn { return false }
+    if root == "/" { return tn >= 1 && str_byte_at(target, 0) == 47 }
+    if target == root { return true }
+    if tn > rn && str_slice(target, 0, rn) == root && str_byte_at(target, rn) == 47 {
+        return true
+    }
+    return false
 }
 
 fn pkg_is_dir(path str) bool {
-    if str_len(path) == 0 || pkg_has_bad_chars(path, false) { return false }
-    let cmd = safe_cat3("test -d '", path, "'")
-    return pkg_exec_status(cmd) == 0
+    if str_len(path) == 0 { return false }
+    return fs_is_dir(path)
 }
 
 fn pkg_abs_path(p str) str {
-    if str_len(p) > 0 && str_byte_at(p, 0) == 47 { return path_normalize(p) }
-    let pr = exec_cmd("pwd")
-    let mut cwd = "."
-    match pr { ok(s) => { cwd = pkg_trim_nl(s) } err(e) => {} }
-    if str_len(p) == 0 || p == "." { return cwd }
-    return path_normalize(safe_cat3(cwd, "/", p))
+    if str_len(p) > 0 && str_byte_at(p, 0) == 47 {
+        let rp = fs_realpath(p)
+        if str_len(rp) > 0 { return rp }
+        return path_normalize(p)
+    }
+    let cwd = fs_cwd()
+    let mut base = "."
+    if str_len(cwd) > 0 { base = cwd }
+    if str_len(p) == 0 || p == "." {
+        if str_len(base) > 0 {
+            let rp0 = fs_realpath(base)
+            if str_len(rp0) > 0 { return rp0 }
+        }
+        return base
+    }
+    let joined = safe_cat3(base, "/", p)
+    if str_len(joined) > 0 {
+        let rp = fs_realpath(joined)
+        if str_len(rp) > 0 { return rp }
+    }
+    return path_normalize(joined)
 }
 
 fn pkg_find_root(start_path str) str {
@@ -1431,31 +1613,6 @@ fn pkg_find_root(start_path str) str {
     return ""
 }
 
-fn pkg_tree_sha256(pkg_dir str) str {
-    if str_len(pkg_dir) == 0 || pkg_has_bad_chars(pkg_dir, false) { return "" }
-    let cmd = safe_cat3("(cd '", pkg_dir, "' && find . \\( -name .git -o -name .kerb \\) -prune -o -type f \\( -name 'kerb.toml' -o -name '*.krb' \\) -print | sed 's|^\\./||' | LC_ALL=C sort | while IFS= read -r f; do sha256sum -- \"$f\"; done) | sha256sum | cut -d' ' -f1")
-    let h = pkg_trim_nl(pkg_exec_out(cmd))
-    if str_len(h) == 64 { return h }
-    return ""
-}
-
-fn pkg_dir_for_source(root str, name str, src str) str {
-    let sn = str_len(src)
-    if sn > 5 && str_slice(src, 0, 5) == "path:" {
-        let raw = str_slice(src, 5, sn)
-        if str_len(raw) > 0 && str_byte_at(raw, 0) == 47 { return path_normalize(raw) }
-        return path_normalize(safe_cat3(root, "/", raw))
-    }
-    if sn > 4 && str_slice(src, 0, 4) == "git+" {
-        let hi = pkg_find_last_byte(src, 35)
-        if hi >= 0 && hi < sn - 1 {
-            let rev = str_slice(src, hi + 1, sn)
-            return path_normalize(safe_cat4(root, "/.kerb/pkg/", name, safe_cat("@", rev)))
-        }
-    }
-    return ""
-}
-
 fn pkg_next_line_end(txt str, n int, pos int) int
     requires n == str_len(txt) && pos >= 0 && pos <= n
     ensures result >= pos && result <= n
@@ -1470,45 +1627,394 @@ fn pkg_next_line_end(txt str, n int, pos int) int
     return j
 }
 
-fn pkg_lookup_lock(lock_txt str, want_name str) Slice<str>
-    ensures result.len >= 7
+fn pkg_collect_pkg_files(pkg_dir str, include_manifest bool) Slice<str>
+    ensures result.len >= 1026
 {
+    let mut out = slice_zeros_str(1026)
+    if str_len(pkg_dir) == 0 || !fs_is_dir(pkg_dir) {
+        out[1025] = safe_cat("[PKG ERROR] package directory not found: ", pkg_dir)
+        return out
+    }
+    if fs_is_symlink(pkg_dir) {
+        out[1025] = safe_cat("[PKG ERROR] symlink not permitted inside package tree: ", pkg_dir)
+        return out
+    }
+    let root_real = fs_realpath(pkg_dir)
+    if str_len(root_real) == 0 {
+        out[1025] = safe_cat("[PKG ERROR] cannot resolve package directory: ", pkg_dir)
+        return out
+    }
+    let mut dirs = slice_zeros_str(512)
+    dirs[0] = ""
+    let mut head = 0
+    let mut tail = 1
+    let mut fcnt = 0
+    while head < tail && head < 512
+        invariant head >= 0 && head <= 512 && tail >= 0 && tail <= 512 && fcnt >= 0 && fcnt <= 1024 && out.len >= 1026 && dirs.len >= 512
+        decreases 512 - head
+    {
+        let rel_dir = dirs[head]
+        head = head + 1
+        let mut full_dir = pkg_dir
+        if str_len(rel_dir) > 0 { full_dir = safe_cat3(pkg_dir, "/", rel_dir) }
+        if str_len(full_dir) == 0 {
+            out[1025] = "[PKG ERROR] invalid empty directory path"
+            return out
+        }
+        let lr = fs_list_dir(full_dir)
+        let mut listing = ""
+        match lr {
+            ok(s) => { listing = s }
+            err(e) => {
+                out[1025] = safe_cat("[PKG ERROR] cannot list package directory: ", full_dir)
+                return out
+            }
+        }
+        let ln = str_len(listing)
+        let mut p = 0
+        while p < ln
+            invariant p >= 0 && p <= ln && tail >= 0 && tail <= 512 && fcnt >= 0 && fcnt <= 1024 && out.len >= 1026 && dirs.len >= 512
+            decreases ln - p
+        {
+            let nl = pkg_next_line_end(listing, ln, p)
+            let nm = pkg_trim_nl(str_slice(listing, p, nl))
+            if str_len(nm) > 0 && nm != ".git" && nm != ".kerb" {
+                let mut child_rel = nm
+                if str_len(rel_dir) > 0 { child_rel = safe_cat3(rel_dir, "/", nm) }
+                let child_full = safe_cat3(full_dir, "/", nm)
+                if str_len(child_full) > 0 {
+                    if fs_is_symlink(child_full) {
+                        out[1025] = safe_cat("[PKG ERROR] symlink not permitted inside package tree: ", child_full)
+                        return out
+                    }
+                    if fs_is_dir(child_full) {
+                        if tail >= 512 {
+                            out[1025] = "[PKG ERROR] package directory tree exceeds 512 subdirectories"
+                            return out
+                        }
+                        dirs[tail] = child_rel
+                        tail = tail + 1
+                    } else {
+                        let rp = fs_realpath(child_full)
+                        if str_len(rp) == 0 || !pkg_path_within(root_real, rp) {
+                            out[1025] = safe_cat("[PKG ERROR] package file escapes package directory: ", child_full)
+                            return out
+                        }
+                        if (nm == "kerb.toml" && include_manifest) || pkg_ends_with_krb(nm) {
+                            if fcnt >= 1024 {
+                                out[1025] = "[PKG ERROR] package file count exceeds 1024 limit"
+                                return out
+                            }
+                            out[fcnt] = child_rel
+                            fcnt = fcnt + 1
+                        }
+                    }
+                }
+            }
+            if nl < ln { p = nl + 1 } else { p = ln }
+        }
+    }
+    if head < tail {
+        out[1025] = "[PKG ERROR] package directory tree exceeds 512 subdirectories"
+        return out
+    }
+    let mut a = 0
+    while a < fcnt
+        invariant a >= 0 && a <= fcnt && fcnt <= 1024 && out.len >= 1026
+        decreases fcnt - a
+    {
+        let mut b = a + 1
+        while b < fcnt
+            invariant b >= a + 1 && b <= fcnt && fcnt <= 1024 && out.len >= 1026
+            decreases fcnt - b
+        {
+            if pkg_str_less(out[b], out[a]) {
+                let tmp = out[a]
+                out[a] = out[b]
+                out[b] = tmp
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    out[1024] = int_to_str(fcnt)
+    out[1025] = ""
+    return out
+}
+
+fn pkg_parse_int_str(s str) int
+    ensures result >= 0 && result <= 1000000
+{
+    let n = str_len(s)
+    if n <= 0 || n > 6 { return 0 }
+    let mut v = 0
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && v >= 0 && v <= 1000000
+        decreases n - i
+    {
+        let d = str_byte_at(s, i) - 48
+        if d < 0 || d > 9 { return 0 }
+        if v < 100000 || (v == 100000 && d == 0) { v = v * 10 + d }
+        i = i + 1
+    }
+    return v
+}
+
+fn pkg_sha256_file(path str) str {
+    if str_len(path) == 0 { return "" }
+    let mut args = slice_zeros_str(1)
+    args[0] = path
+    let sr = exec_argv("sha256sum", args)
+    match sr {
+        ok(out) => {
+            if str_len(out) >= 64 {
+                return pkg_lower_hex(str_slice(out, 0, 64))
+            }
+            return ""
+        }
+        err(e) => { return "" }
+    }
+}
+
+fn pkg_tree_sha256(pkg_dir str) str {
+    let files = pkg_collect_pkg_files(pkg_dir, true)
+    if str_len(files[1025]) > 0 { return "" }
+    let cnt = pkg_parse_int_str(files[1024])
+    if cnt < 0 || cnt > 1024 { return "" }
+    let td = fs_mkdtemp("kerb_ts_")
+    if str_len(td) == 0 { return "" }
+    let mf = safe_cat(td, "/manifest.txt")
+    if str_len(mf) == 0 {
+        fs_rmdir_tree(td)
+        return ""
+    }
+    let mut buf = ""
+    let mut i = 0
+    while i < cnt && i < 1024
+        invariant i >= 0 && i <= cnt && files.len >= 1026
+        decreases cnt - i
+    {
+        let rel = files[i]
+        let full = safe_cat3(pkg_dir, "/", rel)
+        let fh = pkg_sha256_file(full)
+        if str_len(fh) != 64 {
+            fs_rmdir_tree(td)
+            return ""
+        }
+        buf = safe_cat4(buf, fh, "  ", safe_cat(rel, "\n"))
+        i = i + 1
+    }
+    let wr = fs_write(mf, buf)
+    let mut ok_w = false
+    match wr {
+        ok(b) => { ok_w = b }
+        err(e) => { ok_w = false }
+    }
+    let mut res = ""
+    if ok_w {
+        res = pkg_sha256_file(mf)
+    }
+    fs_rmdir_tree(td)
+    if str_len(res) == 64 { return res }
+    return ""
+}
+
+fn pkg_dir_for_source(root str, name str, src str) str {
+    if !pkg_valid_name(name) || str_len(root) == 0 { return "" }
+    let root_real = fs_realpath(root)
+    if str_len(root_real) == 0 { return "" }
+    let sn = str_len(src)
+    if sn > 5 && str_slice(src, 0, 5) == "path:" {
+        let raw = str_slice(src, 5, sn)
+        if str_len(raw) == 0 || str_byte_at(raw, 0) == 47 || pkg_has_bad_chars(raw, false) { return "" }
+        let joined = safe_cat3(root_real, "/", raw)
+        if str_len(joined) == 0 { return "" }
+        let rp = fs_realpath(joined)
+        if str_len(rp) == 0 || !pkg_path_within(root_real, rp) { return "" }
+        return rp
+    }
+    if sn > 4 && str_slice(src, 0, 4) == "git+" {
+        let hi = pkg_find_last_byte(src, 35)
+        if hi >= 0 && hi < sn - 1 {
+            let rev = str_slice(src, hi + 1, sn)
+            if !pkg_valid_hex40(rev) { return "" }
+            let lrev = pkg_lower_hex(rev)
+            let pcache = safe_cat(root_real, "/.kerb/pkg")
+            if str_len(pcache) == 0 { return "" }
+            let cache_real = fs_realpath(pcache)
+            let pdir = safe_cat4(cache_real, "/", name, safe_cat("@", lrev))
+            if str_len(cache_real) == 0 || str_len(pdir) == 0 { return "" }
+            let rp = fs_realpath(pdir)
+            if str_len(rp) == 0 || !pkg_path_within(cache_real, rp) { return "" }
+            return rp
+        }
+    }
+    return ""
+}
+
+fn pkg_commit_lock_row(rows Slice<str>, cnt int, cur Slice<str>, seen int, lock_path str) str
+    requires rows.len >= 516 && cur.len >= 7 && cnt >= 0 && cnt <= 64
+{
+    if seen != 127 {
+        return safe_cat3("[PKG ERROR] ", lock_path, ": kerb.lock [[package]] missing required field(s)")
+    }
+    if !pkg_valid_name(cur[0]) {
+        return safe_cat3("[PKG ERROR] invalid package name in kerb.lock: '", cur[0], "'")
+    }
+    if !pkg_valid_entry(cur[3]) {
+        return safe_cat3("[PKG ERROR] invalid entry path in kerb.lock: '", cur[3], "'")
+    }
+    let mut i = 0
+    while i < cnt && i < 64
+        invariant i >= 0 && i <= cnt && rows.len >= 516
+        decreases cnt - i
+    {
+        if rows[i * 7] == cur[0] {
+            return safe_cat3("[PKG ERROR] duplicate locked package '", cur[0], "' in kerb.lock")
+        }
+        i = i + 1
+    }
+    if cnt >= 64 {
+        return "[PKG ERROR] kerb.lock exceeds 64 locked package limit"
+    }
+    return ""
+}
+
+fn pkg_load_lock_checked(lock_txt str, lock_path str) Slice<str>
+    ensures result.len >= 516
+{
+    let mut rows = slice_zeros_str(516)
     let n = str_len(lock_txt)
     let mut p = 0
-    let mut cur = slice_zeros_str(7)
+    let mut cnt = 0
     let mut in_pkg = false
+    let mut seen_lv = false
+    let mut seen_mask = 0
+    let mut cur = slice_zeros_str(7)
     while p < n
-        invariant p >= 0 && p <= n && cur.len >= 7
+        invariant p >= 0 && p <= n && cnt >= 0 && cnt <= 64 && rows.len >= 516 && cur.len >= 7
         decreases n - p
     {
         let nl = pkg_next_line_end(lock_txt, n, p)
         let line = pkg_trim(pkg_strip_comment(str_slice(lock_txt, p, nl)))
         if line == "[[package]]" {
-            if in_pkg && cur[0] == want_name {
-                return cur
+            if in_pkg {
+                if cnt >= 64 {
+                    rows[513] = "[PKG ERROR] locked package limit exceeded (max 64)"
+                    return rows
+                }
+                let cerr = pkg_commit_lock_row(rows, cnt, cur, seen_mask, lock_path)
+                if str_len(cerr) > 0 {
+                    rows[513] = cerr
+                    return rows
+                }
+                let mut k = 0
+                while k < 7
+                    invariant k >= 0 && k <= 7 && rows.len >= 516 && cur.len >= 7 && cnt >= 0 && cnt < 64
+                    decreases 7 - k
+                {
+                    rows[cnt * 7 + k] = cur[k]
+                    k = k + 1
+                }
+                cnt = cnt + 1
             }
             cur = slice_zeros_str(7)
+            seen_mask = 0
             in_pkg = true
-        } else if in_pkg && str_len(line) > 0 {
+        } else if str_len(line) > 0 {
             let eq = pkg_find_byte(line, 61)
-            if eq > 0 {
-                let key = pkg_trim(str_slice(line, 0, eq))
-                let val = pkg_parse_qstr(str_slice(line, eq + 1, str_len(line)))
-                if val != "\n" {
-                    if key == "name" { cur[0] = val }
-                    else if key == "version" { cur[1] = val }
-                    else if key == "source" { cur[2] = val }
-                    else if key == "entry" { cur[3] = val }
-                    else if key == "tree_sha256" { cur[4] = pkg_lower_hex(val) }
-                    else if key == "contracts_sha256" { cur[5] = pkg_lower_hex(val) }
-                    else if key == "verified_by" { cur[6] = val }
+            if eq <= 0 {
+                rows[513] = safe_cat3("[PKG ERROR] ", lock_path, ": malformed kerb.lock line")
+                return rows
+            }
+            let key = pkg_trim(str_slice(line, 0, eq))
+            let raw_v = str_slice(line, eq + 1, str_len(line))
+            if !in_pkg {
+                if key == "lock_version" && pkg_trim(raw_v) == "1" && !seen_lv {
+                    seen_lv = true
+                } else {
+                    rows[513] = safe_cat3("[PKG ERROR] ", lock_path, ": unexpected or invalid header key in kerb.lock")
+                    return rows
                 }
+            } else {
+                let val = pkg_parse_qstr(raw_v)
+                if val == "\n" {
+                    rows[513] = safe_cat3("[PKG ERROR] ", lock_path, ": invalid quoted value in kerb.lock")
+                    return rows
+                }
+                let mut bit = 0
+                if key == "name" { bit = 1 cur[0] = val }
+                else if key == "version" { bit = 2 cur[1] = val }
+                else if key == "source" { bit = 4 cur[2] = val }
+                else if key == "entry" { bit = 8 cur[3] = val }
+                else if key == "tree_sha256" { bit = 16 cur[4] = pkg_lower_hex(val) }
+                else if key == "contracts_sha256" { bit = 32 cur[5] = pkg_lower_hex(val) }
+                else if key == "verified_by" { bit = 64 cur[6] = val }
+                else {
+                    rows[513] = safe_cat4("[PKG ERROR] ", lock_path, ": unknown key in kerb.lock: ", key)
+                    return rows
+                }
+                if (seen_mask / bit) - ((seen_mask / (bit * 2)) * 2) != 0 {
+                    rows[513] = safe_cat4("[PKG ERROR] ", lock_path, ": duplicate key in kerb.lock: ", key)
+                    return rows
+                }
+                seen_mask = seen_mask + bit
             }
         }
         if nl < n { p = nl + 1 } else { p = n }
     }
-    if in_pkg && cur[0] == want_name {
-        return cur
+    if in_pkg {
+        if cnt >= 64 {
+            rows[513] = "[PKG ERROR] locked package limit exceeded (max 64)"
+            return rows
+        }
+        let cerr2 = pkg_commit_lock_row(rows, cnt, cur, seen_mask, lock_path)
+        if str_len(cerr2) > 0 {
+            rows[513] = cerr2
+            return rows
+        }
+        let mut k2 = 0
+        while k2 < 7
+            invariant k2 >= 0 && k2 <= 7 && rows.len >= 516 && cur.len >= 7 && cnt >= 0 && cnt < 64
+            decreases 7 - k2
+        {
+            rows[cnt * 7 + k2] = cur[k2]
+            k2 = k2 + 1
+        }
+        cnt = cnt + 1
+    }
+    if !seen_lv {
+        rows[513] = safe_cat3("[PKG ERROR] ", lock_path, ": missing required 'lock_version = 1' header")
+        return rows
+    }
+    rows[512] = int_to_str(cnt)
+    return rows
+}
+
+fn pkg_lookup_lock_checked(rows Slice<str>, want_name str) Slice<str>
+    requires rows.len >= 516
+    ensures result.len >= 7
+{
+    let cnt = pkg_parse_int_str(rows[512])
+    let mut i = 0
+    while i < cnt && i < 64
+        invariant i >= 0 && i <= cnt && rows.len >= 516
+        decreases cnt - i
+    {
+        if rows[i * 7] == want_name {
+            let mut res = slice_zeros_str(7)
+            let mut k = 0
+            while k < 7
+                invariant k >= 0 && k <= 7 && res.len >= 7 && rows.len >= 516
+                decreases 7 - k
+            {
+                res[k] = rows[i * 7 + k]
+                k = k + 1
+            }
+            return res
+        }
+        i = i + 1
     }
     return slice_zeros_str(7)
 }
@@ -1544,7 +2050,12 @@ fn pkg_resolve_import(c Compiler, importing_file str, imp_spec str) str {
             return ""
         }
     }
-    let ent = pkg_lookup_lock(lock_txt, pkg_name)
+    let rows = pkg_load_lock_checked(lock_txt, lock_path)
+    if str_len(rows[513]) > 0 {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, "invalid kerb.lock", rows[513])
+        return ""
+    }
+    let ent = pkg_lookup_lock_checked(rows, pkg_name)
     if ent[0] != pkg_name {
         set_err(c, 1, importing_file, 1, 1, pkg_name, "unlocked package", safe_cat4("[PKG ERROR] package '", pkg_name, "' is not locked in ", safe_cat(lock_path, "; run 'kerbc pkg install' first")))
         return ""
@@ -1554,35 +2065,53 @@ fn pkg_resolve_import(c Compiler, importing_file str, imp_spec str) str {
         set_err(c, 1, importing_file, 1, 1, pkg_name, "missing package dir", safe_cat4("[PKG ERROR] locked package '", pkg_name, "' directory is missing: ", pdir))
         return ""
     }
+    let files = pkg_collect_pkg_files(pdir, true)
+    if str_len(files[1025]) > 0 {
+        set_err(c, 1, importing_file, 1, 1, pkg_name, "symlink or tree error", files[1025])
+        return ""
+    }
     let actual_tree = pkg_tree_sha256(pdir)
     if actual_tree != ent[4] {
         set_err(c, 1, importing_file, 1, 1, pkg_name, "tree_sha256 mismatch", safe_cat4("[PKG ERROR] integrity check failed for package '", pkg_name, "': tree_sha256 mismatch (expected ", safe_cat4(ent[4], ", got ", actual_tree, ")")))
         return ""
     }
     if str_len(sub) == 0 {
-        let ep = path_normalize(safe_cat3(pdir, "/", ent[3]))
-        if !pkg_fs_exists(ep) {
-            set_err(c, 1, importing_file, 1, 1, pkg_name, "missing entry", safe_cat4("[PKG ERROR] entry file missing for package '", pkg_name, "': ", ep))
+        let ep_raw = path_normalize(safe_cat3(pdir, "/", ent[3]))
+        if str_len(ep_raw) == 0 {
+            set_err(c, 1, importing_file, 1, 1, pkg_name, "missing entry", "[PKG ERROR] invalid entry path")
+            return ""
+        }
+        let ep = fs_realpath(ep_raw)
+        if str_len(ep) == 0 || !pkg_path_within(pdir, ep) || !pkg_fs_exists(ep) {
+            set_err(c, 1, importing_file, 1, 1, pkg_name, "missing entry", safe_cat4("[PKG ERROR] entry file missing or escapes package directory for '", pkg_name, "': ", ep_raw))
             return ""
         }
         return ep
     }
-    let c1 = path_normalize(safe_cat4(pdir, "/src/", sub, ".krb"))
-    if pkg_fs_exists(c1) { return c1 }
-    let c2 = path_normalize(safe_cat4(pdir, "/", sub, ".krb"))
-    if pkg_fs_exists(c2) { return c2 }
+    let c1_raw = path_normalize(safe_cat4(pdir, "/src/", sub, ".krb"))
+    if str_len(c1_raw) > 0 && pkg_fs_exists(c1_raw) {
+        let c1 = fs_realpath(c1_raw)
+        if str_len(c1) > 0 && pkg_path_within(pdir, c1) { return c1 }
+    }
+    let c2_raw = path_normalize(safe_cat4(pdir, "/", sub, ".krb"))
+    if str_len(c2_raw) > 0 && pkg_fs_exists(c2_raw) {
+        let c2 = fs_realpath(c2_raw)
+        if str_len(c2) > 0 && pkg_path_within(pdir, c2) { return c2 }
+    }
     set_err(c, 1, importing_file, 1, 1, pkg_name, "missing module", safe_cat4("[PKG ERROR] module '", imp_spec, "' not found in package '", safe_cat(pkg_name, "'")))
     return ""
 }
 
 fn parse_import_target(c Compiler, path str, depth int) int
     requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2 + 1
 {
     return parse_module_rec(c, path, false, depth, true)
 }
 
 fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_imports bool) int
     requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2
 {
     if has_err(c) { return 0 }
     if check_module_cycle(c, path) {
@@ -1625,8 +2154,22 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_impor
                             let mut imp_path = ""
                             if is_pkg_import(raw_imp) {
                                 imp_path = pkg_resolve_import(c, path, raw_imp)
+                            } else if str_len(raw_imp) > 0 && str_byte_at(raw_imp, 0) == 47 {
+                                set_err(c, 1, path, 1, 1, "", "", safe_cat3("absolute import path is not permitted: '", raw_imp, "'"))
                             } else {
-                                imp_path = resolve_import_path(path, raw_imp)
+                                let cand = resolve_import_path(path, raw_imp)
+                                let mut cand_real = pkg_abs_path(cand)
+                                if str_len(cand) > 0 {
+                                    let cr = fs_realpath(cand)
+                                    if str_len(cr) > 0 { cand_real = cr }
+                                }
+                                let mut proj_root = ""
+                                if c.diag.len > 15 { proj_root = c.diag[15] }
+                                if str_len(proj_root) > 0 && !pkg_path_within(proj_root, cand_real) {
+                                    set_err(c, 1, path, 1, 1, "", "", safe_cat4("import '", raw_imp, "' escapes project root '", safe_cat(proj_root, "'")))
+                                } else {
+                                    imp_path = cand
+                                }
                             }
                             if !has_err(c) && str_len(imp_path) > 0 {
                                 parse_import_target(c, imp_path, depth + 1)
@@ -1686,7 +2229,16 @@ fn parse_module_rec(c Compiler, path str, is_entry bool, depth int, follow_impor
 }
 
 fn parse_program_file(c Compiler, entry_path str) int {
-    return parse_module_rec(c, path_normalize(entry_path), true, 0, true)
+    let norm = path_normalize(entry_path)
+    if c.diag.len > 15 {
+        let mut root = pkg_find_root(norm)
+        if str_len(root) == 0 {
+            let ap = pkg_abs_path(norm)
+            root = path_dirname(ap)
+        }
+        c.diag[15] = root
+    }
+    return parse_module_rec(c, norm, true, 0, true)
 }
 
 fn parse_single_file(c Compiler, file_path str) int {

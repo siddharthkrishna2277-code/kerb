@@ -2,6 +2,8 @@
 set -euo pipefail
 
 REPO_URL="${KERB_REPO_URL:-https://github.com/siddharthkrishna2277-code/kerb.git}"
+DEFAULT_GIT_REF="v2.6.3"
+GIT_REF="${KERB_GIT_REF:-$DEFAULT_GIT_REF}"
 PREFIX="$HOME/.kerb"
 BIN_DIR="$HOME/.local/bin"
 LOCAL_MODE=0
@@ -66,6 +68,55 @@ if [[ -z "$PREFIX" || "$PREFIX" == "/" ]]; then
     exit 1
 fi
 
+# Canonicalize an existing or not-yet-created directory path without requiring Python.
+canonical_dir_path() {
+    local p="$1" tail=""
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "$p" 2>/dev/null && return 0
+    fi
+    while [[ "$p" == */ && "$p" != "/" ]]; do
+        p="${p%/}"
+    done
+    while [[ -n "$p" && "$p" != "/" && ! -d "$p" ]]; do
+        tail="/$(basename -- "$p")${tail}"
+        p="$(dirname -- "$p")"
+    done
+    if [[ -d "$p" ]]; then
+        local resolved
+        resolved="$(cd -P -- "$p" && pwd -P)"
+        if [[ "$resolved" == "/" ]]; then
+            printf '/%s\n' "${tail#/}"
+        else
+            printf '%s%s\n' "$resolved" "$tail"
+        fi
+        return 0
+    fi
+    printf '%s%s\n' "$p" "$tail"
+}
+
+is_unsafe_dir() {
+    case "$1" in
+        ""|"/"|"$HOME_CANON"|"/bin"|"/boot"|"/dev"|"/etc"|"/home"|"/lib"|"/lib64"|"/opt"|"/proc"|"/root"|"/run"|"/sbin"|"/sys"|"/tmp"|"/usr"|"/var"|"/System"|"/Applications"|"/Library"|"/Users")
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+HOME_CANON="$(canonical_dir_path "$HOME")"
+PREFIX_CANON="$(canonical_dir_path "$PREFIX")"
+BIN_DIR_CANON="$(canonical_dir_path "$BIN_DIR")"
+if is_unsafe_dir "$PREFIX_CANON"; then
+    echo "error: refusing to install to unsafe prefix '$PREFIX'" >&2
+    exit 1
+fi
+if is_unsafe_dir "$BIN_DIR_CANON"; then
+    echo "error: refusing to use unsafe bin directory '$BIN_DIR'" >&2
+    exit 1
+fi
+
 if [[ -n "$PYTHON_ARG" ]]; then
     if [[ -x "$PYTHON_ARG" ]]; then
         PYTHON_BIN="$(cd "$(dirname "$PYTHON_ARG")" && pwd)/$(basename "$PYTHON_ARG")"
@@ -97,9 +148,9 @@ if ! command -v cvc5 >/dev/null 2>&1; then
     echo "note: optional cvc5 not found (for --dual-solver). Install via: brew install cvc5  OR  download from https://github.com/cvc5/cvc5/releases and add to PATH."
 fi
 
-mkdir -p "$PREFIX" "$BIN_DIR"
-PREFIX="$(cd "$PREFIX" && pwd)"
-BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+mkdir -p -- "$PREFIX_CANON" "$BIN_DIR_CANON"
+PREFIX="$(cd -P -- "$PREFIX_CANON" && pwd)"
+BIN_DIR="$(cd -P -- "$BIN_DIR_CANON" && pwd)"
 REPO_DIR="$PREFIX/repo"
 VENV_DIR="$PREFIX/venv"
 
@@ -119,12 +170,15 @@ if [[ "$LOCAL_MODE" -eq 1 ]]; then
         echo "error: --local requires running from a Kerb repository checkout (kerbc.py not found)." >&2
         exit 1
     fi
-    if [[ "$REPO_DIR" == "$SRC_REPO" ]]; then
-        echo "error: install repo directory matches source directory ($SRC_REPO)" >&2
+    SRC_REPO="$(cd -P -- "$SRC_REPO" && pwd)"
+    PREFIX_REAL="$(cd -P -- "$PREFIX" && pwd)"
+    REPO_DIR_REAL="$PREFIX_REAL/repo"
+    if [[ "$SRC_REPO" == "$PREFIX_REAL" || "$SRC_REPO" == "$REPO_DIR_REAL" || "$SRC_REPO" == "$REPO_DIR_REAL/"* || "$REPO_DIR_REAL" == "$SRC_REPO/"* ]]; then
+        echo "error: install prefix ($PREFIX_REAL) overlaps the local source repository ($SRC_REPO)" >&2
         exit 1
     fi
-    rm -rf "$REPO_DIR"
-    mkdir -p "$REPO_DIR"
+    rm -rf -- "$REPO_DIR"
+    mkdir -p -- "$REPO_DIR"
     tar -C "$SRC_REPO" \
         --exclude='.git' \
         --exclude='.venv' \
@@ -137,12 +191,35 @@ else
         echo "error: git is required for remote installation." >&2
         exit 1
     fi
+    if [[ -z "$REPO_URL" || "$REPO_URL" == -* || "$REPO_URL" == ext::* || "$REPO_URL" == file://* || "$REPO_URL" == *$'\n'* || "$REPO_URL" == *$'\r'* ]]; then
+        echo "error: refusing unsafe repository URL '$REPO_URL'" >&2
+        exit 1
+    fi
+    if [[ -n "${KERB_GIT_REF:-}" && "$GIT_REF" != "$DEFAULT_GIT_REF" ]]; then
+        echo "warning: KERB_GIT_REF overridden to '$GIT_REF' (default pinned release: '$DEFAULT_GIT_REF')" >&2
+    fi
+    if [[ -z "$GIT_REF" || "$GIT_REF" == -* || "$GIT_REF" =~ [[:space:]] ]]; then
+        echo "error: refusing unsafe KERB_GIT_REF '$GIT_REF'" >&2
+        exit 1
+    fi
     TMP_CLONE="$(mktemp -d "${PREFIX}/repo_tmp_XXXXXX")"
-    trap 'rm -rf "$TMP_CLONE"' EXIT
-    git clone --depth 1 "$REPO_URL" "$TMP_CLONE/repo"
-    rm -rf "$REPO_DIR"
-    mv "$TMP_CLONE/repo" "$REPO_DIR"
-    rm -rf "$TMP_CLONE"
+    trap 'rm -rf -- "$TMP_CLONE"' EXIT
+    if [[ "$GIT_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        if ! git -c protocol.ext.allow=never -c protocol.file.allow=never -c core.hooksPath=/dev/null clone --no-checkout -- "$REPO_URL" "$TMP_CLONE/repo" \
+            || ! git -C "$TMP_CLONE/repo" -c protocol.ext.allow=never -c protocol.file.allow=never -c core.hooksPath=/dev/null fetch --depth 1 origin "$GIT_REF" \
+            || ! git -C "$TMP_CLONE/repo" checkout --detach "$GIT_REF"; then
+            echo "error: failed to clone/checkout pinned commit '$GIT_REF' from '$REPO_URL'" >&2
+            exit 1
+        fi
+    else
+        if ! git -c protocol.ext.allow=never -c protocol.file.allow=never -c core.hooksPath=/dev/null clone --depth 1 --branch "$GIT_REF" -- "$REPO_URL" "$TMP_CLONE/repo"; then
+            echo "error: failed to clone pinned ref '$GIT_REF' from '$REPO_URL'" >&2
+            exit 1
+        fi
+    fi
+    rm -rf -- "$REPO_DIR"
+    mv -- "$TMP_CLONE/repo" "$REPO_DIR"
+    rm -rf -- "$TMP_CLONE"
     trap - EXIT
 fi
 
@@ -156,13 +233,16 @@ else
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
         "$PYTHON_BIN" -m venv "$VENV_DIR"
     fi
-    "$VENV_DIR/bin/python" -m pip install --upgrade pip
-    "$VENV_DIR/bin/python" -m pip install z3-solver angr
+    if [[ ! -f "$REPO_DIR/requirements.lock" ]]; then
+        echo "error: missing hashed dependency lockfile '$REPO_DIR/requirements.lock'" >&2
+        exit 1
+    fi
+    "$VENV_DIR/bin/python" -m pip install --require-hashes -r "$REPO_DIR/requirements.lock"
     WRAPPER_PY="$VENV_DIR/bin/python"
 fi
 
 if [[ -f "$REPO_DIR/SKILL.md" ]]; then
-    cp "$REPO_DIR/SKILL.md" "$PREFIX/SKILL.md"
+    cp -- "$REPO_DIR/SKILL.md" "$PREFIX/SKILL.md"
 fi
 
 WRAPPER_PATH="$BIN_DIR/kerbc"
@@ -171,7 +251,7 @@ WRAPPER_PATH="$BIN_DIR/kerbc"
     printf 'set -euo pipefail\n'
     printf 'exec %q %q "$@"\n' "$WRAPPER_PY" "$REPO_DIR/kerbc.py"
 } > "$WRAPPER_PATH"
-chmod +x "$WRAPPER_PATH"
+chmod +x -- "$WRAPPER_PATH"
 
 echo "Running post-install smoke checks..."
 "$WRAPPER_PATH" --version

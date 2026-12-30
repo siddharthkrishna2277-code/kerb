@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_DIR = ROOT / "runtime"
 KERNEL_SOURCE = RUNTIME_DIR / "kerb_kernels.c"
 
-CC = os.environ.get("CC", "cc")
+CC = "cc"
 CFLAGS = ["-std=c99", "-O3", "-mavx2", "-mfma", "-Wall", "-Werror"]
 PLANE_A_CFLAGS = ["-std=c99", "-O1", "-fno-unroll-loops", "-Wall", "-Werror"]
 PLANE_B_CFLAGS = ["-std=c99", "-O3", "-mavx2", "-mfma", "-fopenmp", "-Wall", "-Werror"]
@@ -122,7 +122,12 @@ def _run_cc(cmd: list[str], output_path: Path) -> None:
         raise BackendError(f"native build produced diagnostics:\n{result.stderr.strip()}")
 
 
-def compile_c(generated_path: str | Path, output_path: str | Path) -> Path:
+def compile_c(
+    generated_path: str | Path,
+    output_path: str | Path,
+    *,
+    allow_tool_overrides: bool = False,
+) -> Path:
     """Compile generated C99 (Plane A: -O1 -fno-unroll-loops) and
     kerb_kernels.c (Plane B: OS/arch SIMD + optional OpenMP) into a native binary.
 
@@ -131,25 +136,26 @@ def compile_c(generated_path: str | Path, output_path: str | Path) -> Path:
     """
     generated_path = Path(generated_path)
     output_path = resolve_output_path(output_path)
-    if shutil.which(CC) is None:
-        raise BackendError(f"C compiler '{CC}' not found")
+    cc = (os.environ.get("CC", "") or CC) if allow_tool_overrides else CC
+    if shutil.which(cc) is None:
+        raise BackendError(f"C compiler '{cc}' not found")
     if not generated_path.is_file():
         raise BackendError(f"generated C file not found: {generated_path}")
-    plane_a_flags, plane_b_flags, link_flags = select_flags(cc=CC)
+    plane_a_flags, plane_b_flags, link_flags = select_flags(cc=cc)
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
         plane_a_obj = tmp / "plane_a.o"
         plane_b_obj = tmp / "plane_b.o"
         _run_cc(
-            [CC, *plane_a_flags, f"-I{RUNTIME_DIR}", "-c", str(generated_path), "-o", str(plane_a_obj)],
+            [cc, *plane_a_flags, f"-I{RUNTIME_DIR}", "-c", str(generated_path), "-o", str(plane_a_obj)],
             output_path,
         )
         _run_cc(
-            [CC, *plane_b_flags, f"-I{RUNTIME_DIR}", "-c", str(KERNEL_SOURCE), "-o", str(plane_b_obj)],
+            [cc, *plane_b_flags, f"-I{RUNTIME_DIR}", "-c", str(KERNEL_SOURCE), "-o", str(plane_b_obj)],
             output_path,
         )
         _run_cc(
-            [CC, str(plane_a_obj), str(plane_b_obj), *link_flags, "-o", str(output_path)],
+            [cc, str(plane_a_obj), str(plane_b_obj), *link_flags, "-o", str(output_path)],
             output_path,
         )
     return output_path

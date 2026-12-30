@@ -1,3 +1,5 @@
+import math
+import struct
 from pathlib import Path
 
 from .ast_nodes import (
@@ -450,7 +452,14 @@ class Parser:
             return self.make_int_lit(token)
         if token.kind == "FLOAT_LIT":
             self.advance()
-            return FloatLit(float(token.value), token.span)
+            val = float(token.value)
+            if not math.isfinite(val):
+                raise ParseError(token.span, f"float literal {token.value} out of range for f32")
+            try:
+                struct.pack("!f", val)
+            except OverflowError as exc:
+                raise ParseError(token.span, f"float literal {token.value} out of range for f32") from exc
+            return FloatLit(val, token.span)
         if token.kind == "STR_LIT":
             self.advance()
             return StrLit(token.value, token.span)
@@ -539,7 +548,20 @@ def parse_file(path: str | Path) -> Program:
                     target = resolve_package_import(imp.path, canon, verified_pkgs)
                     load(target, imp.span, False)
                 else:
-                    load(canon.parent / imp.path, imp.span, False)
+                    from .pkg import find_project_root
+                    imp_raw = Path(imp.path)
+                    if imp_raw.is_absolute():
+                        raise ParseError(imp.span, f"absolute import path is not permitted: '{imp.path}'")
+                    project_root = find_project_root(entry_path) or entry_path.resolve().parent
+                    target = (canon.parent / imp_raw).resolve()
+                    try:
+                        target.relative_to(project_root.resolve())
+                    except ValueError as exc:
+                        raise ParseError(
+                            imp.span,
+                            f"import '{imp.path}' escapes project root '{project_root}'",
+                        ) from exc
+                    load(target, imp.span, False)
         finally:
             visiting.pop()
         visited.add(canon)

@@ -38,7 +38,7 @@ struct VState {
 }
 
 fn new_vstate() VState {
-    let mut mvi = slice_zeros_int(32768)
+    let mut mvi = slice_zeros_int(33792)
     let vs = slice_zeros_str(24576)
     mvi[7] = 1
     mvi[9] = -1
@@ -89,16 +89,16 @@ fn append_file_line(path str, line str) int {
     if str_len(path) == 0 { return 0 }
     let r = fs_append(path, safe_cat(line, "\n"))
     match r {
-        ok(b) => { return 0 }
+        ok(b) => { if !b { return 1 } return 0 }
         err(e) => { return 1 }
     }
 }
 
 fn write_file_str(path str, content str) int {
-    if str_len(path) == 0 { return 0 }
+    if str_len(path) == 0 { return 1 }
     let r = fs_write(path, content)
     match r {
-        ok(b) => { return 0 }
+        ok(b) => { if !b { return 1 } return 0 }
         err(e) => { return 1 }
     }
 }
@@ -107,12 +107,36 @@ fn emit_decl(v VState, s str) int {
     return append_file_line(vget_str(v, 8200), s)
 }
 
+fn emit_decl_raw(v VState, txt str) int {
+    let dp = vget_str(v, 8200)
+    if str_len(dp) == 0 { return 0 }
+    let r = fs_append(dp, txt)
+    match r {
+        ok(b) => { if !b { return 1 } return 0 }
+        err(e) => { return 1 }
+    }
+}
+
+fn emit_body_raw(v VState, txt str) int {
+    let bp = vget_str(v, 8201)
+    if str_len(bp) == 0 { return 0 }
+    let r = fs_append(bp, txt)
+    match r {
+        ok(b) => { if !b { return 1 } return 0 }
+        err(e) => { return 1 }
+    }
+}
+
 fn emit_body(v VState, s str) int {
     return append_file_line(vget_str(v, 8201), s)
 }
 
+fn emit_push_assert(v VState, cond str) int {
+    return emit_body_raw(v, safe_cat3("(push 1)\n(assert ", cond, ")\n"))
+}
+
 fn emit_fact(v VState, cond str) int {
-    emit_body(v, safe_cat3("(assert ", cond, ")"))
+    emit_body_raw(v, safe_cat3("(assert ", cond, ")\n"))
     let d = vget_int(v, 12)
     if d > 0 && d <= 64 {
         let tot = vget_int(v, 16)
@@ -202,9 +226,8 @@ fn literal_str_id(v VState, val str) str {
         vset_int(v, 10, cnt + 1)
         return int_to_str(1000000 + cnt)
     }
-    let fid = next_fresh_id(v)
-    if fid >= 0 && fid < 10000000 { return int_to_str(2000000 + fid) }
-    return "2000000"
+    v_cap_fail(v, "string literal table exceeded 512 unique literals")
+    return "1000000"
 }
 
 fn reg_display(v VState, smt str, disp str) int {
@@ -239,19 +262,15 @@ fn queue_obligation(v VState, cond_safe str, file str, line int, desc str) int {
     vset_str(v, 12596 + oi, desc)
     vset_str(v, 13620 + oi, cond_safe)
     vset_int(v, 4, oi + 1)
-    emit_body(v, safe_cat3("(echo \"OBL_", int_to_str(oi), "\")"))
-    emit_body(v, "(push 1)")
-    emit_body(v, safe_cat3("(assert (not ", cond_safe, "))"))
-    emit_body(v, "(check-sat)")
-    emit_body(v, "(pop 1)")
+    emit_body_raw(v, safe_cat4("(echo \"OBL_", int_to_str(oi), "\")\n(push 1)\n(assert (not ", safe_cat(cond_safe, "))\n(check-sat)\n(pop 1)\n")))
     return 0
 }
 
 fn get_argc_var(v VState) str {
     if vget_int(v, 8) == 0 {
         let name = safe_cat("kv_argc_", int_to_str(next_fresh_id(v)))
-        emit_decl(v, safe_cat3("(declare-const ", name, " Int)"))
-        emit_fact(v, safe_cat4("(and (>= ", name, " KMIN) (<= ", safe_cat(name, " KMAX))")))
+        emit_decl_raw(v, safe_cat3("(declare-const ", name, " Int)\n"))
+        emit_fact(v, safe_cat3("(kerb_i64 ", name, ")"))
         emit_fact(v, safe_cat3("(>= ", name, " 0)"))
         reg_display(v, name, "arg_count()")
         vset_str(v, 8204, name)
@@ -263,15 +282,15 @@ fn get_argc_var(v VState) str {
 fn decl_fresh_int(v VState, hint str) str {
     let n = next_fresh_id(v)
     let name = safe_cat4("kv_", hint, "_", int_to_str(n))
-    emit_decl(v, safe_cat3("(declare-const ", name, " Int)"))
-    emit_fact(v, safe_cat4("(and (>= ", name, " KMIN) (<= ", safe_cat(name, " KMAX))")))
+    emit_decl_raw(v, safe_cat3("(declare-const ", name, " Int)\n"))
+    emit_fact(v, safe_cat3("(kerb_i64 ", name, ")"))
     return name
 }
 
 fn decl_fresh_const(v VState, hint str, sort_s str) str {
     let n = next_fresh_id(v)
     let name = safe_cat4("kv_", hint, "_", int_to_str(n))
-    emit_decl(v, safe_cat4("(declare-const ", name, " ", safe_cat(sort_s, ")")))
+    emit_decl_raw(v, safe_cat4("(declare-const ", name, " ", safe_cat(sort_s, ")\n")))
     return name
 }
 
@@ -466,13 +485,13 @@ fn float_to_smt(s str) str {
 
 fn expr_to_str_sub(c Compiler, e int, depth int) str
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     return expr_to_str(c, e, depth)
 }
 
 fn expr_to_str(c Compiler, e int, depth int) str
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2{
     if e < 0 || depth >= 64 { return "..." }
     let k = node_kind(c, e)
     if k == 130 || k == 131 { return node_s(c, e) }
@@ -515,13 +534,13 @@ fn expr_to_str(c Compiler, e int, depth int) str
 
 fn fresh_sym_sub(c Compiler, v VState, ty_id int, prefix str, reg bool, disp str, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2 + 1{
     return fresh_sym_rec(c, v, ty_id, prefix, reg, disp, depth)
 }
 
 fn fresh_sym_rec(c Compiler, v VState, ty_id int, prefix str, reg bool, disp str, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2{
     let k = ty_kind(c, ty_id)
     if k == 1 {
         let iv = decl_fresh_int(v, prefix)
@@ -621,13 +640,13 @@ fn fresh_sym_rec(c Compiler, v VState, ty_id int, prefix str, reg bool, disp str
 
 fn fresh_sym_like_sub(c Compiler, v VState, sym int, prefix str, reg bool, disp str, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2 + 1{
     return fresh_sym_like(c, v, sym, prefix, reg, disp, depth)
 }
 
 fn fresh_sym_like(c Compiler, v VState, sym int, prefix str, reg bool, disp str, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2{
     let sk = sym_kind(v, sym)
     if sk == 1 { return fresh_sym_rec(c, v, 1, prefix, reg, disp, depth) }
     if sk == 2 { return fresh_sym_rec(c, v, 3, prefix, reg, disp, depth) }
@@ -699,13 +718,13 @@ fn bind_ite_expr(v VState, sort_s str, cond str, tv str, ev str) str {
 
 fn ite_sym_sub(v VState, cond str, ts int, es int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2 + 1{
     return ite_sym(v, cond, ts, es, depth)
 }
 
 fn ite_sym(v VState, cond str, ts int, es int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2{
     if ts == es { return ts }
     let sk = sym_kind(v, ts)
     if sk == 1 { return new_sym(v, 1, 0, -1, -1, bind_ite_expr(v, "Int", cond, sym_s1(v, ts), sym_s1(v, es)), "") }
@@ -939,26 +958,26 @@ fn vsnap_merge(v VState, cond str, snap_l int, snap_r int) int {
 
 fn eval_expr(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 1000 + 400{
     if depth >= 128 { return 0 }
     return eval_expr_inner(c, v, e, depth)
 }
 
 fn eval_expr_sub(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 1000 + 500{
     return eval_expr(c, v, e, depth)
 }
 
 fn check_overflow_smt(c Compiler, v VState, e int, res str) int {
     if vget_int(v, 7) == 0 { return 0 }
-    let cond_safe = safe_cat4("(and (>= ", res, " KMIN) (<= ", safe_cat(res, " KMAX))"))
+    let cond_safe = safe_cat3("(kerb_i64 ", res, ")")
     return queue_obligation(v, cond_safe, node_file(c, e), node_line(c, e), safe_cat("int64 overflow in ", expr_to_str(c, e, 0)))
 }
 
 fn eval_unary(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 1000 + 250{
     let opd = eval_expr_sub(c, v, node_a(c, e), depth + 1)
     let op = node_s(c, e)
     if op == "!" {
@@ -972,20 +991,32 @@ fn eval_unary(c Compiler, v VState, e int, depth int) int
     return new_sym(v, 3, 0, -1, -1, safe_cat3("(- ", sym_s1(v, opd), ")"), "")
 }
 
+fn smt_bin_op(op str, lv str, rv str) str {
+    let mut head = "(+ "
+    if op == "-" { head = "(- " }
+    else if op == "*" { head = "(* " }
+    else if op == "/" { head = "(/ " }
+    else if op == "<" { head = "(< " }
+    else if op == "<=" { head = "(<= " }
+    else if op == ">" { head = "(> " }
+    else if op == ">=" { head = "(>= " }
+    else if op == "=" { head = "(= " }
+    return safe_cat4(head, lv, " ", safe_cat(rv, ")"))
+}
+
 fn eval_binary(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 1000 + 250{
     let op = node_s(c, e)
     if op == "&&" || op == "||" {
         let ls = eval_expr_sub(c, v, node_a(c, e), depth + 1)
         let lv = sym_s1(v, ls)
         let mut guard = lv
         if op == "||" { guard = safe_cat3("(not ", lv, ")") }
-        emit_body(v, "(push 1)")
-        emit_body(v, safe_cat3("(assert ", guard, ")"))
+        emit_push_assert(v, guard)
         push_gf(v)
         let rs = eval_expr_sub(c, v, node_b(c, e), depth + 1)
-        emit_body(v, "(pop 1)")
+        emit_body_raw(v, "(pop 1)\n")
         pop_gf_imply(v, guard, true)
         let rv = sym_s1(v, rs)
         if op == "&&" { return new_sym(v, 2, 0, -1, -1, safe_cat4("(and ", lv, " ", safe_cat(rv, ")")), "") }
@@ -1004,7 +1035,7 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
             let rhs_eq = safe_cat4(sym_s1(v, rs), ") (= ", sym_s2(v, ls), safe_cat3(" ", sym_s2(v, rs), "))"))
             eq = safe_cat4("(and (= ", sym_s1(v, ls), " ", rhs_eq)
         } else {
-            eq = safe_cat4("(= ", sym_s1(v, ls), " ", safe_cat(sym_s1(v, rs), ")"))
+            eq = smt_bin_op("=", sym_s1(v, ls), sym_s1(v, rs))
         }
         if op == "!=" { eq = safe_cat3("(not ", eq, ")") }
         return new_sym(v, 2, 0, -1, -1, eq, "")
@@ -1016,16 +1047,16 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
             v_set_fatal(v, "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)")
             return new_sym(v, 2, 0, -1, -1, "false", "")
         }
-        return new_sym(v, 2, 0, -1, -1, safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")")), "")
+        return new_sym(v, 2, 0, -1, -1, smt_bin_op(op, lv, rv), "")
     }
     if lk == 3 {
         if op == "/" && vget_int(v, 7) != 0 {
             queue_obligation(v, safe_cat3("(not (= ", rv, " 0.0))"), node_file(c, e), node_line(c, e), safe_cat("division by zero in ", expr_to_str(c, e, 0)))
         }
-        return new_sym(v, 3, 0, -1, -1, safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")")), "")
+        return new_sym(v, 3, 0, -1, -1, smt_bin_op(op, lv, rv), "")
     }
     if op == "+" || op == "-" || op == "*" {
-        let res = safe_cat4(safe_cat("(", op), safe_cat(" ", lv), " ", safe_cat(rv, ")"))
+        let res = smt_bin_op(op, lv, rv)
         check_overflow_smt(c, v, e, res)
         return new_sym(v, 1, 0, -1, -1, res, "")
     }
@@ -1036,7 +1067,7 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
         let q = safe_cat4("(kerb_tdiv ", lv, " ", safe_cat(rv, ")"))
         if vget_int(v, 7) != 0 {
             let no_min_ovf = safe_cat4("(not (and (= ", lv, " KMIN) (= ", safe_cat(rv, " (- 1))))"))
-            let ok_s = safe_cat4("(and (>= ", q, " KMIN) (<= ", safe_cat4(q, " KMAX) ", no_min_ovf, ")"))
+            let ok_s = safe_cat4("(and (kerb_i64 ", q, ") ", safe_cat(no_min_ovf, ")"))
             queue_obligation(v, ok_s, node_file(c, e), node_line(c, e), safe_cat("int64 overflow in ", expr_to_str(c, e, 0)))
         }
         return new_sym(v, 1, 0, -1, -1, q, "")
@@ -1054,7 +1085,7 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
 
 fn eval_field(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 1000 + 250{
     let os = eval_expr_sub(c, v, node_a(c, e), depth + 1)
     let oknd = sym_kind(v, os)
     let fld = node_s(c, e)
@@ -1077,9 +1108,11 @@ fn eval_field(c Compiler, v VState, e int, depth int) int
     return 0
 }
 
-fn translate_contract_conj_ex(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int, check_safety bool) str
-    requires arg_syms.len >= 64
+fn translate_contract_conj_ex(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int, check_safety bool, depth int) str
+    requires arg_syms.len >= 64 && depth >= 0 && depth <= 128
+    decreases (128 - depth) * 1000 + 200
 {
+    if depth >= 128 { return "" }
     let outer_obl = vget_int(v, 7)
     let outer_res = vget_int(v, 9)
     let outer_inc = vget_int(v, 17)
@@ -1108,7 +1141,7 @@ fn translate_contract_conj_ex(c Compiler, v VState, fnd int, want_kind str, arg_
     {
         let cl = ls_val(c, cc)
         if node_s(c, cl) == want_kind {
-            let cs = sym_s1(v, eval_expr_sub(c, v, node_a(c, cl), 0))
+            let cs = sym_s1(v, eval_expr_sub(c, v, node_a(c, cl), depth + 1))
             if cnt == 0 { conj = cs } else { conj = safe_cat4("(and ", conj, " ", safe_cat(cs, ")")) }
             cnt = cnt + 1
         }
@@ -1123,10 +1156,11 @@ fn translate_contract_conj_ex(c Compiler, v VState, fnd int, want_kind str, arg_
     return conj
 }
 
-fn translate_contract_conj(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int) str
-    requires arg_syms.len >= 64
+fn translate_contract_conj(c Compiler, v VState, fnd int, want_kind str, arg_syms Slice<int>, argc int, res_sym int, depth int) str
+    requires arg_syms.len >= 64 && depth >= 0 && depth <= 128
+    decreases 128 - depth
 {
-    return translate_contract_conj_ex(c, v, fnd, want_kind, arg_syms, argc, res_sym, false)
+    return translate_contract_conj_ex(c, v, fnd, want_kind, arg_syms, argc, res_sym, false, depth)
 }
 
 fn contract_desc(c Compiler, fnd int, want_kind str) str {
@@ -1208,13 +1242,13 @@ fn pure_ite_str(cond str, tv str, ev str) str {
 
 fn pure_ite_sym_sub(v VState, cond str, ts int, es int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2 + 1{
     return pure_ite_sym(v, cond, ts, es, depth)
 }
 
 fn pure_ite_sym(v VState, cond str, ts int, es int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2{
     if ts == es { return ts }
     let sk = sym_kind(v, ts)
     if sk == 1 || sk == 2 || sk == 3 || sk == 5 {
@@ -1283,13 +1317,13 @@ fn pure_ite_sym(v VState, cond str, ts int, es int, depth int) int
 
 fn eval_spec_seq_sub(c Compiler, v VState, cell int, ccells Slice<int>, cbinds Slice<int>, ctop int, expr_depth int, depth int) int
     requires ccells.len >= 32 && cbinds.len >= 32 && ctop >= 0 && ctop <= 32 && expr_depth >= 0 && expr_depth < 128 && depth >= 0 && depth <= 64
-{
+    decreases (128 - expr_depth) * 1000 + (64 - depth) * 2 + 1{
     return eval_spec_seq(c, v, cell, ccells, cbinds, ctop, expr_depth, depth)
 }
 
 fn eval_spec_seq(c Compiler, v VState, cell int, ccells Slice<int>, cbinds Slice<int>, ctop int, expr_depth int, depth int) int
     requires ccells.len >= 32 && cbinds.len >= 32 && ctop >= 0 && ctop <= 32 && expr_depth >= 0 && expr_depth < 128 && depth >= 0 && depth <= 64
-{
+    decreases (128 - expr_depth) * 1000 + (64 - depth) * 2{
     if depth >= 64 {
         v_cap_fail(v, "spec fn unfolding depth exceeded")
         return 0
@@ -1329,19 +1363,17 @@ fn eval_spec_seq(c Compiler, v VState, cell int, ccells Slice<int>, cbinds Slice
         }
         let chk = vget_int(v, 7) != 0
         if chk {
-            emit_body(v, "(push 1)")
-            emit_body(v, safe_cat3("(assert ", cv, ")"))
+            emit_push_assert(v, cv)
             push_gf(v)
         }
         let tval = eval_spec_seq_sub(c, v, node_b(c, st), mc, mb, ntop, expr_depth, depth + 1)
         if chk {
-            emit_body(v, "(pop 1)")
+            emit_body_raw(v, "(pop 1)\n")
             pop_gf_imply(v, cv, false)
         }
         vset_int(v, 2, saved_b)
         if chk {
-            emit_body(v, "(push 1)")
-            emit_body(v, safe_cat3("(assert (not ", cv, "))"))
+            emit_body_raw(v, safe_cat3("(push 1)\n(assert (not ", cv, "))\n"))
             push_gf(v)
         }
         let mut eval_s = 0
@@ -1356,7 +1388,7 @@ fn eval_spec_seq(c Compiler, v VState, cell int, ccells Slice<int>, cbinds Slice
             }
         }
         if chk {
-            emit_body(v, "(pop 1)")
+            emit_body_raw(v, "(pop 1)\n")
             pop_gf_imply(v, safe_cat3("(not ", cv, ")"), false)
         }
         vset_int(v, 2, saved_b)
@@ -1367,7 +1399,7 @@ fn eval_spec_seq(c Compiler, v VState, cell int, ccells Slice<int>, cbinds Slice
 
 fn eval_spec_fn(c Compiler, v VState, fnd int, arg_syms Slice<int>, argc int, depth int) int
     requires arg_syms.len >= 64 && depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 1000 + 200{
     let saved_b = vget_int(v, 2)
     let saved_d = vget_int(v, 3)
     let saved_res = vget_int(v, 9)
@@ -1528,19 +1560,19 @@ fn struct_field_index(c Compiler, si int, fname str) int {
 
 fn mm_expr_scan_sub(c Compiler, fi int, pi int, param_name str, e int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     return mm_expr_scan(c, fi, pi, param_name, e, depth)
 }
 
 fn mm_block_scan_sub(c Compiler, fi int, pi int, param_name str, param_si int, head int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     return mm_block_scan(c, fi, pi, param_name, param_si, head, depth)
 }
 
 fn mm_expr_scan(c Compiler, fi int, pi int, param_name str, e int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2{
     if e < 0 || depth >= 64 { return false }
     let k = node_kind(c, e)
     if k == 139 {
@@ -1588,7 +1620,7 @@ fn mm_expr_scan(c Compiler, fi int, pi int, param_name str, e int, depth int) bo
 
 fn mm_block_scan(c Compiler, fi int, pi int, param_name str, param_si int, head int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2{
     if depth >= 64 { return false }
     let mut changed = false
     let mut cell = head
@@ -1690,13 +1722,13 @@ fn compute_may_mutate(c Compiler) int {
 
 fn havoc_all_slices_sub(c Compiler, v VState, sym int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2 + 1{
     return havoc_all_slices(c, v, sym, depth)
 }
 
 fn havoc_all_slices(c Compiler, v VState, sym int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2{
     if depth >= 16 { return sym }
     let sk = sym_kind(v, sym)
     if sk == 7 {
@@ -1856,27 +1888,45 @@ fn v_sandbox_argv_disj(c Compiler, v VState, prog_id str, alen str, aarr str) st
     return safe_cat(out, ")")
 }
 
+fn is_fs_path1_builtin(fname str) bool {
+    return fname == "fs_read" || fname == "fs_write" || fname == "fs_append" || fname == "weights_open" ||
+           fname == "fs_unlink" || fname == "fs_mkdir" || fname == "fs_mkdtemp" || fname == "fs_rmdir_tree" ||
+           fname == "fs_realpath" || fname == "fs_is_dir" || fname == "fs_is_symlink" || fname == "fs_list_dir"
+}
+
 fn check_sandbox_call(c Compiler, v VState, e int, fname str, margs Slice<int>, argc int) int
     requires margs.len >= 64
 {
     if c.meta.len <= 16 || c.meta[16] == 0 || vget_int(v, 7) == 0 || c.diag.len <= 14 { return 0 }
-    if (fname == "fs_read" || fname == "fs_write" || fname == "fs_append" || fname == "weights_open") && argc >= 1 {
+    if is_fs_path1_builtin(fname) && argc >= 1 {
         let d = v_sandbox_disj2(c, v, 21, 21200, 21900, sym_s2(v, margs[0]), c.diag[12])
         queue_obligation(v, d, node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' requires a proven path_safe(...) guard"))
-    } else if fname == "env_get" {
-        queue_obligation(v, "false", node_file(c, e), node_line(c, e), "--sandbox: 'env_get' is forbidden under host sandbox policy")
+    } else if (fname == "fs_copy" || fname == "fs_rename") && argc >= 2 {
+        let d1 = v_sandbox_disj2(c, v, 21, 21200, 21900, sym_s2(v, margs[0]), c.diag[12])
+        let d2 = v_sandbox_disj2(c, v, 21, 21200, 21900, sym_s2(v, margs[1]), c.diag[12])
+        queue_obligation(v, safe_cat4("(and ", d1, " ", safe_cat(d2, ")")), node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' requires proven path_safe(...) guards for both paths"))
+    } else if fname == "env_get" || fname == "fs_cwd" {
+        queue_obligation(v, "false", node_file(c, e), node_line(c, e), safe_cat3("--sandbox: '", fname, "' is forbidden under host sandbox policy"))
     } else if (fname == "exec_cmd" || fname == "exec_cmd_status") && argc >= 1 {
         queue_obligation(v, "false", node_file(c, e), node_line(c, e), safe_cat3("--sandbox: legacy shell execution '", fname, "' is forbidden; use shell-less exec_argv with argv_allowed"))
     } else if fname == "exec_argv" && argc >= 2 {
         let d = v_sandbox_argv_disj(c, v, sym_s2(v, margs[0]), sym_s1(v, margs[1]), td_get(v, sym_b(v, margs[1]), 0))
         queue_obligation(v, d, node_file(c, e), node_line(c, e), "--sandbox: 'exec_argv' requires a proven argv_allowed(...) guard")
+    } else if fname == "exec_argv_status" && argc >= 4 {
+        let da = v_sandbox_argv_disj(c, v, sym_s2(v, margs[0]), sym_s1(v, margs[1]), td_get(v, sym_b(v, margs[1]), 0))
+        let d_out = v_sandbox_disj2(c, v, 21, 21200, 21900, sym_s2(v, margs[2]), c.diag[12])
+        let d_err = v_sandbox_disj2(c, v, 21, 21200, 21900, sym_s2(v, margs[3]), c.diag[12])
+        let co = safe_cat4("(=> (not (= ", sym_s1(v, margs[2]), " 0)) ", safe_cat(d_out, ")"))
+        let ce = safe_cat4("(=> (not (= ", sym_s1(v, margs[3]), " 0)) ", safe_cat(d_err, ")"))
+        let comb = safe_cat4("(and ", da, safe_cat4(" ", co, " ", ce), ")")
+        queue_obligation(v, comb, node_file(c, e), node_line(c, e), "--sandbox: 'exec_argv_status' requires a proven argv_allowed(...) guard")
     }
     return 0
 }
 
 fn eval_call(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 1000 + 250{
     let fname = node_s(c, e)
     let mut margs = slice_zeros_int(64)
     let mut argc = 0
@@ -1935,15 +1985,34 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
         return eval_spec_fn(c, v, fnd, margs, argc, depth + 1)
     }
     check_sandbox_call(c, v, e, fname, margs, argc)
-    if vget_int(v, 20) != 0 && vget_int(v, 7) != 0 {
-        let dec_c = translate_contract_conj(c, v, fnd, "decreases", margs, argc, -1)
-        if str_len(dec_c) > 0 {
-            let old_d = vget_str(v, 8207)
-            let ok_d = safe_cat4("(and (>= ", dec_c, " 0) (< ", safe_cat4(dec_c, " ", old_d, "))"))
-            queue_obligation(v, ok_d, node_file(c, e), node_line(c, e), safe_cat3("recursive call to '", fname, "' must satisfy 0 <= decreases < entry_decreases"))
+    if vget_int(v, 20) != 0 && vget_int(v, 7) != 0 && node_file(c, fnd) != "<builtin>" && fn_has_decreases(c, fnd) {
+        let cur_fn_s = vget_str(v, 8205)
+        let mut in_scc = fname == cur_fn_s
+        if !in_scc && fi >= 0 && fi < 1024 {
+            let cached = vget_int(v, 32768 + fi)
+            if cached == 2 {
+                in_scc = true
+            } else if cached == 0 {
+                let cur_fi = find_fn_idx(c, cur_fn_s)
+                if cur_fi >= 0 && node_d(c, fnd) >= 0 && fn_reaches_block(c, next_reaches_stamp(c), cur_fi, node_d(c, fnd), 0) {
+                    vset_int(v, 32768 + fi, 2)
+                    in_scc = true
+                } else {
+                    vset_int(v, 32768 + fi, 1)
+                }
+            }
+        }
+        if in_scc {
+            let dec_c = translate_contract_conj_ex(c, v, fnd, "decreases", margs, argc, -1, true, depth)
+            if str_len(dec_c) > 0 {
+                let old_d = vget_str(v, 8207)
+                let ok_d = safe_cat4("(and (>= ", dec_c, " 0) (< ", safe_cat4(dec_c, " ", old_d, "))"))
+                queue_obligation(v, ok_d, node_file(c, e), node_line(c, e), safe_cat3("recursive call to '", fname, "' must satisfy 0 <= decreases < entry_decreases"))
+            }
         }
     }
-    let req_c = translate_contract_conj(c, v, fnd, "requires", margs, argc, -1)
+    let req_safety = node_file(c, fnd) != "<builtin>"
+    let req_c = translate_contract_conj_ex(c, v, fnd, "requires", margs, argc, -1, req_safety, depth)
     if str_len(req_c) > 0 && vget_int(v, 7) != 0 {
         queue_obligation(v, req_c, node_file(c, e), node_line(c, e), contract_desc(c, fnd, "requires"))
     }
@@ -1971,14 +2040,16 @@ fn eval_call(c Compiler, v VState, e int, depth int) int
     let sp = eval_call_builtin(c, v, e, fname, margs, argc)
     if sp >= 0 { return sp }
     let res = fresh_sym_rec(c, v, nd_ty(c, fnd), safe_cat(fname, "_res"), false, "", 0)
-    let ens_c = translate_contract_conj(c, v, fnd, "ensures", margs, argc, res)
-    if str_len(ens_c) > 0 { emit_fact(v, ens_c) }
+    if vget_int(v, 24) == 0 {
+        let ens_c = translate_contract_conj_ex(c, v, fnd, "ensures", margs, argc, res, true, depth)
+        if str_len(ens_c) > 0 { emit_fact(v, ens_c) }
+    }
     return res
 }
 
 fn eval_expr_inner(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 1000 + 300{
     if e < 0 { return 0 }
     let k = node_kind(c, e)
     if k == 130 { return new_sym(v, 1, 0, -1, -1, node_s(c, e), "") }
@@ -2086,13 +2157,13 @@ fn add_mod_var(v VState, name str) int {
 
 fn collect_assigned_expr_sub(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     return collect_assigned_expr(c, v, e, depth)
 }
 
 fn collect_assigned_expr(c Compiler, v VState, e int, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2{
     if e < 0 || depth >= 64 { return 0 }
     let k = node_kind(c, e)
     if k == 139 {
@@ -2140,13 +2211,13 @@ fn collect_assigned_expr(c Compiler, v VState, e int, depth int) int
 
 fn collect_assigned_sub(c Compiler, v VState, blk_head int, depth int) int
     requires depth >= 0 && depth <= 32
-{
+    decreases (32 - depth) * 2 + 1{
     return collect_assigned_rec(c, v, blk_head, depth)
 }
 
 fn collect_assigned_rec(c Compiler, v VState, blk_head int, depth int) int
     requires depth >= 0 && depth <= 32
-{
+    decreases (32 - depth) * 2{
     if depth >= 32 { return 0 }
     let mut cell = blk_head
     let mut steps = 0
@@ -2213,7 +2284,7 @@ fn havoc_modified_vars(c Compiler, v VState, mc int) int {
 
 fn check_verif_stmt(c Compiler, v VState, st int, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 4 + 1{
     if st < 0 || depth >= 64 { return 0 }
     let k = node_kind(c, st)
     if k == 120 {
@@ -2236,7 +2307,7 @@ fn check_verif_stmt(c Compiler, v VState, st int, depth int) int
         return 0
     }
     if k == 123 { return v_index_assign(c, v, st) }
-    if k == 124 { return v_return_stmt(c, v, st) }
+    if k == 124 { return v_return_stmt(c, v, st, depth) }
     if k == 125 { eval_expr(c, v, node_a(c, st), 0) return 0 }
     if k == 126 { return v_if_stmt(c, v, st, depth) }
     if k == 127 { return v_while_stmt(c, v, st, depth) }
@@ -2246,13 +2317,13 @@ fn check_verif_stmt(c Compiler, v VState, st int, depth int) int
 
 fn check_verif_stmt_sub(c Compiler, v VState, st int, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 4 + 2{
     return check_verif_stmt(c, v, st, depth)
 }
 
 fn check_verif_block(c Compiler, v VState, head int, is_top bool, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 4 + 3{
     if !is_top { venv_push(v) }
     let mut cell = head
     let mut steps = 0
@@ -2311,7 +2382,10 @@ fn v_index_assign(c Compiler, v VState, st int) int {
     return 0
 }
 
-fn v_return_stmt(c Compiler, v VState, st int) int {
+fn v_return_stmt(c Compiler, v VState, st int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases 64 - depth
+{
     let fnd = fn_ast(c, find_fn_idx(c, vget_str(v, 8205)))
     let res = eval_expr(c, v, node_a(c, st), 0)
     if fnd < 0 || vget_int(v, 7) == 0 { return 0 }
@@ -2322,11 +2396,11 @@ fn v_return_stmt(c Compiler, v VState, st int) int {
         invariant argc >= 0 && argc <= 64 && margs.len >= 64
         decreases 64 - argc
     {
-        margs[argc] = venv_base_lookup(v, node_s(c, ls_val(c, pc)))
+        margs[argc] = vget_int(v, 24500 + argc)
         argc = argc + 1
         pc = ls_next(c, pc)
     }
-    let ens = translate_contract_conj_ex(c, v, fnd, "ensures", margs, argc, res, true)
+    let ens = translate_contract_conj_ex(c, v, fnd, "ensures", margs, argc, res, true, depth)
     if str_len(ens) > 0 {
         queue_obligation(v, ens, node_file(c, st), node_line(c, st), contract_desc(c, fnd, "ensures"))
     }
@@ -2335,19 +2409,18 @@ fn v_return_stmt(c Compiler, v VState, st int) int {
 
 fn v_if_stmt(c Compiler, v VState, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases (64 - depth) * 4{
     let cond_sym = eval_expr(c, v, node_a(c, st), 0)
     let cv = sym_s1(v, cond_sym)
     let pre = vsnap_take(v)
     let top_saved = vget_int(v, 13)
 
-    emit_body(v, "(push 1)")
-    emit_body(v, safe_cat3("(assert ", cv, ")"))
+    emit_push_assert(v, cv)
     push_gf(v)
     check_verif_block(c, v, node_b(c, st), false, depth + 1)
     let then_ret = block_returns(c, node_b(c, st), 0)
     let then_snap = vsnap_take(v)
-    emit_body(v, "(pop 1)")
+    emit_body_raw(v, "(pop 1)\n")
     pop_gf_imply(v, cv, !then_ret)
 
     vsnap_restore(v, pre)
@@ -2355,8 +2428,7 @@ fn v_if_stmt(c Compiler, v VState, st int, depth int) int
     let mut else_snap = pre
     let not_cv = safe_cat3("(not ", cv, ")")
     if node_d(c, st) >= 0 || node_c(c, st) >= 0 {
-        emit_body(v, "(push 1)")
-        emit_body(v, safe_cat3("(assert ", not_cv, ")"))
+        emit_push_assert(v, not_cv)
         push_gf(v)
         if node_d(c, st) >= 0 {
             check_verif_stmt_sub(c, v, node_d(c, st), depth + 1)
@@ -2366,7 +2438,7 @@ fn v_if_stmt(c Compiler, v VState, st int, depth int) int
             else_ret = block_returns(c, node_c(c, st), 0)
         }
         else_snap = vsnap_take(v)
-        emit_body(v, "(pop 1)")
+        emit_body_raw(v, "(pop 1)\n")
         pop_gf_imply(v, not_cv, !else_ret)
     }
     if then_ret && !else_ret {
@@ -2396,7 +2468,7 @@ fn eval_spec_expr(c Compiler, v VState, e int) int {
 
 fn v_while_stmt(c Compiler, v VState, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases (64 - depth) * 4{
     let mut ic = node_b(c, st)
     let mut isteps = 0
     while ic >= 0 && isteps < 64
@@ -2474,22 +2546,24 @@ fn v_while_stmt(c Compiler, v VState, st int, depth int) int
         ic4 = ls_next(c, ic4)
         i4 = i4 + 1
     }
+    let prev_wp = vget_int(v, 24)
+    vset_int(v, 24, 1)
     let post_c = sym_s1(v, eval_spec_expr(c, v, node_a(c, st)))
+    vset_int(v, 24, prev_wp)
     emit_fact(v, safe_cat3("(not ", post_c, ")"))
     return 0
 }
 
 fn v_match_stmt(c Compiler, v VState, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases (64 - depth) * 4{
     let scr = eval_expr(c, v, node_a(c, st), 0)
     let ok_cond = decl_fresh_const(v, "match_ok", "Bool")
     let not_ok = safe_cat3("(not ", ok_cond, ")")
     let pre = vsnap_take(v)
     let top_saved = vget_int(v, 13)
 
-    emit_body(v, "(push 1)")
-    emit_body(v, safe_cat3("(assert ", ok_cond, ")"))
+    emit_push_assert(v, ok_cond)
     push_gf(v)
     venv_push(v)
     venv_put(v, node_s(c, st), sym_a(v, scr))
@@ -2497,12 +2571,11 @@ fn v_match_stmt(c Compiler, v VState, st int, depth int) int
     venv_pop(v)
     let ok_ret = block_returns(c, node_b(c, st), 0)
     let ok_snap = vsnap_take(v)
-    emit_body(v, "(pop 1)")
+    emit_body_raw(v, "(pop 1)\n")
     pop_gf_imply(v, ok_cond, !ok_ret)
 
     vsnap_restore(v, pre)
-    emit_body(v, "(push 1)")
-    emit_body(v, safe_cat3("(assert ", not_ok, ")"))
+    emit_push_assert(v, not_ok)
     push_gf(v)
     venv_push(v)
     venv_put(v, node_s2(c, st), sym_b(v, scr))
@@ -2510,7 +2583,7 @@ fn v_match_stmt(c Compiler, v VState, st int, depth int) int
     venv_pop(v)
     let err_ret = block_returns(c, node_c(c, st), 0)
     let err_snap = vsnap_take(v)
-    emit_body(v, "(pop 1)")
+    emit_body_raw(v, "(pop 1)\n")
     pop_gf_imply(v, not_ok, !err_ret)
 
     if ok_ret && !err_ret {
@@ -2626,6 +2699,17 @@ fn init_param_syms(c Compiler, v VState, fnd int) int {
         }
         pc2 = ls_next(c, pc2)
         s2 = s2 + 1
+    }
+    let mut pc3 = node_a(c, fnd)
+    let mut s3 = 0
+    while pc3 >= 0 && s3 < 64
+        invariant s3 >= 0 && s3 <= 64
+        decreases 64 - s3
+    {
+        let pname3 = node_s(c, ls_val(c, pc3))
+        vset_int(v, 24500 + s3, venv_base_lookup(v, pname3))
+        pc3 = ls_next(c, pc3)
+        s3 = s3 + 1
     }
     return 0
 }
@@ -2743,7 +2827,7 @@ fn run_cex_query(c Compiler, v VState, fnd int, oi int, use_cvc5 bool) int {
     let dp = vget_str(v, 8200)
     let rpath = vget_str(v, 8202)
     let opath = vget_str(v, 8203)
-    if str_len(bp) == 0 || str_len(dp) == 0 || str_len(opath) == 0 { return 0 }
+    if str_len(bp) == 0 || str_len(dp) == 0 || str_len(opath) == 0 || str_len(rpath) == 0 { return 0 }
     if oi < 0 || oi >= 1024 { return 0 }
     let body_r = fs_read(bp)
     let decls_r = fs_read(dp)
@@ -2752,15 +2836,22 @@ fn run_cex_query(c Compiler, v VState, fnd int, oi int, use_cvc5 bool) int {
     let mut body_s = ""
     match body_r { ok(s) => { body_s = s } err(e) => { return 0 } }
     let query = build_cex_query_str(v, oi, decls_s, body_s)
-    write_file_str(rpath, query)
+    if write_file_str(rpath, query) != 0 { return 0 }
     if c.diag.len <= 11 { return 0 }
-    let mut cmd = ""
     if use_cvc5 && str_len(c.diag[11]) > 0 {
-        cmd = safe_cat4(c.diag[11], " --produce-models --tlimit=5000 --lang=smt2 ", rpath, safe_cat(" > ", opath))
-    } else {
-        cmd = safe_cat4(c.diag[8], " -T:5 -smt2 ", rpath, safe_cat(" > ", opath))
+        let mut args = slice_zeros_str(4)
+        args[0] = "--produce-models"
+        args[1] = "--tlimit=5000"
+        args[2] = "--lang=smt2"
+        args[3] = rpath
+        exec_argv_status(c.diag[11], args, opath, "")
+    } else if str_len(c.diag[8]) > 0 {
+        let mut args = slice_zeros_str(3)
+        args[0] = "-T:5"
+        args[1] = "-smt2"
+        args[2] = rpath
+        exec_argv_status(c.diag[8], args, opath, "")
     }
-    if str_len(cmd) > 0 { exec_cmd_status(cmd) }
     let rr = fs_read(opath)
     match rr {
         ok(s) => { collect_cex_diag(c, v, s) }
@@ -2891,13 +2982,15 @@ fn exec_z3_and_parse(c Compiler, v VState, fnd int, z3bin str, tsec int, rpath s
     ensures result.len >= 1024
 {
     let fname = node_s(c, fnd)
-    if str_len(opath) == 0 {
+    if str_len(opath) == 0 || str_len(z3bin) == 0 || str_len(rpath) == 0 {
         vset_int(v, 19, 1)
         return slice_zeros_str(1024)
     }
-    let cmd = safe_cat4(safe_cat4(z3bin, " -T:", int_to_str(tsec), " -smt2 "), rpath, " > ", opath)
-    let mut rc = -1
-    if str_len(cmd) > 0 { rc = exec_cmd_status(cmd) }
+    let mut args = slice_zeros_str(3)
+    args[0] = safe_cat("-T:", int_to_str(tsec))
+    args[1] = "-smt2"
+    args[2] = rpath
+    let rc = exec_argv_status(z3bin, args, opath, "")
     let out_r = fs_read(opath)
     let mut otxt = ""
     match out_r {
@@ -2908,7 +3001,7 @@ fn exec_z3_and_parse(c Compiler, v VState, fnd int, z3bin str, tsec int, rpath s
             return slice_zeros_str(1024)
         }
     }
-    if rc != 0 && rc != 1 { vset_int(v, 19, rc) } else { vset_int(v, 19, 0) }
+    vset_int(v, 19, rc)
     return parse_solver_results(otxt, oc)
 }
 
@@ -2917,13 +3010,16 @@ fn exec_cvc5_and_parse(c Compiler, v VState, fnd int, c5bin str, tms int, rpath 
     ensures result.len >= 1024
 {
     let fname = node_s(c, fnd)
-    if str_len(opath2) == 0 {
+    if str_len(opath2) == 0 || str_len(c5bin) == 0 || str_len(rpath) == 0 {
         vset_int(v, 19, 1)
         return slice_zeros_str(1024)
     }
-    let cmd2 = safe_cat4(safe_cat4(c5bin, " --incremental --tlimit=", int_to_str(tms), " --lang=smt2 "), rpath, " > ", safe_cat4(opath2, " 2>> ", opath2, ""))
-    let mut rc2 = -1
-    if str_len(cmd2) > 0 { rc2 = exec_cmd_status(cmd2) }
+    let mut args2 = slice_zeros_str(4)
+    args2[0] = "--incremental"
+    args2[1] = safe_cat("--tlimit=", int_to_str(tms))
+    args2[2] = "--lang=smt2"
+    args2[3] = rpath
+    let rc2 = exec_argv_status(c5bin, args2, opath2, opath2)
     let out_r2 = fs_read(opath2)
     let mut otxt2 = ""
     match out_r2 {
@@ -2934,7 +3030,7 @@ fn exec_cvc5_and_parse(c Compiler, v VState, fnd int, c5bin str, tms int, rpath 
             return slice_zeros_str(1024)
         }
     }
-    if rc2 != 0 && rc2 != 1 { vset_int(v, 19, rc2) } else { vset_int(v, 19, 0) }
+    vset_int(v, 19, rc2)
     return parse_solver_results(otxt2, oc)
 }
 
@@ -2946,13 +3042,15 @@ fn prepare_run_smt2(dp str, bp str, rpath str) bool {
     let mut btxt = ""
     match decl_r { ok(s) => { dtxt = s } err(e) => { return false } }
     match body_r { ok(s) => { btxt = s } err(e) => { return false } }
-    write_file_str(rpath, dtxt)
+    if write_file_str(rpath, dtxt) != 0 { return false }
     let ar = fs_append(rpath, btxt)
-    match ar { ok(b) => {} err(e) => {} }
-    return true
+    match ar {
+        ok(b) => { return b }
+        err(e) => { return false }
+    }
 }
 
-fn finish_solver_status(c Compiler, fnd int, dual bool, rc int, rc2 int, rm_v str) int {
+fn finish_solver_status(c Compiler, fnd int, dual bool, rc int, rc2 int, td str) int {
     let fname = node_s(c, fnd)
     if !has_err(c) {
         if rc != 0 {
@@ -2961,23 +3059,27 @@ fn finish_solver_status(c Compiler, fnd int, dual bool, rc int, rc2 int, rm_v st
             set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", safe_cat("cvc5 exited with status ", int_to_str(rc2)))
         }
     }
-    if str_len(rm_v) > 0 { exec_cmd_status(rm_v) }
+    if str_len(td) > 0 { fs_rmdir_tree(td) }
     return 0
 }
 
 fn run_solver_phase(c Compiler, v VState, fnd int, base str) int {
     let oc = vget_int(v, 4)
+    let td = vget_str(v, 8208)
     if oc > 1024 {
         set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, node_s(c, fnd), "", "verifier capacity exceeded: more than 1024 verification obligations in function")
+        if str_len(td) > 0 { fs_rmdir_tree(td) }
         return 0
     }
     if oc <= 0 || c.diag.len <= 11 {
+        if str_len(td) > 0 { fs_rmdir_tree(td) }
         return 0
     }
     let fname = node_s(c, fnd)
     let z3bin = c.diag[8]
     if str_len(z3bin) == 0 {
         set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "z3 binary path not configured")
+        if str_len(td) > 0 { fs_rmdir_tree(td) }
         return 0
     }
     let dp = vget_str(v, 8200)
@@ -2985,8 +3087,16 @@ fn run_solver_phase(c Compiler, v VState, fnd int, base str) int {
     let rpath = vget_str(v, 8202)
     let opath = vget_str(v, 8203)
     let opath2 = safe_cat(base, "_cvc5.txt")
-    if str_len(opath) == 0 || str_len(opath2) == 0 { return 0 }
-    if !prepare_run_smt2(dp, bp, rpath) { return 0 }
+    if str_len(opath) == 0 || str_len(opath2) == 0 {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "verifier temporary output path is empty")
+        if str_len(td) > 0 { fs_rmdir_tree(td) }
+        return 0
+    }
+    if !prepare_run_smt2(dp, bp, rpath) {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to prepare SMT-LIB2 verification script")
+        if str_len(td) > 0 { fs_rmdir_tree(td) }
+        return 0
+    }
     let mut tms = 5000
     if c.meta.len > 18 && c.meta[18] > 0 && c.meta[18] <= 600000 { tms = c.meta[18] }
     let mut tsec = (tms + 999) / 1000
@@ -3003,8 +3113,7 @@ fn run_solver_phase(c Compiler, v VState, fnd int, base str) int {
     if !has_err(c) {
         eval_obl_loop(c, v, fnd, oc, z3_st, cvc5_st, dual)
     }
-    let rm_v = safe_cat4(safe_cat4("rm -f ", dp, " ", bp), " ", rpath, safe_cat4(" ", opath, " ", opath2))
-    finish_solver_status(c, fnd, dual, rc, rc2, rm_v)
+    finish_solver_status(c, fnd, dual, rc, rc2, td)
     return 0
 }
 
@@ -3054,7 +3163,8 @@ fn trim_ws_first_line(s str) str {
 
 fn probe_solver_sanity(bin str, is_cvc5 bool, tag str) bool {
     if str_len(bin) == 0 { return false }
-    let pid_s = int_to_str(getpid())
+    let td = fs_mkdtemp("kerb_p_")
+    if str_len(td) == 0 { return false }
     let mut qi = 0
     while qi < 2
         invariant qi >= 0 && qi <= 2
@@ -3066,35 +3176,51 @@ fn probe_solver_sanity(bin str, is_cvc5 bool, tag str) bool {
             qtxt = "(set-logic ALL)\n(assert false)\n(check-sat)\n"
             want = "unsat"
         }
-        let qp = safe_cat4("/tmp/kerb_probe_", pid_s, tag, safe_cat(int_to_str(qi), ".smt2"))
-        let op = safe_cat4("/tmp/kerb_probe_", pid_s, tag, safe_cat(int_to_str(qi), ".out"))
-        write_file_str(qp, qtxt)
-        let mut cmd = safe_cat4(bin, " -T:5 -smt2 ", qp, safe_cat(" > ", op))
-        if is_cvc5 {
-            cmd = safe_cat4(bin, " --lang=smt2 --tlimit=5000 ", qp, safe_cat(" > ", op))
+        let qp = safe_cat4(td, "/p", tag, safe_cat(int_to_str(qi), ".smt2"))
+        let op = safe_cat4(td, "/p", tag, safe_cat(int_to_str(qi), ".out"))
+        if write_file_str(qp, qtxt) != 0 {
+            fs_rmdir_tree(td)
+            return false
         }
         let mut rc = -1
-        if str_len(cmd) > 0 { rc = exec_cmd_status(cmd) }
+        if is_cvc5 {
+            let mut args = slice_zeros_str(3)
+            args[0] = "--lang=smt2"
+            args[1] = "--tlimit=5000"
+            args[2] = qp
+            rc = exec_argv_status(bin, args, op, "")
+        } else {
+            let mut args = slice_zeros_str(3)
+            args[0] = "-T:5"
+            args[1] = "-smt2"
+            args[2] = qp
+            rc = exec_argv_status(bin, args, op, "")
+        }
         let mut got = ""
         if str_len(op) > 0 {
             let rr = fs_read(op)
             match rr { ok(s) => { got = trim_ws_first_line(s) } err(e) => { got = "" } }
         }
-        let rm = safe_cat4("rm -f ", qp, " ", op)
-        if str_len(rm) > 0 { exec_cmd_status(rm) }
-        if rc != 0 || got != want { return false }
+        if rc != 0 || got != want {
+            fs_rmdir_tree(td)
+            return false
+        }
         qi = qi + 1
     }
+    fs_rmdir_tree(td)
     return true
 }
 
 fn verify_function_z3(c Compiler, fnd int) int {
     let fname = node_s(c, fnd)
     let v = new_vstate()
-    let mut tid = 1
-    if c.meta.len > 13 && c.meta[13] >= 0 && c.meta[13] < 10000000 { tid = c.meta[13] + 1 }
-    if c.meta.len > 13 { c.meta[13] = tid }
-    let base = safe_cat4("/tmp/kerb_v_", int_to_str(getpid()), "_", int_to_str(tid))
+    let td = fs_mkdtemp("kerb_v_")
+    if str_len(td) == 0 {
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to create private verifier temporary directory")
+        return 0
+    }
+    let base = safe_cat(td, "/v")
+    vset_str(v, 8208, td)
     vset_str(v, 8200, safe_cat(base, "_decls.smt2"))
     vset_str(v, 8201, safe_cat(base, "_body.smt2"))
     vset_str(v, 8202, safe_cat(base, "_run.smt2"))
@@ -3102,9 +3228,12 @@ fn verify_function_z3(c Compiler, fnd int) int {
     vset_str(v, 8205, fname)
 
     let hdr_decls = "(declare-fun path_safe (Int Int) Bool)\n(declare-fun cmd_allowed (Int Int) Bool)\n(declare-fun argv_allowed (Int Int (Array Int Int) Int) Bool)\n(declare-fun arg_at_len (Int) Int)\n(declare-fun arg_at_id (Int) Int)\n(declare-fun str_byte_at (Int Int) Int)\n"
-    let hdr_defs = "(set-logic ALL)\n(define-fun KMIN () Int (- 9223372036854775808))\n(define-fun KMAX () Int 9223372036854775807)\n(define-fun kerb_abs ((x Int)) Int (ite (>= x 0) x (- x)))\n(define-fun kerb_tdiv ((a Int) (b Int)) Int (ite (xor (< a 0) (< b 0)) (- (div (kerb_abs a) (kerb_abs b))) (div (kerb_abs a) (kerb_abs b))))\n"
-    write_file_str(vget_str(v, 8200), safe_cat(hdr_defs, hdr_decls))
-    write_file_str(vget_str(v, 8201), "")
+    let hdr_defs = "(set-logic ALL)\n(define-fun KMIN () Int (- 9223372036854775808))\n(define-fun KMAX () Int 9223372036854775807)\n(define-fun kerb_i64 ((x Int)) Bool (and (>= x KMIN) (<= x KMAX)))\n(define-fun kerb_abs ((x Int)) Int (ite (>= x 0) x (- x)))\n(define-fun kerb_tdiv ((a Int) (b Int)) Int (ite (xor (< a 0) (< b 0)) (- (div (kerb_abs a) (kerb_abs b))) (div (kerb_abs a) (kerb_abs b))))\n"
+    if write_file_str(vget_str(v, 8200), safe_cat(hdr_defs, hdr_decls)) != 0 || write_file_str(vget_str(v, 8201), "") != 0 {
+        fs_rmdir_tree(td)
+        set_err(c, 3, node_file(c, fnd), node_line(c, fnd), 1, fname, "", "failed to write verifier SMT-LIB2 scratch files")
+        return 0
+    }
 
     init_param_syms(c, v, fnd)
     assume_fn_requires(c, v, fnd)
@@ -3112,8 +3241,7 @@ fn verify_function_z3(c Compiler, fnd int) int {
         check_verif_block(c, v, node_d(c, fnd), true, 0)
     }
     if check_v_fatal(c, v, fnd) {
-        let rm_f = safe_cat4("rm -f ", vget_str(v, 8200), " ", vget_str(v, 8201))
-        if str_len(rm_f) > 0 { exec_cmd_status(rm_f) }
+        fs_rmdir_tree(td)
         return 0
     }
     run_solver_phase(c, v, fnd, base)
@@ -3121,33 +3249,1838 @@ fn verify_function_z3(c Compiler, fnd int) int {
     return 0
 }
 
-fn verify_program(c Compiler) int {
-    if c.meta.len <= 9 || c.diag.len <= 11 { return 0 }
-    compute_may_mutate(c)
-    if has_err(c) { return 0 }
-    if !probe_solver_sanity(c.diag[8], false, "_z3_") {
-        set_err(c, 3, "<program>", 1, 1, "<z3>", "z3 sanity probe failed", "z3 solver binary failed SMT-LIB2 sanity probe (sat/unsat)")
-        return 0
+// Phase 1 Tamper-Resistant Per-Function Proof Cache (v3.0)
+
+fn u32_norm(v int) int
+    ensures result >= 0 && result <= 4294967295
+{
+    let mut r = v % 4294967296
+    if r < 0 { r = r + 4294967296 }
+    return r
+}
+
+fn u32_add(a int, b int) int
+    requires a >= 0 && a <= 4294967295 && b >= 0 && b <= 4294967295
+    ensures result >= 0 && result <= 4294967295
+{
+    return (a + b) % 4294967296
+}
+
+fn u32_rotr(x int, n int) int
+    requires x >= 0 && x <= 4294967295 && n >= 0 && n <= 32
+    ensures result >= 0 && result <= 4294967295
+{
+    let mut r = x
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && r >= 0 && r <= 4294967295
+        decreases n - i
+    {
+        let bit = r % 2
+        r = r / 2
+        if bit == 1 { r = r + 2147483648 }
+        i = i + 1
     }
-    if c.meta.len > 27 && c.meta[27] != 0 {
-        if !probe_solver_sanity(c.diag[11], true, "_c5_") {
-            set_err(c, 3, "<program>", 1, 1, "<dual-solver>", "dual-solver requires cvc5", "cvc5 solver binary was not found or failed SMT-LIB2 sanity probe (sat/unsat)")
+    return r
+}
+
+fn u32_shr(x int, n int) int
+    requires x >= 0 && x <= 4294967295 && n >= 0 && n <= 32
+    ensures result >= 0 && result <= 4294967295
+{
+    let mut r = x
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && r >= 0 && r <= 4294967295
+        decreases n - i
+    {
+        r = r / 2
+        i = i + 1
+    }
+    return r
+}
+
+fn u32_xor3(a int, b int, cc int) int
+    requires a >= 0 && a <= 4294967295 && b >= 0 && b <= 4294967295 && cc >= 0 && cc <= 4294967295
+    ensures result >= 0 && result <= 4294967295
+{
+    let mut x = a
+    let mut y = b
+    let mut z = cc
+    let mut res = 0
+    let mut i = 0
+    while i < 32
+        invariant i >= 0 && i <= 32 && x >= 0 && x <= 4294967295 && y >= 0 && y <= 4294967295 && z >= 0 && z <= 4294967295 && res >= 0 && res <= 4294967295
+        decreases 32 - i
+    {
+        let bx = x % 2
+        let by = y % 2
+        let bz = z % 2
+        x = x / 2
+        y = y / 2
+        z = z / 2
+        res = res / 2
+        if (bx + by + bz) % 2 == 1 { res = res + 2147483648 }
+        i = i + 1
+    }
+    return res
+}
+
+fn u32_ch(x int, y int, z int) int
+    requires x >= 0 && x <= 4294967295 && y >= 0 && y <= 4294967295 && z >= 0 && z <= 4294967295
+    ensures result >= 0 && result <= 4294967295
+{
+    let mut a = x
+    let mut b = y
+    let mut cc = z
+    let mut res = 0
+    let mut i = 0
+    while i < 32
+        invariant i >= 0 && i <= 32 && a >= 0 && a <= 4294967295 && b >= 0 && b <= 4294967295 && cc >= 0 && cc <= 4294967295 && res >= 0 && res <= 4294967295
+        decreases 32 - i
+    {
+        let ba = a % 2
+        let bb = b % 2
+        let bc = cc % 2
+        a = a / 2
+        b = b / 2
+        cc = cc / 2
+        res = res / 2
+        if (ba == 1 && bb == 1) || (ba == 0 && bc == 1) { res = res + 2147483648 }
+        i = i + 1
+    }
+    return res
+}
+
+fn u32_maj(x int, y int, z int) int
+    requires x >= 0 && x <= 4294967295 && y >= 0 && y <= 4294967295 && z >= 0 && z <= 4294967295
+    ensures result >= 0 && result <= 4294967295
+{
+    let mut a = x
+    let mut b = y
+    let mut cc = z
+    let mut res = 0
+    let mut i = 0
+    while i < 32
+        invariant i >= 0 && i <= 32 && a >= 0 && a <= 4294967295 && b >= 0 && b <= 4294967295 && cc >= 0 && cc <= 4294967295 && res >= 0 && res <= 4294967295
+        decreases 32 - i
+    {
+        let ba = a % 2
+        let bb = b % 2
+        let bc = cc % 2
+        a = a / 2
+        b = b / 2
+        cc = cc / 2
+        res = res / 2
+        if ba + bb + bc >= 2 { res = res + 2147483648 }
+        i = i + 1
+    }
+    return res
+}
+
+fn sha_init_k(c Compiler) int {
+    set_int(c, 1058200, 1116352408)
+    set_int(c, 1058201, 1899447441)
+    set_int(c, 1058202, 3049323471)
+    set_int(c, 1058203, 3921009573)
+    set_int(c, 1058204, 961987163)
+    set_int(c, 1058205, 1508970993)
+    set_int(c, 1058206, 2453635748)
+    set_int(c, 1058207, 2870763221)
+    set_int(c, 1058208, 3624381080)
+    set_int(c, 1058209, 310598401)
+    set_int(c, 1058210, 607225278)
+    set_int(c, 1058211, 1426881987)
+    set_int(c, 1058212, 1925078388)
+    set_int(c, 1058213, 2162078206)
+    set_int(c, 1058214, 2614888103)
+    set_int(c, 1058215, 3248222580)
+    set_int(c, 1058216, 3835390401)
+    set_int(c, 1058217, 4022224774)
+    set_int(c, 1058218, 264347078)
+    set_int(c, 1058219, 604807628)
+    set_int(c, 1058220, 770255983)
+    set_int(c, 1058221, 1249150122)
+    set_int(c, 1058222, 1555081692)
+    set_int(c, 1058223, 1996064986)
+    set_int(c, 1058224, 2554220882)
+    set_int(c, 1058225, 2821834349)
+    set_int(c, 1058226, 2952996808)
+    set_int(c, 1058227, 3210313671)
+    set_int(c, 1058228, 3336571891)
+    set_int(c, 1058229, 3584528711)
+    set_int(c, 1058230, 113926993)
+    set_int(c, 1058231, 338241895)
+    set_int(c, 1058232, 666307205)
+    set_int(c, 1058233, 773529912)
+    set_int(c, 1058234, 1294757372)
+    set_int(c, 1058235, 1396182291)
+    set_int(c, 1058236, 1695183700)
+    set_int(c, 1058237, 1986661051)
+    set_int(c, 1058238, 2177026350)
+    set_int(c, 1058239, 2456956037)
+    set_int(c, 1058240, 2730485921)
+    set_int(c, 1058241, 2820302411)
+    set_int(c, 1058242, 3259730800)
+    set_int(c, 1058243, 3345764771)
+    set_int(c, 1058244, 3516065817)
+    set_int(c, 1058245, 3600352804)
+    set_int(c, 1058246, 4094571909)
+    set_int(c, 1058247, 275423344)
+    set_int(c, 1058248, 430227734)
+    set_int(c, 1058249, 506948616)
+    set_int(c, 1058250, 659060556)
+    set_int(c, 1058251, 883997877)
+    set_int(c, 1058252, 958139571)
+    set_int(c, 1058253, 1322822218)
+    set_int(c, 1058254, 1537002063)
+    set_int(c, 1058255, 1747873779)
+    set_int(c, 1058256, 1955562222)
+    set_int(c, 1058257, 2024104815)
+    set_int(c, 1058258, 2227730452)
+    set_int(c, 1058259, 2361852424)
+    set_int(c, 1058260, 2428436474)
+    set_int(c, 1058261, 2756734187)
+    set_int(c, 1058262, 3204031479)
+    set_int(c, 1058263, 3329325298)
+    if c.strs.len > 356256 && str_len(get_str(c, 356000)) == 0 {
+        let mut bi = 0
+        while bi < 256
+            invariant bi >= 0 && bi <= 256 && c.strs.len > 356256
+            decreases 256 - bi
+        {
+            set_str(c, 356000 + bi, safe_cat(hex_nibble(bi / 16), hex_nibble(bi % 16)))
+            bi = bi + 1
+        }
+    }
+    return 0
+}
+
+fn sha_reset(c Compiler) int {
+    set_int(c, 1058064, 1779033703)
+    set_int(c, 1058065, 3144134277)
+    set_int(c, 1058066, 1013904242)
+    set_int(c, 1058067, 2773480762)
+    set_int(c, 1058068, 1359893119)
+    set_int(c, 1058069, 2600822924)
+    set_int(c, 1058070, 528734635)
+    set_int(c, 1058071, 1541459225)
+    set_int(c, 1058072, 0)
+    set_int(c, 1058073, 0)
+    return 0
+}
+
+fn sha_byte_norm(v int) int
+    ensures result >= 0 && result <= 255
+{
+    let mut r = v % 256
+    if r < 0 { r = r + 256 }
+    return r
+}
+
+fn sha_compress_block(c Compiler) int {
+    let mut j = 0
+    while j < 16
+        invariant j >= 0 && j <= 16
+        decreases 16 - j
+    {
+        let b0 = sha_byte_norm(get_int(c, 1058000 + j * 4))
+        let b1 = sha_byte_norm(get_int(c, 1058000 + j * 4 + 1))
+        let b2 = sha_byte_norm(get_int(c, 1058000 + j * 4 + 2))
+        let b3 = sha_byte_norm(get_int(c, 1058000 + j * 4 + 3))
+        set_int(c, 1058100 + j, ((b0 * 256 + b1) * 256 + b2) * 256 + b3)
+        j = j + 1
+    }
+    let mut t = 16
+    while t < 64
+        invariant t >= 16 && t <= 64
+        decreases 64 - t
+    {
+        let w15 = u32_norm(get_int(c, 1058100 + t - 15))
+        let w2 = u32_norm(get_int(c, 1058100 + t - 2))
+        let w16 = u32_norm(get_int(c, 1058100 + t - 16))
+        let w7 = u32_norm(get_int(c, 1058100 + t - 7))
+        let s0 = u32_xor3(u32_rotr(w15, 7), u32_rotr(w15, 18), u32_shr(w15, 3))
+        let s1 = u32_xor3(u32_rotr(w2, 17), u32_rotr(w2, 19), u32_shr(w2, 10))
+        set_int(c, 1058100 + t, u32_add(u32_add(w16, s0), u32_add(w7, s1)))
+        t = t + 1
+    }
+    let mut a = u32_norm(get_int(c, 1058064))
+    let mut b = u32_norm(get_int(c, 1058065))
+    let mut cc = u32_norm(get_int(c, 1058066))
+    let mut d = u32_norm(get_int(c, 1058067))
+    let mut e = u32_norm(get_int(c, 1058068))
+    let mut f = u32_norm(get_int(c, 1058069))
+    let mut g = u32_norm(get_int(c, 1058070))
+    let mut hh = u32_norm(get_int(c, 1058071))
+    let mut i = 0
+    while i < 64
+        invariant i >= 0 && i <= 64 && a >= 0 && a <= 4294967295 && b >= 0 && b <= 4294967295 && cc >= 0 && cc <= 4294967295 && d >= 0 && d <= 4294967295 && e >= 0 && e <= 4294967295 && f >= 0 && f <= 4294967295 && g >= 0 && g <= 4294967295 && hh >= 0 && hh <= 4294967295
+        decreases 64 - i
+    {
+        let s1 = u32_xor3(u32_rotr(e, 6), u32_rotr(e, 11), u32_rotr(e, 25))
+        let ch = u32_ch(e, f, g)
+        let ki = u32_norm(get_int(c, 1058200 + i))
+        let wi = u32_norm(get_int(c, 1058100 + i))
+        let t1 = u32_add(u32_add(hh, s1), u32_add(ch, u32_add(ki, wi)))
+        let s0 = u32_xor3(u32_rotr(a, 2), u32_rotr(a, 13), u32_rotr(a, 22))
+        let maj = u32_maj(a, b, cc)
+        let t2 = u32_add(s0, maj)
+        hh = g
+        g = f
+        f = e
+        e = u32_add(d, t1)
+        d = cc
+        cc = b
+        b = a
+        a = u32_add(t1, t2)
+        i = i + 1
+    }
+    set_int(c, 1058064, u32_add(u32_norm(get_int(c, 1058064)), a))
+    set_int(c, 1058065, u32_add(u32_norm(get_int(c, 1058065)), b))
+    set_int(c, 1058066, u32_add(u32_norm(get_int(c, 1058066)), cc))
+    set_int(c, 1058067, u32_add(u32_norm(get_int(c, 1058067)), d))
+    set_int(c, 1058068, u32_add(u32_norm(get_int(c, 1058068)), e))
+    set_int(c, 1058069, u32_add(u32_norm(get_int(c, 1058069)), f))
+    set_int(c, 1058070, u32_add(u32_norm(get_int(c, 1058070)), g))
+    set_int(c, 1058071, u32_add(u32_norm(get_int(c, 1058071)), hh))
+    return 0
+}
+
+fn sha_feed_byte(c Compiler, b int) int
+    requires b >= 0 && b <= 255
+{
+    let mut idx = get_int(c, 1058072)
+    if idx < 0 || idx >= 64 { idx = 0 }
+    set_int(c, 1058000 + idx, b)
+    let tot = get_int(c, 1058073)
+    if tot >= 0 && tot < 1000000000 { set_int(c, 1058073, tot + 1) }
+    if idx + 1 >= 64 {
+        set_int(c, 1058072, 0)
+        sha_compress_block(c)
+    } else {
+        set_int(c, 1058072, idx + 1)
+    }
+    return 0
+}
+
+fn sha_feed(c Compiler, s str) int {
+    let n = str_len(s)
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        sha_feed_byte(c, str_byte_at(s, i))
+        i = i + 1
+    }
+    return 0
+}
+
+fn sha_feed_uint_rec(c Compiler, v int, depth int) int
+    requires v >= 0 && depth >= 0 && depth <= 24
+    decreases 24 - depth
+{
+    if v >= 10 && depth < 24 {
+        sha_feed_uint_rec(c, v / 10, depth + 1)
+    }
+    sha_feed_byte(c, 48 + (v % 10))
+    return 0
+}
+
+fn sha_feed_uint(c Compiler, v int) int {
+    if v < 0 {
+        sha_feed_byte(c, 45)
+        if v == -9223372036854775807 - 1 {
+            return sha_feed(c, "9223372036854775808")
+        }
+        return sha_feed_uint_rec(c, -v, 0)
+    }
+    return sha_feed_uint_rec(c, v, 0)
+}
+
+fn sha_feed_json_str(c Compiler, s str) int {
+    sha_feed_byte(c, 34)
+    let n = str_len(s)
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        let b = str_byte_at(s, i)
+        if b == 34 { sha_feed(c, "\\\"") }
+        else if b == 92 { sha_feed(c, "\\\\") }
+        else if b == 10 { sha_feed(c, "\\n") }
+        else if b == 9 { sha_feed(c, "\\t") }
+        else if b == 13 { sha_feed(c, "\\r") }
+        else { sha_feed_byte(c, b) }
+        i = i + 1
+    }
+    sha_feed_byte(c, 34)
+    return 0
+}
+
+fn hex_nibble(d int) str {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    if d == 9 { return "9" }
+    if d == 10 { return "a" }
+    if d == 11 { return "b" }
+    if d == 12 { return "c" }
+    if d == 13 { return "d" }
+    if d == 14 { return "e" }
+    return "f"
+}
+
+fn u32_to_hex(c Compiler, v int) str
+    requires v >= 0 && v <= 4294967295
+{
+    let b3 = get_str(c, 356000 + (v / 16777216) % 256)
+    let b2 = get_str(c, 356000 + (v / 65536) % 256)
+    let b1 = get_str(c, 356000 + (v / 256) % 256)
+    let b0 = get_str(c, 356000 + v % 256)
+    return safe_cat4(b3, b2, b1, b0)
+}
+
+fn sha_finish(c Compiler) str {
+    let mut tot = get_int(c, 1058073)
+    if tot < 0 || tot > 1000000000 { tot = 0 }
+    sha_feed_byte(c, 128)
+    let mut pad = 0
+    while get_int(c, 1058072) != 56 && pad < 64
+        invariant pad >= 0 && pad <= 64
+        decreases 64 - pad
+    {
+        sha_feed_byte(c, 0)
+        pad = pad + 1
+    }
+    let mut bl = tot * 8
+    let mut lbytes = slice_zeros_int(8)
+    let mut bi = 7
+    while bi >= 0
+        invariant bi >= -1 && bi <= 7 && bl >= 0 && lbytes.len >= 8
+        decreases bi + 1
+    {
+        lbytes[bi] = bl % 256
+        bl = bl / 256
+        bi = bi - 1
+    }
+    let mut fi = 0
+    while fi < 8
+        invariant fi >= 0 && fi <= 8 && lbytes.len >= 8
+        decreases 8 - fi
+    {
+        let lb = sha_byte_norm(lbytes[fi])
+        sha_feed_byte(c, lb)
+        fi = fi + 1
+    }
+    let h0 = u32_to_hex(c, u32_norm(get_int(c, 1058064)))
+    let h1 = u32_to_hex(c, u32_norm(get_int(c, 1058065)))
+    let h2 = u32_to_hex(c, u32_norm(get_int(c, 1058066)))
+    let h3 = u32_to_hex(c, u32_norm(get_int(c, 1058067)))
+    let h4 = u32_to_hex(c, u32_norm(get_int(c, 1058068)))
+    let h5 = u32_to_hex(c, u32_norm(get_int(c, 1058069)))
+    let h6 = u32_to_hex(c, u32_norm(get_int(c, 1058070)))
+    let h7 = u32_to_hex(c, u32_norm(get_int(c, 1058071)))
+    return safe_cat(safe_cat4(h0, h1, h2, h3), safe_cat4(h4, h5, h6, h7))
+}
+
+fn v_json_escape(s str) str {
+    let n = str_len(s)
+    let mut out = "\""
+    let mut start = 0
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && start >= 0 && start <= i
+        decreases n - i
+    {
+        let b = str_byte_at(s, i)
+        if b == 34 || b == 92 || b == 10 || b == 9 || b == 13 {
+            if i > start { out = safe_cat(out, str_slice(s, start, i)) }
+            if b == 34 { out = safe_cat(out, "\\\"") }
+            else if b == 92 { out = safe_cat(out, "\\\\") }
+            else if b == 10 { out = safe_cat(out, "\\n") }
+            else if b == 9 { out = safe_cat(out, "\\t") }
+            else { out = safe_cat(out, "\\r") }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start == 0 { return safe_cat3("\"", s, "\"") }
+    if n > start { out = safe_cat(out, str_slice(s, start, n)) }
+    return safe_cat(out, "\"")
+}
+
+fn v_str_ends_with(s str, suf str) bool {
+    let sn = str_len(s)
+    let tn = str_len(suf)
+    if sn < tn { return false }
+    return str_slice(s, sn - tn, sn) == suf
+}
+
+fn v_strip_trailing_sep(p str) str {
+    let mut n = str_len(p)
+    while n > 1 && (str_byte_at(p, n - 1) == 47 || str_byte_at(p, n - 1) == 92)
+        invariant n >= 0 && n <= str_len(p)
+        decreases n
+    {
+        n = n - 1
+    }
+    return str_slice(p, 0, n)
+}
+
+fn v_is_win32_host() bool {
+    let os_r = env_get("OS")
+    match os_r {
+        ok(v) => { if v == "Windows_NT" { return true } }
+        err(e) => {}
+    }
+    let mut args = slice_zeros_str(1)
+    args[0] = "-s"
+    let ur = exec_argv("uname", args)
+    match ur {
+        ok(s) => {
+            if pkg_str_starts_with(s, "MINGW") || pkg_str_starts_with(s, "MSYS") || pkg_str_starts_with(s, "CYGWIN") {
+                return true
+            }
+        }
+        err(e) => {}
+    }
+    return false
+}
+
+fn path_has_kerb_segment(p str) bool {
+    let n = str_len(p)
+    let mut start = 0
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && start >= 0 && start <= i
+        decreases n - i
+    {
+        if str_byte_at(p, i) == 47 || str_byte_at(p, i) == 92 {
+            if i - start == 5 && str_slice(p, start, i) == ".kerb" { return true }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return n - start == 5 && str_slice(p, start, n) == ".kerb"
+}
+
+fn resolve_cache_dir(allow_ov bool) str {
+    if allow_ov {
+        let ov = env_get("KERB_CACHE_DIR")
+        match ov {
+            ok(v) => {
+                let tv = pkg_trim(v)
+                if str_len(tv) > 0 && !path_has_kerb_segment(tv) { return tv }
+            }
+            err(e) => {}
+        }
+    }
+    if v_is_win32_host() {
+        let la = env_get("LOCALAPPDATA")
+        match la {
+            ok(v) => {
+                let tv = v_strip_trailing_sep(pkg_trim(v))
+                if str_len(tv) > 0 { return safe_cat(tv, "\\kerb\\cache\\v1") }
+            }
+            err(e) => {}
+        }
+        let up = env_get("USERPROFILE")
+        match up {
+            ok(v) => {
+                let tv = v_strip_trailing_sep(pkg_trim(v))
+                if str_len(tv) > 0 { return safe_cat(tv, "\\AppData\\Local\\kerb\\cache\\v1") }
+            }
+            err(e) => {}
+        }
+        return ""
+    }
+    let xdg = env_get("XDG_CACHE_HOME")
+    match xdg {
+        ok(v) => {
+            let tv = pkg_trim(v)
+            if str_len(tv) > 0 && str_byte_at(tv, 0) == 47 && !path_has_kerb_segment(tv) {
+                return safe_cat(v_strip_trailing_sep(tv), "/kerb/v1")
+            }
+        }
+        err(e) => {}
+    }
+    let hm = env_get("HOME")
+    match hm {
+        ok(v) => {
+            let tv = pkg_trim(v)
+            if str_len(tv) > 0 {
+                return safe_cat(v_strip_trailing_sep(tv), "/.cache/kerb/v1")
+            }
+        }
+        err(e) => {}
+    }
+    return ""
+}
+
+fn is_hex64(s str) bool {
+    if str_len(s) != 64 { return false }
+    let mut i = 0
+    while i < 64
+        invariant i >= 0 && i <= 64
+        decreases 64 - i
+    {
+        let ch = str_byte_at(s, i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn json_skip_ws(s str, n int, p int) int
+    requires n == str_len(s) && p >= 0 && p <= n
+    ensures result >= p && result <= n
+{
+    let mut i = p
+    while i < n && (str_byte_at(s, i) == 32 || str_byte_at(s, i) == 9 || str_byte_at(s, i) == 10 || str_byte_at(s, i) == 13)
+        invariant i >= p && i <= n
+        decreases n - i
+    {
+        i = i + 1
+    }
+    return i
+}
+
+fn json_parse_pos_str(s str) int {
+    let n = str_len(s)
+    if n == 0 || n > 9 { return -1 }
+    let mut val = 0
+    let mut i = 0
+    while i < n
+        invariant i >= 0 && i <= n && val >= 0 && val <= 1000000000
+        decreases n - i
+    {
+        let d = str_byte_at(s, i) - 48
+        if d < 0 || d > 9 || val >= 100000000 { return -1 }
+        val = val * 10 + d
+        i = i + 1
+    }
+    return val
+}
+
+fn json_parse_str(s str, n int, p int) Slice<str>
+    requires n == str_len(s) && p >= 0 && p <= n
+    ensures result.len >= 2
+{
+    let mut out = slice_zeros_str(2)
+    out[0] = "-1"
+    if p >= n || str_byte_at(s, p) != 34 { return out }
+    let mut i = p + 1
+    let mut start = i
+    let mut val = ""
+    while i < n
+        invariant i >= p + 1 && i <= n && start >= p + 1 && start <= i && out.len >= 2
+        decreases n - i
+    {
+        let ch = str_byte_at(s, i)
+        if ch == 34 {
+            if i > start {
+                if str_len(val) == 0 { val = str_slice(s, start, i) }
+                else { val = safe_cat(val, str_slice(s, start, i)) }
+            }
+            out[0] = int_to_str(i + 1)
+            out[1] = val
+            return out
+        }
+        if ch < 32 { return out }
+        if ch == 92 {
+            if i > start { val = safe_cat(val, str_slice(s, start, i)) }
+            if i + 1 >= n { return out }
+            let esc = str_byte_at(s, i + 1)
+            if esc == 34 { val = safe_cat(val, "\"") }
+            else if esc == 92 { val = safe_cat(val, "\\") }
+            else if esc == 47 { val = safe_cat(val, "/") }
+            else if esc == 110 { val = safe_cat(val, "\n") }
+            else if esc == 116 { val = safe_cat(val, "\t") }
+            else { return out }
+            i = i + 2
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn json_parse_solvers(s str, n int, p int, dual bool) int
+    requires n == str_len(s) && p >= 0 && p <= n
+{
+    if p >= n || str_byte_at(s, p) != 91 { return -1 }
+    let mut cur = json_skip_ws(s, n, p + 1)
+    let r1 = json_parse_str(s, n, cur)
+    let p1 = json_parse_pos_str(r1[0])
+    if p1 < 0 || p1 > n || r1[1] != "z3" { return -1 }
+    cur = json_skip_ws(s, n, p1)
+    if !dual {
+        if cur < n && str_byte_at(s, cur) == 93 { return cur + 1 }
+        return -1
+    }
+    if cur >= n || str_byte_at(s, cur) != 44 { return -1 }
+    cur = json_skip_ws(s, n, cur + 1)
+    let r2 = json_parse_str(s, n, cur)
+    let p2 = json_parse_pos_str(r2[0])
+    if p2 < 0 || p2 > n || r2[1] != "cvc5" { return -1 }
+    cur = json_skip_ws(s, n, p2)
+    if cur < n && str_byte_at(s, cur) == 93 { return cur + 1 }
+    return -1
+}
+
+fn cache_read_verified(cache_dir str, key str, version str, dual bool, fn_name str) bool {
+    if str_len(cache_dir) == 0 || !is_hex64(key) || str_len(fn_name) == 0 { return false }
+    if fs_is_symlink(cache_dir) { return false }
+    let path = safe_cat4(cache_dir, "/", key, ".json")
+    if str_len(path) == 0 || fs_is_symlink(path) || fs_is_dir(path) { return false }
+    let rr = fs_read(path)
+    let mut s = ""
+    match rr {
+        ok(txt) => { s = txt }
+        err(e) => { return false }
+    }
+    let n = str_len(s)
+    if n == 0 || n > 65536 { return false }
+    let mut p = json_skip_ws(s, n, 0)
+    if p >= n || str_byte_at(s, p) != 123 { return false }
+    p = json_skip_ws(s, n, p + 1)
+    let mut seen_ver = false
+    let mut seen_key = false
+    let mut seen_fn = false
+    let mut seen_sol = false
+    let mut seen_st = false
+    let mut got_ver = ""
+    let mut got_key = ""
+    let mut got_fn = ""
+    let mut got_st = ""
+    let mut pairs = 0
+    if p < n && str_byte_at(s, p) == 125 { return false }
+    while p < n && pairs < 16
+        invariant p >= 0 && p <= n && pairs >= 0 && pairs <= 16
+        decreases 16 - pairs
+    {
+        let kr = json_parse_str(s, n, p)
+        let kp = json_parse_pos_str(kr[0])
+        if kp < 0 || kp > n { return false }
+        let kname = kr[1]
+        p = json_skip_ws(s, n, kp)
+        if p >= n || str_byte_at(s, p) != 58 { return false }
+        p = json_skip_ws(s, n, p + 1)
+        if kname == "solvers" {
+            if seen_sol { return false }
+            let np = json_parse_solvers(s, n, p, dual)
+            if np < 0 || np > n { return false }
+            seen_sol = true
+            p = np
+        } else {
+            let vr = json_parse_str(s, n, p)
+            let vp = json_parse_pos_str(vr[0])
+            if vp < 0 || vp > n { return false }
+            if kname == "version" {
+                if seen_ver { return false }
+                seen_ver = true
+                got_ver = vr[1]
+            } else if kname == "key" {
+                if seen_key { return false }
+                seen_key = true
+                got_key = vr[1]
+            } else if kname == "function" {
+                if seen_fn { return false }
+                seen_fn = true
+                got_fn = vr[1]
+            } else if kname == "status" {
+                if seen_st { return false }
+                seen_st = true
+                got_st = vr[1]
+            } else {
+                return false
+            }
+            p = vp
+        }
+        pairs = pairs + 1
+        p = json_skip_ws(s, n, p)
+        if p < n && str_byte_at(s, p) == 125 {
+            let tail = json_skip_ws(s, n, p + 1)
+            if tail != n { return false }
+            return seen_ver && seen_key && seen_fn && seen_sol && seen_st && got_key == key && got_st == "verified" && got_ver == version && got_fn == fn_name
+        }
+        if p >= n || str_byte_at(s, p) != 44 { return false }
+        p = json_skip_ws(s, n, p + 1)
+    }
+    return false
+}
+
+fn cache_write_verified(cache_dir str, key str, version str, dual bool, fn_name str) int {
+    if str_len(cache_dir) == 0 || !is_hex64(key) || str_len(fn_name) == 0 { return 0 }
+    if fs_is_symlink(cache_dir) { return 0 }
+    if fs_mkdir(cache_dir) != 0 { return 0 }
+    let tmp_path = safe_cat4(cache_dir, "/.tmp_", key, safe_cat3("_", int_to_str(getpid()), ".json"))
+    let final_path = safe_cat4(cache_dir, "/", key, ".json")
+    if str_len(tmp_path) == 0 || str_len(final_path) == 0 { return 0 }
+    let mut sol_s = "[\"z3\"]"
+    if dual { sol_s = "[\"z3\", \"cvc5\"]" }
+    let mut txt = safe_cat4("{\"version\": ", v_json_escape(version), ", \"key\": ", v_json_escape(key))
+    txt = safe_cat4(txt, ", \"function\": ", v_json_escape(fn_name), safe_cat3(", \"solvers\": ", sol_s, ", \"status\": \"verified\"}\n"))
+    let wr = fs_write(tmp_path, txt)
+    match wr {
+        ok(b) => {
+            if !b {
+                fs_unlink(tmp_path)
+                return 0
+            }
+        }
+        err(e) => {
+            fs_unlink(tmp_path)
             return 0
         }
     }
+    if fs_rename(tmp_path, final_path) != 0 {
+        fs_unlink(tmp_path)
+    }
+    return 0
+}
+
+fn cache_scan_dir(cache_dir str, do_clear bool) Slice<int>
+    ensures result.len >= 2
+{
+    let mut res = slice_zeros_int(2)
+    if str_len(cache_dir) == 0 || fs_is_symlink(cache_dir) || !fs_is_dir(cache_dir) {
+        return res
+    }
+    let lr = fs_list_dir(cache_dir)
+    let mut listing = ""
+    match lr {
+        ok(s) => { listing = s }
+        err(e) => { return res }
+    }
+    let n = str_len(listing)
+    let mut p = 0
+    let mut steps = 0
+    let mut cnt = 0
+    let mut tot_sz = 0
+    while p < n && steps < 65536
+        invariant p >= 0 && p <= n && steps >= 0 && steps <= 65536 && cnt >= 0 && cnt <= steps && tot_sz >= 0 && tot_sz <= 10000000000000 && res.len >= 2
+        decreases n - p
+    {
+        let nl = find_line_end(listing, n, p)
+        let name = pkg_trim(str_slice(listing, p, nl))
+        if str_len(name) > 0 && v_str_ends_with(name, ".json") {
+            let is_tmp = pkg_str_starts_with(name, ".tmp_")
+            let fp = safe_cat3(cache_dir, "/", name)
+            if str_len(fp) > 0 && !fs_is_symlink(fp) && !fs_is_dir(fp) {
+                if !is_tmp {
+                    let mut sz = 0
+                    let rr = fs_read(fp)
+                    match rr {
+                        ok(txt) => { sz = str_len(txt) }
+                        err(e) => { sz = 0 }
+                    }
+                    if sz < 0 || sz > 100000000 { sz = 0 }
+                    if do_clear {
+                        if fs_unlink(fp) == 0 {
+                            cnt = cnt + 1
+                            if tot_sz <= 9000000000000 { tot_sz = tot_sz + sz }
+                        }
+                    } else {
+                        cnt = cnt + 1
+                        if tot_sz <= 9000000000000 { tot_sz = tot_sz + sz }
+                    }
+                } else if do_clear {
+                    fs_unlink(fp)
+                }
+            }
+        }
+        if nl < n { p = nl + 1 } else { p = n }
+        steps = steps + 1
+    }
+    res[0] = cnt
+    res[1] = tot_sz
+    return res
+}
+
+fn v_hash_type_sub(c Compiler, tn int, depth int) int
+    requires depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2 + 1
+{
+    return v_hash_type(c, tn, depth)
+}
+
+fn v_hash_type(c Compiler, tn int, depth int) int
+    requires depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2
+{
+    if tn < 0 || depth >= 32 { return sha_feed(c, "?") }
+    let k = node_kind(c, tn)
+    if k == 100 || k == 104 { return sha_feed(c, node_s(c, tn)) }
+    if k == 101 { return sha_feed(c, "Weights") }
+    if k == 102 {
+        sha_feed(c, "Slice<")
+        v_hash_type_sub(c, node_a(c, tn), depth + 1)
+        return sha_feed(c, ">")
+    }
+    if k == 103 {
+        sha_feed(c, "ToolResult<")
+        v_hash_type_sub(c, node_a(c, tn), depth + 1)
+        return sha_feed(c, ">")
+    }
+    if k == 105 {
+        sha_feed(c, "Tensor<")
+        sha_feed(c, node_s(c, tn))
+        sha_feed(c, ",[")
+        let mut dc = node_a(c, tn)
+        let mut first = true
+        let mut steps = 0
+        while dc >= 0 && steps < 8
+            invariant steps >= 0 && steps <= 8
+            decreases 8 - steps
+        {
+            if !first { sha_feed_byte(c, 44) }
+            let dnd = ls_val(c, dc)
+            if node_kind(c, dnd) == 106 {
+                sha_feed(c, "id:")
+            } else {
+                sha_feed(c, "int:")
+            }
+            sha_feed(c, node_s(c, dnd))
+            first = false
+            dc = ls_next(c, dc)
+            steps = steps + 1
+        }
+        return sha_feed(c, "]>")
+    }
+    return sha_feed(c, "?")
+}
+
+fn v_hash_expr_sub(c Compiler, e int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2 + 1
+{
+    return v_hash_expr(c, e, depth)
+}
+
+fn v_hash_expr(c Compiler, e int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2
+{
+    if e < 0 || depth >= 64 { return sha_feed(c, "(?)") }
+    let k = node_kind(c, e)
+    if k == 130 {
+        sha_feed(c, "(i ")
+        sha_feed(c, node_s(c, e))
+        return sha_feed_byte(c, 41)
+    }
+    if k == 131 {
+        sha_feed(c, "(f ")
+        sha_feed(c, node_s(c, e))
+        return sha_feed_byte(c, 41)
+    }
+    if k == 132 {
+        if node_a(c, e) != 0 { return sha_feed(c, "(b 1)") }
+        return sha_feed(c, "(b 0)")
+    }
+    if k == 133 {
+        sha_feed(c, "(s ")
+        sha_feed_json_str(c, node_s(c, e))
+        return sha_feed_byte(c, 41)
+    }
+    if k == 134 {
+        sha_feed(c, "(id ")
+        sha_feed(c, node_s(c, e))
+        return sha_feed_byte(c, 41)
+    }
+    if k == 135 {
+        sha_feed(c, "(u ")
+        sha_feed(c, node_s(c, e))
+        sha_feed_byte(c, 32)
+        v_hash_expr_sub(c, node_a(c, e), depth + 1)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 136 {
+        sha_feed(c, "(bin ")
+        sha_feed(c, node_s(c, e))
+        sha_feed_byte(c, 32)
+        v_hash_expr_sub(c, node_a(c, e), depth + 1)
+        sha_feed_byte(c, 32)
+        v_hash_expr_sub(c, node_b(c, e), depth + 1)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 137 {
+        sha_feed(c, "(fld ")
+        v_hash_expr_sub(c, node_a(c, e), depth + 1)
+        sha_feed_byte(c, 32)
+        sha_feed(c, node_s(c, e))
+        return sha_feed_byte(c, 41)
+    }
+    if k == 138 {
+        sha_feed(c, "(idx ")
+        v_hash_expr_sub(c, node_a(c, e), depth + 1)
+        sha_feed_byte(c, 32)
+        v_hash_expr_sub(c, node_b(c, e), depth + 1)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 139 {
+        sha_feed(c, "(call ")
+        sha_feed(c, node_s(c, e))
+        let mut ac = node_a(c, e)
+        let mut steps = 0
+        while ac >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            sha_feed_byte(c, 32)
+            v_hash_expr_sub(c, ls_val(c, ac), depth + 1)
+            ac = ls_next(c, ac)
+            steps = steps + 1
+        }
+        return sha_feed_byte(c, 41)
+    }
+    if k == 140 {
+        sha_feed(c, "(lit ")
+        sha_feed(c, node_s(c, e))
+        let mut fc = node_a(c, e)
+        let mut steps = 0
+        while fc >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fi = ls_val(c, fc)
+            sha_feed(c, " (")
+            sha_feed(c, node_s(c, fi))
+            sha_feed_byte(c, 32)
+            v_hash_expr_sub(c, node_a(c, fi), depth + 1)
+            sha_feed_byte(c, 41)
+            fc = ls_next(c, fc)
+            steps = steps + 1
+        }
+        return sha_feed_byte(c, 41)
+    }
+    return sha_feed(c, "(?)")
+}
+
+fn v_hash_block_sub(c Compiler, head int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 3 + 2
+{
+    return v_hash_block(c, head, depth)
+}
+
+fn v_hash_stmt(c Compiler, st int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 3
+{
+    if st < 0 || depth >= 64 { return sha_feed(c, "(?)") }
+    let k = node_kind(c, st)
+    if k == 120 {
+        sha_feed(c, "(let ")
+        sha_feed(c, node_s(c, st))
+        sha_feed_byte(c, 32)
+        sha_feed_uint(c, node_c(c, st))
+        sha_feed_byte(c, 32)
+        if node_a(c, st) >= 0 { v_hash_type(c, node_a(c, st), 0) }
+        sha_feed_byte(c, 32)
+        v_hash_expr(c, node_b(c, st), 0)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 121 {
+        sha_feed(c, "(assign ")
+        sha_feed(c, node_s(c, st))
+        sha_feed_byte(c, 32)
+        v_hash_expr(c, node_a(c, st), 0)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 122 {
+        sha_feed(c, "(fassign ")
+        sha_feed(c, node_s(c, st))
+        sha_feed_byte(c, 32)
+        sha_feed(c, node_s2(c, st))
+        sha_feed_byte(c, 32)
+        v_hash_expr(c, node_a(c, st), 0)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 123 {
+        sha_feed(c, "(iassign ")
+        v_hash_expr(c, node_a(c, st), 0)
+        sha_feed_byte(c, 32)
+        v_hash_expr(c, node_b(c, st), 0)
+        sha_feed_byte(c, 32)
+        v_hash_expr(c, node_c(c, st), 0)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 124 {
+        sha_feed(c, "(ret ")
+        v_hash_expr(c, node_a(c, st), 0)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 125 {
+        sha_feed(c, "(expr ")
+        v_hash_expr(c, node_a(c, st), 0)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 126 {
+        sha_feed(c, "(if ")
+        v_hash_expr(c, node_a(c, st), 0)
+        sha_feed_byte(c, 32)
+        v_hash_block_sub(c, node_b(c, st), depth + 1)
+        sha_feed_byte(c, 32)
+        if node_d(c, st) >= 0 {
+            let ec = list_cons(c, node_d(c, st), -1)
+            v_hash_block_sub(c, ec, depth + 1)
+        } else if node_c(c, st) >= 0 {
+            v_hash_block_sub(c, node_c(c, st), depth + 1)
+        } else {
+            sha_feed(c, "()")
+        }
+        return sha_feed_byte(c, 41)
+    }
+    if k == 127 {
+        sha_feed(c, "(while ")
+        v_hash_expr(c, node_a(c, st), 0)
+        sha_feed(c, " (invs")
+        let mut ic = node_b(c, st)
+        let mut isteps = 0
+        while ic >= 0 && isteps < 64
+            invariant isteps >= 0 && isteps <= 64
+            decreases 64 - isteps
+        {
+            sha_feed_byte(c, 32)
+            v_hash_expr(c, ls_val(c, ic), 0)
+            ic = ls_next(c, ic)
+            isteps = isteps + 1
+        }
+        sha_feed(c, ") ")
+        v_hash_expr(c, node_c(c, st), 0)
+        sha_feed_byte(c, 32)
+        v_hash_block_sub(c, node_d(c, st), depth + 1)
+        return sha_feed_byte(c, 41)
+    }
+    if k == 128 {
+        sha_feed(c, "(match ")
+        v_hash_expr(c, node_a(c, st), 0)
+        sha_feed_byte(c, 32)
+        sha_feed(c, node_s(c, st))
+        sha_feed_byte(c, 32)
+        v_hash_block_sub(c, node_b(c, st), depth + 1)
+        sha_feed_byte(c, 32)
+        sha_feed(c, node_s2(c, st))
+        sha_feed_byte(c, 32)
+        v_hash_block_sub(c, node_c(c, st), depth + 1)
+        return sha_feed_byte(c, 41)
+    }
+    return sha_feed(c, "(?)")
+}
+
+fn v_hash_block(c Compiler, head int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 3 + 1
+{
+    sha_feed(c, "(blk")
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 512
+        invariant steps >= 0 && steps <= 512
+        decreases 512 - steps
+    {
+        sha_feed_byte(c, 32)
+        v_hash_stmt(c, ls_val(c, cell), depth)
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return sha_feed_byte(c, 41)
+}
+
+fn v_hash_fn_sig(c Compiler, fnd int) int {
+    if fn_is_spec(c, fnd) { sha_feed(c, "SPEC ") } else { sha_feed(c, "FN ") }
+    sha_feed(c, node_s(c, fnd))
+    sha_feed_byte(c, 40)
+    let mut pc = node_a(c, fnd)
+    let mut pfirst = true
+    let mut psteps = 0
+    while pc >= 0 && psteps < 64
+        invariant psteps >= 0 && psteps <= 64
+        decreases 64 - psteps
+    {
+        let pm = ls_val(c, pc)
+        if !pfirst { sha_feed_byte(c, 44) }
+        sha_feed(c, node_s(c, pm))
+        sha_feed_byte(c, 58)
+        v_hash_type(c, node_a(c, pm), 0)
+        pfirst = false
+        pc = ls_next(c, pc)
+        psteps = psteps + 1
+    }
+    sha_feed(c, ")->")
+    return v_hash_type(c, node_b(c, fnd), 0)
+}
+
+fn v_hash_clause_kind(c Compiler, fnd int, want str) int {
+    let mut first = true
+    let mut cc = node_c(c, fnd)
+    let mut csteps = 0
+    while cc >= 0 && csteps < 64
+        invariant csteps >= 0 && csteps <= 64
+        decreases 64 - csteps
+    {
+        let cl = ls_val(c, cc)
+        if node_s(c, cl) == want {
+            if !first { sha_feed_byte(c, 59) }
+            v_hash_expr(c, node_a(c, cl), 0)
+            first = false
+        }
+        cc = ls_next(c, cc)
+        csteps = csteps + 1
+    }
+    return 0
+}
+
+fn v_hash_fn_contracts(c Compiler, fnd int) int {
+    sha_feed(c, "R[")
+    v_hash_clause_kind(c, fnd, "requires")
+    sha_feed(c, "] E[")
+    v_hash_clause_kind(c, fnd, "ensures")
+    sha_feed(c, "] D[")
+    v_hash_clause_kind(c, fnd, "decreases")
+    return sha_feed_byte(c, 93)
+}
+
+fn v_hash_fn_full(c Compiler, fnd int) int {
+    v_hash_fn_sig(c, fnd)
+    sha_feed_byte(c, 32)
+    v_hash_fn_contracts(c, fnd)
+    sha_feed_byte(c, 32)
+    return v_hash_block(c, node_d(c, fnd), 0)
+}
+
+fn v_hash_struct(c Compiler, sd int) int {
+    sha_feed(c, "STRUCT ")
+    sha_feed(c, node_s(c, sd))
+    sha_feed_byte(c, 32)
+    let mut fc = node_a(c, sd)
+    let mut first = true
+    let mut fsteps = 0
+    while fc >= 0 && fsteps < 64
+        invariant fsteps >= 0 && fsteps <= 64
+        decreases 64 - fsteps
+    {
+        let fd = ls_val(c, fc)
+        if !first { sha_feed_byte(c, 44) }
+        sha_feed(c, node_s(c, fd))
+        sha_feed_byte(c, 58)
+        v_hash_type(c, node_a(c, fd), 0)
+        first = false
+        fc = ls_next(c, fc)
+        fsteps = fsteps + 1
+    }
+    return 0
+}
+
+fn v_dep_add_struct(c Compiler, sname str, stamp int) int {
+    let si = find_struct_idx(c, sname)
+    if si < 0 || si >= 512 || c.meta.len <= 37 { return 0 }
+    if get_int(c, 1050000 + si) == stamp { return 0 }
+    set_int(c, 1050000 + si, stamp)
+    let qlen = c.meta[37]
+    if qlen >= 0 && qlen < 512 {
+        set_int(c, 1053000 + qlen, si)
+        c.meta[37] = qlen + 1
+    }
+    return 0
+}
+
+fn v_dep_add_spec(c Compiler, pname str, stamp int) int {
+    let fi = find_fn_idx(c, pname)
+    if fi < 0 || fi >= 1024 || fn_is_builtin(c, fi) != 0 || c.meta.len <= 38 { return 0 }
+    let fnd = fn_ast(c, fi)
+    if fnd < 0 || !fn_is_spec(c, fnd) { return 0 }
+    if get_int(c, 1051000 + fi) == stamp { return 0 }
+    set_int(c, 1051000 + fi, stamp)
+    let qlen = c.meta[38]
+    if qlen >= 0 && qlen < 1024 {
+        set_int(c, 1054000 + qlen, fi)
+        c.meta[38] = qlen + 1
+    }
+    return 0
+}
+
+fn v_dep_add_callee(c Compiler, gname str, self_name str, stamp int) int {
+    if gname == self_name { return 0 }
+    let fi = find_fn_idx(c, gname)
+    if fi < 0 || fi >= 1024 || fn_is_builtin(c, fi) != 0 || c.meta.len <= 39 { return 0 }
+    let fnd = fn_ast(c, fi)
+    if fnd < 0 || fn_is_spec(c, fnd) { return 0 }
+    if get_int(c, 1052000 + fi) == stamp { return 0 }
+    set_int(c, 1052000 + fi, stamp)
+    let clen = c.meta[39]
+    if clen >= 0 && clen < 1024 {
+        set_int(c, 1056000 + clen, fi)
+        c.meta[39] = clen + 1
+    }
+    return 0
+}
+
+fn v_dep_walk_type_sub(c Compiler, tn int, stamp int, depth int) int
+    requires depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2 + 1
+{
+    return v_dep_walk_type(c, tn, stamp, depth)
+}
+
+fn v_dep_walk_type(c Compiler, tn int, stamp int, depth int) int
+    requires depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2
+{
+    if tn < 0 || depth >= 32 { return 0 }
+    let k = node_kind(c, tn)
+    if k == 104 {
+        v_dep_add_struct(c, node_s(c, tn), stamp)
+        return 0
+    }
+    if k == 102 || k == 103 {
+        v_dep_walk_type_sub(c, node_a(c, tn), stamp, depth + 1)
+    }
+    return 0
+}
+
+fn v_dep_walk_expr_sub(c Compiler, e int, self_name str, collect_callees bool, stamp int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2 + 1
+{
+    return v_dep_walk_expr(c, e, self_name, collect_callees, stamp, depth)
+}
+
+fn v_dep_walk_expr(c Compiler, e int, self_name str, collect_callees bool, stamp int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2
+{
+    if e < 0 || depth >= 64 { return 0 }
+    let k = node_kind(c, e)
+    if k == 135 || k == 137 {
+        return v_dep_walk_expr_sub(c, node_a(c, e), self_name, collect_callees, stamp, depth + 1)
+    }
+    if k == 136 || k == 138 {
+        v_dep_walk_expr_sub(c, node_a(c, e), self_name, collect_callees, stamp, depth + 1)
+        return v_dep_walk_expr_sub(c, node_b(c, e), self_name, collect_callees, stamp, depth + 1)
+    }
+    if k == 139 {
+        let cname = node_s(c, e)
+        v_dep_add_spec(c, cname, stamp)
+        if collect_callees { v_dep_add_callee(c, cname, self_name, stamp) }
+        let mut ac = node_a(c, e)
+        let mut steps = 0
+        while ac >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            v_dep_walk_expr_sub(c, ls_val(c, ac), self_name, collect_callees, stamp, depth + 1)
+            ac = ls_next(c, ac)
+            steps = steps + 1
+        }
+        return 0
+    }
+    if k == 140 {
+        v_dep_add_struct(c, node_s(c, e), stamp)
+        let mut fc = node_a(c, e)
+        let mut steps = 0
+        while fc >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64
+            decreases 64 - steps
+        {
+            let fi = ls_val(c, fc)
+            v_dep_walk_expr_sub(c, node_a(c, fi), self_name, collect_callees, stamp, depth + 1)
+            fc = ls_next(c, fc)
+            steps = steps + 1
+        }
+        return 0
+    }
+    return 0
+}
+
+fn v_dep_walk_block_sub(c Compiler, head int, self_name str, collect_callees bool, stamp int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 3 + 2
+{
+    return v_dep_walk_block(c, head, self_name, collect_callees, stamp, depth)
+}
+
+fn v_dep_walk_stmt(c Compiler, st int, self_name str, collect_callees bool, stamp int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 3
+{
+    if st < 0 || depth >= 64 { return 0 }
+    let k = node_kind(c, st)
+    if k == 120 {
+        if node_a(c, st) >= 0 { v_dep_walk_type(c, node_a(c, st), stamp, 0) }
+        v_dep_walk_expr(c, node_b(c, st), self_name, collect_callees, stamp, 0)
+        return 0
+    }
+    if k == 121 || k == 122 || k == 124 || k == 125 {
+        v_dep_walk_expr(c, node_a(c, st), self_name, collect_callees, stamp, 0)
+        return 0
+    }
+    if k == 123 {
+        v_dep_walk_expr(c, node_a(c, st), self_name, collect_callees, stamp, 0)
+        v_dep_walk_expr(c, node_b(c, st), self_name, collect_callees, stamp, 0)
+        v_dep_walk_expr(c, node_c(c, st), self_name, collect_callees, stamp, 0)
+        return 0
+    }
+    if k == 126 {
+        v_dep_walk_expr(c, node_a(c, st), self_name, collect_callees, stamp, 0)
+        v_dep_walk_block_sub(c, node_b(c, st), self_name, collect_callees, stamp, depth + 1)
+        if node_d(c, st) >= 0 {
+            let ec = list_cons(c, node_d(c, st), -1)
+            v_dep_walk_block_sub(c, ec, self_name, collect_callees, stamp, depth + 1)
+        } else if node_c(c, st) >= 0 {
+            v_dep_walk_block_sub(c, node_c(c, st), self_name, collect_callees, stamp, depth + 1)
+        }
+        return 0
+    }
+    if k == 127 {
+        v_dep_walk_expr(c, node_a(c, st), self_name, collect_callees, stamp, 0)
+        let mut ic = node_b(c, st)
+        let mut isteps = 0
+        while ic >= 0 && isteps < 64
+            invariant isteps >= 0 && isteps <= 64
+            decreases 64 - isteps
+        {
+            v_dep_walk_expr(c, ls_val(c, ic), self_name, collect_callees, stamp, 0)
+            ic = ls_next(c, ic)
+            isteps = isteps + 1
+        }
+        v_dep_walk_expr(c, node_c(c, st), self_name, collect_callees, stamp, 0)
+        v_dep_walk_block_sub(c, node_d(c, st), self_name, collect_callees, stamp, depth + 1)
+        return 0
+    }
+    if k == 128 {
+        v_dep_walk_expr(c, node_a(c, st), self_name, collect_callees, stamp, 0)
+        v_dep_walk_block_sub(c, node_b(c, st), self_name, collect_callees, stamp, depth + 1)
+        v_dep_walk_block_sub(c, node_c(c, st), self_name, collect_callees, stamp, depth + 1)
+        return 0
+    }
+    return 0
+}
+
+fn v_dep_walk_block(c Compiler, head int, self_name str, collect_callees bool, stamp int, depth int) int
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 3 + 1
+{
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 512
+        invariant steps >= 0 && steps <= 512
+        decreases 512 - steps
+    {
+        v_dep_walk_stmt(c, ls_val(c, cell), self_name, collect_callees, stamp, depth)
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return 0
+}
+
+fn v_dep_walk_fn_sig_contracts(c Compiler, fnd int, stamp int) int {
+    let mut pc = node_a(c, fnd)
+    let mut psteps = 0
+    while pc >= 0 && psteps < 64
+        invariant psteps >= 0 && psteps <= 64
+        decreases 64 - psteps
+    {
+        let pm = ls_val(c, pc)
+        v_dep_walk_type(c, node_a(c, pm), stamp, 0)
+        pc = ls_next(c, pc)
+        psteps = psteps + 1
+    }
+    v_dep_walk_type(c, node_b(c, fnd), stamp, 0)
+    let mut cc = node_c(c, fnd)
+    let mut csteps = 0
+    while cc >= 0 && csteps < 64
+        invariant csteps >= 0 && csteps <= 64
+        decreases 64 - csteps
+    {
+        let cl = ls_val(c, cc)
+        v_dep_walk_expr(c, node_a(c, cl), "", false, stamp, 0)
+        cc = ls_next(c, cc)
+        csteps = csteps + 1
+    }
+    return 0
+}
+
+fn v_sort_idx_range(c Compiler, arr_base int, cnt int, str_base int) int
+    requires arr_base >= 0 && arr_base <= 2000000 && str_base >= 0 && str_base <= 1000000 && cnt >= 0 && cnt <= 1024
+{
+    if cnt <= 1 { return 0 }
+    let mut a = 0
+    while a < cnt
+        invariant a >= 0 && a <= cnt
+        decreases cnt - a
+    {
+        let mut b = a + 1
+        while b < cnt
+            invariant b >= a + 1 && b <= cnt
+            decreases cnt - b
+        {
+            let ia = get_int(c, arr_base + a)
+            let ib = get_int(c, arr_base + b)
+            if ia >= 0 && ia < 1024 && ib >= 0 && ib < 1024 {
+                if pkg_str_less(get_str(c, str_base + ib), get_str(c, str_base + ia)) {
+                    set_int(c, arr_base + a, ib)
+                    set_int(c, arr_base + b, ia)
+                }
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return 0
+}
+
+fn v_callee_same_scc(c Compiler, fnd int, gnd int) bool {
+    let fname = node_s(c, fnd)
+    let gname = node_s(c, gnd)
+    if fname == gname { return true }
+    let ffi = find_fn_idx(c, fname)
+    if ffi >= 0 && node_d(c, gnd) >= 0 {
+        return fn_reaches_block(c, next_reaches_stamp(c), ffi, node_d(c, gnd), 0)
+    }
+    return false
+}
+
+fn v_hash_callee_iface(c Compiler, gnd int, gfi int, same_scc bool) int
+    requires gfi >= 0 && gfi < 1024
+{
+    v_hash_fn_sig(c, gnd)
+    sha_feed_byte(c, 32)
+    v_hash_fn_contracts(c, gnd)
+    sha_feed(c, " MUT[")
+    let mut pcnt = 0
+    let mut pc = node_a(c, gnd)
+    while pc >= 0 && pcnt < 64
+        invariant pcnt >= 0 && pcnt <= 64
+        decreases 64 - pcnt
+    {
+        pcnt = pcnt + 1
+        pc = ls_next(c, pc)
+    }
+    let mut pi = 0
+    while pi < pcnt && pi < 16
+        invariant pi >= 0 && pi <= pcnt
+        decreases pcnt - pi
+    {
+        if pi > 0 { sha_feed_byte(c, 44) }
+        let mut ch = 0
+        while ch < 8
+            invariant ch >= 0 && ch <= 8
+            decreases 8 - ch
+        {
+            if ch > 0 { sha_feed_byte(c, 58) }
+            sha_feed_uint(c, mm_byte(c, (gfi * 16 + pi) * 8 + ch))
+            ch = ch + 1
+        }
+        pi = pi + 1
+    }
+    if same_scc {
+        return sha_feed(c, "] SCC[1]")
+    }
+    return sha_feed(c, "] SCC[0]")
+}
+
+fn v_policy_hash(c Compiler) str {
+    if c.meta.len <= 16 || c.meta[16] == 0 || c.meta[14] == 0 || c.diag.len <= 13 {
+        return "none"
+    }
+    sha_reset(c)
+    sha_feed(c, "ROOTS[")
+    sha_feed(c, c.diag[12])
+    sha_feed(c, "] CMDS[")
+    sha_feed(c, c.diag[13])
+    sha_feed_byte(c, 93)
+    return sha_finish(c)
+}
+
+fn compute_fn_proof_key(c Compiler, fnd int, pol_hash str, version str, dual bool) str {
+    if c.meta.len <= 39 { return "" }
+    if c.meta[36] < 0 || c.meta[36] >= 1000000000 { c.meta[36] = 0 }
+    let stamp = c.meta[36] + 1
+    c.meta[36] = stamp
+    c.meta[37] = 0
+    c.meta[38] = 0
+    c.meta[39] = 0
+    let fname = node_s(c, fnd)
+    v_dep_walk_fn_sig_contracts(c, fnd, stamp)
+    v_dep_walk_block(c, node_d(c, fnd), fname, true, stamp, 0)
+
+    // Walk callee signatures & contracts only (never callee bodies).
+    let cal_cnt = c.meta[39]
+    if cal_cnt < 0 || cal_cnt > 1024 { return "" }
+    let mut ci = 0
+    while ci < cal_cnt && ci < 1024
+        invariant ci >= 0 && ci <= cal_cnt && cal_cnt >= 0 && cal_cnt <= 1024 && c.meta.len > 39
+        decreases cal_cnt - ci
+    {
+        let gfi = get_int(c, 1056000 + ci)
+        let gnd = fn_ast(c, gfi)
+        if gnd >= 0 { v_dep_walk_fn_sig_contracts(c, gnd, stamp) }
+        ci = ci + 1
+    }
+
+    // Close transitive structs and spec fns.
+    let mut st_cur = 0
+    let mut sp_cur = 0
+    let mut st_lim = c.meta[37]
+    let mut sp_lim = c.meta[38]
+    let mut closure_steps = 0
+    while (st_cur < st_lim || sp_cur < sp_lim) && closure_steps < 2048
+        invariant st_cur >= 0 && sp_cur >= 0 && closure_steps >= 0 && closure_steps <= 2048 && c.meta.len > 39
+        decreases 2048 - closure_steps
+    {
+        if st_cur < st_lim && st_cur < 512 {
+            let si = get_int(c, 1053000 + st_cur)
+            let sd = st_ast(c, si)
+            if sd >= 0 {
+                let mut fc = node_a(c, sd)
+                let mut fsteps = 0
+                while fc >= 0 && fsteps < 64
+                    invariant fsteps >= 0 && fsteps <= 64 && c.meta.len > 39
+                    decreases 64 - fsteps
+                {
+                    let fd = ls_val(c, fc)
+                    v_dep_walk_type(c, node_a(c, fd), stamp, 0)
+                    fc = ls_next(c, fc)
+                    fsteps = fsteps + 1
+                }
+            }
+            st_cur = st_cur + 1
+        } else if sp_cur < sp_lim && sp_cur < 1024 {
+            let pfi = get_int(c, 1054000 + sp_cur)
+            let pnd = fn_ast(c, pfi)
+            if pnd >= 0 {
+                v_dep_walk_fn_sig_contracts(c, pnd, stamp)
+                v_dep_walk_block(c, node_d(c, pnd), "", false, stamp, 0)
+            }
+            sp_cur = sp_cur + 1
+        }
+        st_lim = c.meta[37]
+        sp_lim = c.meta[38]
+        closure_steps = closure_steps + 1
+    }
+
+    let st_cnt = c.meta[37]
+    let sp_cnt = c.meta[38]
+    if st_cnt < 0 || st_cnt > 512 || sp_cnt < 0 || sp_cnt > 1024 { return "" }
+    if st_cnt > 1 { v_sort_idx_range(c, 1053000, st_cnt, 333000) }
+    if sp_cnt > 1 { v_sort_idx_range(c, 1054000, sp_cnt, 345000) }
+    if cal_cnt > 1 { v_sort_idx_range(c, 1056000, cal_cnt, 345000) }
+
+    // Precompute component SHA-256 digests before streaming the outer payload hash.
+    sha_reset(c)
+    v_hash_fn_full(c, fnd)
+    let fn_hash = sha_finish(c)
+
+    let mut si_i = 0
+    while si_i < st_cnt && si_i < 512
+        invariant si_i >= 0 && si_i <= st_cnt && st_cnt <= 512
+        decreases st_cnt - si_i
+    {
+        let si = get_int(c, 1053000 + si_i)
+        if si >= 0 && si < 512 && str_len(get_str(c, 350000 + si)) == 0 {
+            sha_reset(c)
+            v_hash_struct(c, st_ast(c, si))
+            set_str(c, 350000 + si, sha_finish(c))
+        }
+        si_i = si_i + 1
+    }
+
+    let mut sp_i = 0
+    while sp_i < sp_cnt && sp_i < 1024
+        invariant sp_i >= 0 && sp_i <= sp_cnt && sp_cnt <= 1024
+        decreases sp_cnt - sp_i
+    {
+        let pfi = get_int(c, 1054000 + sp_i)
+        if pfi >= 0 && pfi < 1024 && str_len(get_str(c, 351000 + pfi)) == 0 {
+            sha_reset(c)
+            v_hash_fn_full(c, fn_ast(c, pfi))
+            set_str(c, 351000 + pfi, sha_finish(c))
+        }
+        sp_i = sp_i + 1
+    }
+
+    // Track per-callee same_scc bits in c.ints[1057100..1058123]? No, use 1057050 + ca_i (< 1058000!).
+    let mut ca_i = 0
+    while ca_i < cal_cnt && ca_i < 1024
+        invariant ca_i >= 0 && ca_i <= cal_cnt && cal_cnt <= 1024
+        decreases cal_cnt - ca_i
+    {
+        let gfi = get_int(c, 1056000 + ca_i)
+        if gfi >= 0 && gfi < 1024 {
+            let gnd = fn_ast(c, gfi)
+            let same_scc = v_callee_same_scc(c, fnd, gnd)
+            let mut slot = 353048 + gfi
+            if same_scc {
+                slot = 354072 + gfi
+                set_int(c, 1057024 + ca_i, 1)
+            } else {
+                set_int(c, 1057024 + ca_i, 0)
+            }
+            if str_len(get_str(c, slot)) == 0 {
+                sha_reset(c)
+                v_hash_callee_iface(c, gnd, gfi, same_scc)
+                set_str(c, slot, sha_finish(c))
+            }
+        }
+        ca_i = ca_i + 1
+    }
+
+    sha_reset(c)
+    sha_feed(c, "kerb-proof-v1\nversion:")
+    sha_feed(c, version)
+    sha_feed(c, "\nsolvers:")
+    if dual { sha_feed(c, "z3,cvc5") } else { sha_feed(c, "z3") }
+    sha_feed(c, "\nsandbox:")
+    if c.meta.len > 16 && c.meta[16] != 0 { sha_feed_byte(c, 49) } else { sha_feed_byte(c, 48) }
+    sha_feed(c, "\npolicy:")
+    sha_feed(c, pol_hash)
+    sha_feed(c, "\nfn:")
+    sha_feed(c, node_s(c, fnd))
+    sha_feed_byte(c, 58)
+    sha_feed(c, fn_hash)
+
+    si_i = 0
+    while si_i < st_cnt && si_i < 512
+        invariant si_i >= 0 && si_i <= st_cnt && st_cnt <= 512
+        decreases st_cnt - si_i
+    {
+        let si = get_int(c, 1053000 + si_i)
+        if si >= 0 && si < 512 {
+            sha_feed(c, "\nstruct:")
+            sha_feed(c, get_str(c, 333000 + si))
+            sha_feed_byte(c, 58)
+            sha_feed(c, get_str(c, 350000 + si))
+        }
+        si_i = si_i + 1
+    }
+
+    sp_i = 0
+    while sp_i < sp_cnt && sp_i < 1024
+        invariant sp_i >= 0 && sp_i <= sp_cnt && sp_cnt <= 1024
+        decreases sp_cnt - sp_i
+    {
+        let pfi = get_int(c, 1054000 + sp_i)
+        if pfi >= 0 && pfi < 1024 {
+            sha_feed(c, "\nspec:")
+            sha_feed(c, get_str(c, 345000 + pfi))
+            sha_feed_byte(c, 58)
+            sha_feed(c, get_str(c, 351000 + pfi))
+        }
+        sp_i = sp_i + 1
+    }
+
+    ca_i = 0
+    while ca_i < cal_cnt && ca_i < 1024
+        invariant ca_i >= 0 && ca_i <= cal_cnt && cal_cnt <= 1024
+        decreases cal_cnt - ca_i
+    {
+        let gfi = get_int(c, 1056000 + ca_i)
+        if gfi >= 0 && gfi < 1024 {
+            let mut slot = 353048 + gfi
+            if get_int(c, 1057024 + ca_i) != 0 { slot = 354072 + gfi }
+            sha_feed(c, "\ncallee:")
+            sha_feed(c, get_str(c, 345000 + gfi))
+            sha_feed_byte(c, 58)
+            sha_feed(c, get_str(c, slot))
+        }
+        ca_i = ca_i + 1
+    }
+
+    return sha_finish(c)
+}
+
+fn verify_ensure_solvers_probed(c Compiler, dual bool) bool {
+    if c.diag.len <= 11 { return false }
+    if !probe_solver_sanity(c.diag[8], false, "_z3_") {
+        set_err(c, 3, "<program>", 1, 1, "<z3>", "z3 sanity probe failed", "z3 solver binary failed SMT-LIB2 sanity probe (sat/unsat)")
+        return false
+    }
+    if dual {
+        if !probe_solver_sanity(c.diag[11], true, "_c5_") {
+            set_err(c, 3, "<program>", 1, 1, "<dual-solver>", "dual-solver requires cvc5", "cvc5 solver binary was not found or failed SMT-LIB2 sanity probe (sat/unsat)")
+            return false
+        }
+    }
+    return true
+}
+
+fn verify_program(c Compiler) int {
+    if c.meta.len <= 39 || c.diag.len <= 11 { return 0 }
+    compute_may_mutate(c)
+    if has_err(c) { return 0 }
+    let dual = c.meta[27] != 0
+    let allow_ov = c.meta[28] != 0
+    let use_cache = c.meta[32] != 0
+    let mut cached_cnt = 0
+    let mut checked_cnt = 0
+    c.meta[33] = 0
+    c.meta[34] = 0
+
+    if !verify_ensure_solvers_probed(c, dual) { return 0 }
+    if !use_cache {
+        let mut cell = c.meta[9]
+        let mut steps = 0
+        while cell >= 0 && steps < 1024 && !has_err(c)
+            invariant steps >= 0 && steps <= 1024 && checked_cnt >= 0 && checked_cnt <= steps && c.meta.len > 39
+            decreases 1024 - steps
+        {
+            let fnd = ls_val(c, cell)
+            if !fn_is_spec(c, fnd) {
+                checked_cnt = checked_cnt + 1
+                verify_function_z3(c, fnd)
+            }
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+        c.meta[33] = cached_cnt
+        c.meta[34] = checked_cnt
+        if cell >= 0 && !has_err(c) {
+            set_err(c, 3, "<program>", 1, 1, "<verifier>", "verifier capacity exceeded", "verifier capacity exceeded: program has more than 1024 functions")
+        }
+        return 0
+    }
+
+    let cache_dir = resolve_cache_dir(allow_ov)
+    sha_init_k(c)
+    let pol_hash = v_policy_hash(c)
+    let ver = "2.6.3"
     let mut cell = c.meta[9]
     let mut steps = 0
     while cell >= 0 && steps < 1024 && !has_err(c)
-        invariant steps >= 0 && steps <= 1024 && c.meta.len > 9
+        invariant steps >= 0 && steps <= 1024 && cached_cnt >= 0 && cached_cnt <= steps && checked_cnt >= 0 && checked_cnt <= steps && c.meta.len > 39
         decreases 1024 - steps
     {
         let fnd = ls_val(c, cell)
         if !fn_is_spec(c, fnd) {
-            verify_function_z3(c, fnd)
+            let fname = node_s(c, fnd)
+            let pkey = compute_fn_proof_key(c, fnd, pol_hash, ver, dual)
+            if str_len(cache_dir) > 0 && is_hex64(pkey) && cache_read_verified(cache_dir, pkey, ver, dual, fname) {
+                cached_cnt = cached_cnt + 1
+            } else {
+                checked_cnt = checked_cnt + 1
+                verify_function_z3(c, fnd)
+                if !has_err(c) && str_len(cache_dir) > 0 && is_hex64(pkey) {
+                    cache_write_verified(cache_dir, pkey, ver, dual, fname)
+                }
+            }
         }
         cell = ls_next(c, cell)
         steps = steps + 1
     }
+    c.meta[33] = cached_cnt
+    c.meta[34] = checked_cnt
     if cell >= 0 && !has_err(c) {
         set_err(c, 3, "<program>", 1, 1, "<verifier>", "verifier capacity exceeded", "verifier capacity exceeded: program has more than 1024 functions")
     }

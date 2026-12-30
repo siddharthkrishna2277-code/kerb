@@ -203,13 +203,14 @@ kerb/
 │   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state (131,072 tokens)
 │   ├── parser.krb            # Recursive-descent parser, module loader & lockfile-verified pkg imports
 │   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker (1,024 fns)
-│   ├── verifier.krb          # Modular Stage 3 SMT-LIB2 emitter + z3/cvc5 dual-solver bridge
+│   ├── verifier.krb          # Modular Stage 3 SMT-LIB2 emitter + z3/cvc5 dual-solver + Phase 1 proof cache
 │   ├── pkg.krb               # Verified package manager (kerb.toml, kerb.lock, contracts_sha256, kerbc pkg)
 │   ├── codegen_c.krb         # Deterministic C99 emitter (zero-cost unchecked slices, Stage 4)
-│   └── kerbc_main.krb        # Native CLI (Stages 1-5 + external Stage 6 angr invocation + pkg)
+│   └── kerbc_main.krb        # Native CLI (Stages 1-5 + external Stage 6 angr invocation + pkg + cache)
 ├── src/                      # Python bootstrap implementation & Stage 6 ELF verifier
 │   ├── __init__.py
 │   ├── ast_nodes.py          # Immutable AST dataclasses
+│   ├── cache.py              # Out-of-repo per-function SHA-256 proof cache & receipt validation (v3.0 Phase 1)
 │   ├── lexer.py              # Tokenizer with source spans
 │   ├── parser.py             # Recursive-descent parser (`.krb` + `.kerb` legacy alias + pkg imports)
 │   ├── pkg.py                # Verified package manager & lockfile verifier (v2.4.0)
@@ -255,7 +256,8 @@ kerb/
     ├── test_hardening_v261.py # v2.6.1 struct-slice deep-clone, havoc & TOML policy tests (6 tests)
     ├── test_hardening_v262.py # v2.6.2 duplicate-arg clone, weights_open/env_get policy, ASan leaks & subcmd (4 tests)
     ├── test_hardening_v263.py # v2.6.3 loop callee-mutation, ToolResult Err-clone/match isolation & LSan I/O (3 tests)
-    └── test_soundness_fuzz.py # 65-mutation soundness fuzzing suite across Stages 1/3/6, pkg & policy (v2.1–v2.6.3)
+    ├── test_incremental_cache.py # v3.0 Phase 1 incremental kerbc check, tamper resistance & latency (4 tests)
+    └── test_soundness_fuzz.py # Adversarial soundness fuzzing suite across Stages 1/3/6, pkg, policy & cache
 ```
 
 ---
@@ -272,6 +274,7 @@ Kerb is transparent about what is machine-checked versus what is trusted in v2.6
   2. `kerb_kernels.{h,c}` (compact C99/AVX2/OpenMP math, unchecked inline slice accessors + slice arena, CLI/env/string stdlib & scanning, POSIX/`_WIN32` syscalls with `GetFinalPathNameByHandleA` + `FILE_ATTRIBUTE_REPARSE_POINT` symlink protection and `CreatePipe`/`CreateProcessA` stdout capture on `_WIN32`, `kerb_intern_owned` arena-tracked I/O results, and baked read-only `KerbPolicyCmd` / `kerb_policy_roots[]` sandbox enforcement with zero-leak pre-alloc policy checks, `weights_open` root checks, forbidden `env_get`, required subcommands, and `EINTR`-safe `waitpid`) — trusted in Stage 6 by hooking kernel calls as contracts and verifying slice memory bounds on inlined `g_kerb_slice_ptrs` loads/stores. Its fixed-capacity arenas (`64` weights / `1024` tensors / `65536` slices / `1048576` allocated strings, never freed during a process) are part of this trusted assumption; slice and string OOM or arena exhaustion fails closed via immediate `abort()`.
   3. Native `z3` solver (and optional `cvc5` solver under `--dual-solver`), the system C compiler/linker (`gcc`/`clang` + OpenMP `libgomp`), and `angr`'s symbolic execution engine.
 * **Fixed-Point Self-Hosting Bootstrap, Dual-Solver & Proven-Unchecked Lowering (`v2.0`–`v2.6.3`):** `compiler/*.krb` implements Stages 1–5 natively in verified Kerb (emitting portable `(set-logic ALL)` SMT-LIB2 to the native `z3` CLI — and independently to `cvc5` under `--dual-solver` — for Stage 3, streaming deterministic C99 with zero-cost `kerb_slice_{get,set}_*_unchecked` accessors for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
+* **Two-Speed Verification & Out-of-Repo Proof Cache (`v3.0` Phase 1):** `kerbc check` caches per-function Stage 3 verification receipts in `$XDG_CACHE_HOME/kerb/v1` (default `$HOME/.cache/kerb/v1`) on Linux/macOS or `%LOCALAPPDATA%\kerb\cache\v1` on Windows (`KERB_CACHE_DIR` honored only with `--allow-tool-overrides`; repo-local `.kerb/` directories are never read). Each entry is a plain UTF-8 JSON receipt keyed by a canonical SHA-256 over version, active solvers, sandbox/policy hash, span-free normalized function AST, and transitive `struct`/`spec fn`/callee-interface/`may_mutate`/SCC hashes (excluding callee bodies). `kerbc build` and `kerbc run` always pass `use_cache=False`, guaranteeing full uncached Stage 3 + Stage 6 verification before any binary is emitted or executed.
 
 ---
 

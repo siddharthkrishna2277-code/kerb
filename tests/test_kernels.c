@@ -12,6 +12,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -85,6 +86,46 @@ static int make_and_write_temp_file(char *out_path, size_t out_cap, const char *
     close(fd);
     return 1;
 #endif
+}
+
+static void test_weights_close_uaf(void) {
+    char path[512];
+    float values[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    KerbToolResultWeights opened;
+    KerbTensor slice;
+    const float *data;
+
+    CHECK(make_and_write_temp_file(path, sizeof(path), "uaf", values, sizeof(values)));
+    opened = kerb_weights_open(cstr(path));
+    CHECK(opened.is_ok);
+    slice = kerb_weights_slice_f32(opened.value, 0, 2, 2);
+    CHECK(slice.id >= 0 && slice.rank == 2);
+
+    /* Close the backing weights; every stale view must fail closed. */
+    kerb_weights_close(opened.value);
+
+    /* Dereferencing a stale view must not SEGV and must report invalid. */
+    data = kerb_tensor_data_f32(slice);
+    CHECK(data == NULL);
+
+    CHECK(kerb_relu_f32(slice).id == -1);
+    CHECK(kerb_tensor_add_f32(slice, slice).id == -1);
+    CHECK(kerb_matmul_f32(slice, slice).id == -1);
+    CHECK(kerb_softmax_f32(slice).id == -1);
+    CHECK(kerb_tensor_print_f32(slice) == 0);
+
+    /* A fresh slice from a closed handle is also invalid. */
+    CHECK(kerb_weights_slice_f32(opened.value, 0, 2, 2).id == -1);
+    CHECK(kerb_weights_slice_f32_3d(opened.value, 0, 1, 2, 2).id == -1);
+    CHECK(kerb_weights_slice_f32_4d(opened.value, 0, 1, 1, 2, 2).id == -1);
+
+    /* Closing an already-closed/invalid handle must be safe (no-op). */
+    kerb_weights_close(opened.value);
+    {
+        KerbWeights invalid = {-1, 0};
+        kerb_weights_close(invalid);
+    }
+    remove_temp_file(path);
 }
 
 static void test_weights(void) {
@@ -276,7 +317,10 @@ static void test_sandbox_predicates(void) {
     CHECK(!kerb_path_safe(cstr("workspace"), nul_path));
     CHECK(!kerb_path_safe(nul_path, cstr("file.txt")));
 
-    CHECK(kerb_cmd_allowed(cstr("printf "), cstr("printf 'hi'")));
+    CHECK(kerb_cmd_allowed(cstr("printf "), cstr("printf hi")));
+    CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf 'hi'")));      /* fail closed on quotes */
+    CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf \"hi\"")));    /* fail closed on double quotes */
+    CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf a\\ b")));      /* fail closed on backslash */
     CHECK(kerb_cmd_allowed(cstr("ls"), cstr("ls -la")));
     CHECK(kerb_cmd_allowed(cstr("ls"), cstr("ls")));
     CHECK(!kerb_cmd_allowed(cstr("ls"), cstr("lsblk")));
@@ -296,6 +340,39 @@ static void test_sandbox_predicates(void) {
     CHECK(!kerb_cmd_allowed(cstr("printf "), cstr("printf x\rid")));
     CHECK(!kerb_cmd_allowed(cstr("echo "), cstr("echo (hi)")));
     CHECK(kerb_getpid() > 0);
+
+    /* Finding 3 bypass cases: must all be rejected (fail closed). */
+    CHECK(!kerb_cmd_allowed(cstr("rm "), cstr("rm -rfv /tmp/x")));       /* combined short-flag cluster */
+    CHECK(!kerb_cmd_allowed(cstr("find "), cstr("find . -delete")));     /* destructive flag */
+    CHECK(!kerb_cmd_allowed(cstr(""), cstr("env sh -c id")));            /* wrapper binary env */
+    CHECK(!kerb_cmd_allowed(cstr("xargs "), cstr("xargs rm")));          /* wrapper binary xargs */
+    CHECK(!kerb_cmd_allowed(cstr("bash "), cstr("bash -c id")));         /* wrapper binary bash */
+    CHECK(!kerb_cmd_allowed(cstr("dash "), cstr("dash -c id")));         /* wrapper binary dash */
+    CHECK(!kerb_cmd_allowed(cstr("zsh "), cstr("zsh -c id")));           /* wrapper binary zsh */
+    CHECK(!kerb_cmd_allowed(cstr("git "), cstr("git -c=foo core.pager"))); /* =-attached dangerous flag */
+    CHECK(!kerb_cmd_allowed(cstr("cat "), cstr("cat /etc/passwd")));     /* sensitive abs path */
+    CHECK(!kerb_cmd_allowed(cstr("cat "), cstr("cat /./etc/passwd")));   /* normalized sensitive path */
+    CHECK(!kerb_cmd_allowed(cstr("cat "), cstr("cat '/etc/shadow'")));   /* single-quoted sensitive abs path */
+    CHECK(!kerb_cmd_allowed(cstr("cat "), cstr("cat \"/root/secret\"")));  /* double-quoted sensitive abs path */
+    CHECK(!kerb_cmd_allowed(cstr("rm "), cstr("rm /etc\\/passwd")));     /* backslash-escaped sensitive path */
+    CHECK(!kerb_cmd_allowed(cstr("sh "), cstr("sh -c 'id'")));           /* wrapper binary sh */
+
+    /* Shell-less temp dir, mkdir, copy, rename, rmdir_tree primitives */
+    KerbStr td = kerb_fs_mkdtemp(cstr("kerb_test_"));
+    CHECK(td.len > 0 && kerb_fs_is_dir(td));
+    CHECK(!kerb_fs_is_symlink(td));
+    KerbStr sub = kerb_str_concat(td, cstr("/sub/nested"));
+    CHECK(kerb_fs_mkdir(sub) == 0 && kerb_fs_is_dir(sub));
+    KerbStr f1 = kerb_str_concat(sub, cstr("/a.txt"));
+    KerbStr f2 = kerb_str_concat(sub, cstr("/b.txt"));
+    CHECK(kerb_fs_write(f1, cstr("hello")).is_ok);
+    CHECK(kerb_fs_copy(f1, f2) == 0);
+    CHECK(kerb_fs_unlink(f1) == 0);
+    CHECK(!kerb_fs_read(f1).is_ok);
+    CHECK(kerb_fs_rename(f2, f1) == 0);
+    CHECK(kerb_fs_read(f1).is_ok);
+    CHECK(kerb_fs_rmdir_tree(td) == 0);
+    CHECK(!kerb_fs_is_dir(td));
 }
 
 static void test_slices(void) {
@@ -373,12 +450,111 @@ static void test_stdlib_v14(void) {
     CHECK(present_env.is_ok && present_env.value.len == 6 &&
           memcmp(present_env.value.data, "ok_env", 6) == 0);
 #if defined(_WIN32)
+    _putenv_s("KERB_TEST_VAR", "changed_value_longer_than_before");
     _putenv_s("KERB_TEST_VAR", "");
 #else
+    setenv("KERB_TEST_VAR", "changed_value_longer_than_before", 1);
     unsetenv("KERB_TEST_VAR");
 #endif
+    CHECK(present_env.value.len == 6 && memcmp(present_env.value.data, "ok_env", 6) == 0);
     missing_env = kerb_env_get(cstr("KERB_TEST_VAR"));
     CHECK(!missing_env.is_ok && missing_env.err.len > 0);
+}
+
+static void test_runtime_hardening_v264(void) {
+    /* 1. Softmax non-finite (-inf, -inf) and (+inf, 1.0) stability (no NaN) */
+    char wpath[512];
+    float neg_infs[2];
+    float pos_inf_mix[2];
+    KerbToolResultWeights w1, w2;
+    KerbTensor t1, s1, t2, s2;
+    const float *d1;
+    const float *d2;
+    neg_infs[0] = -INFINITY;
+    neg_infs[1] = -INFINITY;
+    pos_inf_mix[0] = INFINITY;
+    pos_inf_mix[1] = 1.0f;
+    CHECK(make_and_write_temp_file(wpath, sizeof(wpath), "sm_ninf", neg_infs, sizeof(neg_infs)));
+    w1 = kerb_weights_open(cstr(wpath));
+    CHECK(w1.is_ok);
+    t1 = kerb_weights_slice_f32(w1.value, 0, 1, 2);
+    s1 = kerb_softmax_f32(t1);
+    d1 = kerb_tensor_data_f32(s1);
+    CHECK(d1 != NULL && isfinite(d1[0]) && isfinite(d1[1]));
+    CHECK(close_to(d1[0], 0.5f) && close_to(d1[1], 0.5f));
+    kerb_weights_close(w1.value);
+    remove_temp_file(wpath);
+
+    CHECK(make_and_write_temp_file(wpath, sizeof(wpath), "sm_pinf", pos_inf_mix, sizeof(pos_inf_mix)));
+    w2 = kerb_weights_open(cstr(wpath));
+    CHECK(w2.is_ok);
+    t2 = kerb_weights_slice_f32(w2.value, 0, 1, 2);
+    s2 = kerb_softmax_f32(t2);
+    d2 = kerb_tensor_data_f32(s2);
+    CHECK(d2 != NULL && isfinite(d2[0]) && isfinite(d2[1]));
+    CHECK(close_to(d2[0], 1.0f) && close_to(d2[1], 0.0f));
+    kerb_weights_close(w2.value);
+    remove_temp_file(wpath);
+
+    /* 2. Embedded NUL rejection even when sandbox policy is disabled */
+    const char nul_s[] = "abc\0def";
+    KerbStr nul_ks = {nul_s, 7};
+    CHECK(!kerb_fs_read(nul_ks).is_ok);
+    CHECK(!kerb_fs_write(nul_ks, cstr("x")).is_ok);
+    CHECK(!kerb_fs_append(nul_ks, cstr("x")).is_ok);
+    CHECK(!kerb_weights_open(nul_ks).is_ok);
+    CHECK(!kerb_env_get(nul_ks).is_ok);
+    CHECK(kerb_exec_cmd_status(nul_ks) == -1);
+    CHECK(kerb_fs_unlink(nul_ks) == -1);
+    CHECK(kerb_fs_mkdir(nul_ks) == -1);
+    CHECK(!kerb_fs_list_dir(nul_ks).is_ok);
+    CHECK(kerb_fs_realpath(nul_ks).len == 0);
+    CHECK(!kerb_exec_argv(nul_ks, kerb_slice_zeros_str(0)).is_ok);
+
+    /* 3. str_concat INT64_MAX + 1 length overflow fails closed cleanly */
+#if !defined(_WIN32)
+    fflush(NULL);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        KerbStr a = {"a", INT64_MAX};
+        KerbStr b = {"b", 1};
+        (void)kerb_str_concat(a, b);
+        _exit(0);
+    }
+    if (pid > 0) {
+        int st = 0;
+        CHECK(waitpid(pid, &st, 0) == pid);
+        CHECK(WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0));
+    }
+
+    /* 4. Policy mode: kerb_policy_argv_ok must reject '/' and '\\' in prog */
+    fflush(NULL);
+    pid_t pid2 = fork();
+    CHECK(pid2 >= 0);
+    if (pid2 == 0) {
+        static const char *const roots[] = { "/tmp" };
+        static const char *const subs[] = { "ok" };
+        static const KerbPolicyCmd cmds[] = {
+            { "echo", subs, 1, NULL, 0, false },
+            { "/bin/echo", subs, 1, NULL, 0, false },
+            { "bin\\echo", subs, 1, NULL, 0, false }
+        };
+        kerb_set_sandbox_policy(roots, 1, cmds, 3);
+        KerbSlice args = kerb_slice_zeros_str(1);
+        kerb_slice_set_str(args, 0, cstr("ok"));
+        int bad1 = kerb_exec_argv(cstr("/bin/echo"), args).is_ok ? 1 : 0;
+        int bad2 = kerb_exec_argv(cstr("bin\\echo"), args).is_ok ? 1 : 0;
+        int bad3 = kerb_exec_argv(cstr("sub/echo"), args).is_ok ? 1 : 0;
+        int bad4 = kerb_exec_argv_status(cstr("/bin/echo"), args, cstr(""), cstr("")) != -1 ? 1 : 0;
+        _exit((bad1 || bad2 || bad3 || bad4) ? 1 : 0);
+    }
+    if (pid2 > 0) {
+        int st2 = 0;
+        CHECK(waitpid(pid2, &st2, 0) == pid2);
+        CHECK(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+    }
+#endif
 }
 
 static void test_tensor_4d_and_openmp(void) {
@@ -458,6 +634,7 @@ static void test_v16_primitives(void) {
 }
 
 int main(void) {
+    test_weights_close_uaf();
     test_weights();
     test_tensor_math();
     test_tools();
@@ -466,6 +643,7 @@ int main(void) {
     test_stdlib_v14();
     test_tensor_4d_and_openmp();
     test_v16_primitives();
+    test_runtime_hardening_v264();
     if (failures != 0) {
         fprintf(stderr, "test_kernels: %d failure(s)\n", failures);
         return 1;

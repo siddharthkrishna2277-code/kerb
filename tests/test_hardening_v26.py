@@ -232,7 +232,6 @@ int main(void) {
         fprintf(stderr, "exec_argv shell-less mismatch\n");
         fail++;
     }
-    if (r.value.data != NULL) free((void *)r.value.data);
     return fail;
 }
 """,

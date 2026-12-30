@@ -8,25 +8,25 @@ struct Compiler {
 }
 
 fn new_compiler() Compiler {
-    let mut meta = slice_zeros_int(32)
+    let mut meta = slice_zeros_int(40)
     meta[9] = -1
     meta[10] = -1
     meta[11] = -1
     meta[12] = -1
     meta[18] = 5000
     return Compiler {
-        ints: slice_zeros_int(1572864),
-        strs: slice_zeros_str(655360),
+        ints: slice_zeros_int(2883584),
+        strs: slice_zeros_str(1048576),
         meta: meta,
-        diag: slice_zeros_str(16)
+        diag: slice_zeros_str(20)
     }
 }
 
 fn safe_cat(a str, b str) str {
-    if str_len(a) <= 1000000 && str_len(b) <= 1000000 {
+    if str_len(a) <= 100000000 && str_len(b) <= 100000000 {
         return str_concat(a, b)
     }
-    return a
+    return ""
 }
 
 fn safe_cat3(a str, b str, cc str) str {
@@ -267,9 +267,12 @@ fn two_char_kind(c1 int, c2 int) int {
 }
 
 fn parse_uint_dec(s str) int
-    ensures result >= 0
+    ensures result >= -1
 {
     let n = str_len(s)
+    if n <= 0 {
+        return -1
+    }
     let mut i = 0
     let mut val = 0
     while i < n
@@ -278,12 +281,14 @@ fn parse_uint_dec(s str) int
         decreases n - i
     {
         let ch = str_byte_at(s, i)
-        if ch >= 48 && ch <= 57 {
-            let d = ch - 48
-            if val < 922337203685477580 || (val == 922337203685477580 && d <= 7) {
-                val = val * 10 + d
-            }
+        if ch < 48 || ch > 57 {
+            return -1
         }
+        let d = ch - 48
+        if val > 922337203685477580 || (val == 922337203685477580 && d > 7) {
+            return -1
+        }
+        val = val * 10 + d
         i = i + 1
     }
     return val
@@ -331,12 +336,12 @@ fn scan_digits_end(src str, i int, n int) int
     return j
 }
 
-fn decode_str_escapes(raw str) str {
+fn decode_str_escapes_c(c Compiler, raw str, file str, line int, col int) str {
     let rlen = str_len(raw)
     let mut k = 0
     let mut decoded = ""
-    while k < rlen
-        invariant k >= 0 && k <= rlen
+    while k < rlen && !has_err(c)
+        invariant k >= 0 && k <= rlen && str_len(decoded) >= 0 && str_len(decoded) <= 1000000
         decreases rlen - k
     {
         let b = str_byte_at(raw, k)
@@ -348,9 +353,11 @@ fn decode_str_escapes(raw str) str {
                 if e == 116 { rep = "\t" }
                 if e == 34 { rep = "\"" }
                 if e == 92 { rep = "\\" }
-                if str_len(decoded) <= 1000000 {
-                    decoded = str_concat(decoded, rep)
+                if str_len(rep) > 1000000 - str_len(decoded) {
+                    set_err(c, 1, file, line, col, "", "", "string literal exceeds 1 MB limit")
+                    return ""
                 }
+                decoded = str_concat(decoded, rep)
                 k = k + 2
             } else {
                 k = k + 1
@@ -364,9 +371,11 @@ fn decode_str_escapes(raw str) str {
             {
                 k2 = k2 + 1
             }
-            if str_len(decoded) <= 1000000 && k2 - s <= 1000000 {
-                decoded = str_concat(decoded, str_slice(raw, s, k2))
+            if k2 - s > 1000000 - str_len(decoded) {
+                set_err(c, 1, file, line, col, "", "", "string literal exceeds 1 MB limit")
+                return ""
             }
+            decoded = str_concat(decoded, str_slice(raw, s, k2))
             k = k2
         }
     }
@@ -392,7 +401,7 @@ fn scan_str_token(c Compiler, src str, start int, n int, file str, line int, col
         if escaped {
             if ch != 110 && ch != 116 && ch != 34 && ch != 92 {
                 let mut msg = "invalid escape in string literal"
-                if ch != 10 {
+                if ch != 10 && ch != 13 {
                     msg = str_concat("invalid escape '\\", str_concat(str_slice(src, j, j + 1), "' in string literal"))
                 }
                 set_err(c, 1, file, line, ccol - 1, "", "", msg)
@@ -407,7 +416,7 @@ fn scan_str_token(c Compiler, src str, start int, n int, file str, line int, col
                 j = j + 1
                 ccol = ccol + 1
             } else {
-                if ch == 10 {
+                if ch == 10 || ch == 13 {
                     set_err(c, 1, file, line, col, "", "", "unterminated string literal")
                     return j
                 }
@@ -432,10 +441,18 @@ fn scan_str_token(c Compiler, src str, start int, n int, file str, line int, col
         raw = str_slice(src, start + 1, j - 1)
     }
     if !has_esc {
+        if str_len(raw) > 1000000 {
+            set_err(c, 1, file, line, col, "", "", "string literal exceeds 1 MB limit")
+            return j
+        }
         push_tok(c, 5, raw, 0, file, line, col)
         return j
     }
-    push_tok(c, 5, decode_str_escapes(raw), 0, file, line, col)
+    let dec = decode_str_escapes_c(c, raw, file, line, col)
+    if has_err(c) {
+        return j
+    }
+    push_tok(c, 5, dec, 0, file, line, col)
     return j
 }
 
@@ -480,6 +497,10 @@ fn tokenize_step(c Compiler, src str, n int, file str, i int, line int, col int)
         let mut ival = 0
         if kind == 3 {
             ival = parse_uint_dec(lit)
+            if ival < 0 {
+                set_err(c, 1, file, line, col, "", "", safe_cat3("integer literal ", lit, " out of range for int64"))
+                return end
+            }
         }
         push_tok(c, kind, lit, ival, file, line, col)
         c.meta[30] = col + (end - i)

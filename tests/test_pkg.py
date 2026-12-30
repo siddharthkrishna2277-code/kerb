@@ -211,17 +211,17 @@ def test_pkg_install_unverified_cleans_staged_git_and_no_lock(tmp_path):
 
 def test_pkg_cycle_rejected(tmp_path):
     a_dir = tmp_path / "pkg_a"
-    b_dir = tmp_path / "pkg_b"
+    b_dir = a_dir / "packages" / "pkg_b"
     (a_dir / "src").mkdir(parents=True)
     (b_dir / "src").mkdir(parents=True)
     (a_dir / "kerb.toml").write_text(
-        f'[package]\nname = "pkg_a"\nversion = "0.1.0"\nentry = "src/lib.krb"\n\n'
-        f'[dependencies]\npkg_b = {{ path = "{b_dir}" }}\n',
+        '[package]\nname = "pkg_a"\nversion = "0.1.0"\nentry = "src/lib.krb"\n\n'
+        '[dependencies]\npkg_b = { path = "packages/pkg_b" }\n',
         encoding="utf-8",
     )
     (b_dir / "kerb.toml").write_text(
-        f'[package]\nname = "pkg_b"\nversion = "0.1.0"\nentry = "src/lib.krb"\n\n'
-        f'[dependencies]\npkg_a = {{ path = "{a_dir}" }}\n',
+        '[package]\nname = "pkg_b"\nversion = "0.1.0"\nentry = "src/lib.krb"\n\n'
+        '[dependencies]\npkg_a = { path = "../.." }\n',
         encoding="utf-8",
     )
     (a_dir / "src" / "lib.krb").write_text("fn fa() int { return 1 }\n", encoding="utf-8")

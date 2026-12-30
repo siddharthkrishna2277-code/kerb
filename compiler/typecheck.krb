@@ -18,15 +18,15 @@ import "parser.krb"
 //         24:symdim_count, 25:cur_ret_ty, 26:allow_result
 
 fn set_nd_ty(c Compiler, n int, ty int) int {
-    if n >= 0 && n < 65536 {
-        set_int(c, 655360 + n, ty)
+    if n >= 0 && n < 131072 {
+        set_int(c, 2359296 + n, ty)
     }
     return 0
 }
 
 fn nd_ty(c Compiler, n int) int {
-    if n >= 0 && n < 65536 {
-        return get_int(c, 655360 + n)
+    if n >= 0 && n < 131072 {
+        return get_int(c, 2359296 + n)
     }
     return 0
 }
@@ -138,18 +138,26 @@ fn intern_tensor_type(c Compiler, dtype str, rank int, ast_node int) int {
     return new_type_entry(c, 9, rank, ast_node, dtype)
 }
 
-fn ty_equal_sub(c Compiler, t1 int, t2 int) bool {
-    return ty_equal(c, t1, t2)
+fn ty_equal_sub(c Compiler, t1 int, t2 int, depth int) bool
+    requires depth >= 0 && depth <= 128
+    decreases depth
+{
+    if depth <= 0 { return false }
+    return ty_equal(c, t1, t2, depth - 1)
 }
 
-fn ty_equal(c Compiler, t1 int, t2 int) bool {
+fn ty_equal(c Compiler, t1 int, t2 int, depth int) bool
+    requires depth >= 0 && depth <= 128
+    decreases depth
+{
+    if depth <= 0 { return false }
     if t1 == t2 { return t1 > 0 }
     if t1 <= 0 || t2 <= 0 { return false }
     let k1 = ty_kind(c, t1)
     let k2 = ty_kind(c, t2)
     if k1 != k2 { return false }
     if k1 >= 1 && k1 <= 5 { return true }
-    if k1 == 6 || k1 == 7 { return ty_equal_sub(c, ty_a(c, t1), ty_a(c, t2)) }
+    if k1 == 6 || k1 == 7 { return ty_equal_sub(c, ty_a(c, t1), ty_a(c, t2), depth - 1) }
     if k1 == 8 { return ty_name(c, t1) == ty_name(c, t2) }
     if k1 == 9 {
         return ty_name(c, t1) == ty_name(c, t2) && ty_a(c, t1) == ty_a(c, t2)
@@ -186,13 +194,13 @@ fn format_dims(c Compiler, dim_head int) str {
 
 fn format_type_sub(c Compiler, ty int, depth int) str
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2 + 1{
     return format_type_rec(c, ty, depth)
 }
 
 fn format_type_rec(c Compiler, ty int, depth int) str
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2{
     let k = ty_kind(c, ty)
     if k >= 1 && k <= 5 { return ty_name(c, ty) }
     if k == 8 { return ty_name(c, ty) }
@@ -269,7 +277,38 @@ fn find_struct_field_ty(c Compiler, si int, fname str) int {
         cell = ls_next(c, cell)
         steps = steps + 1
     }
-    return 0
+return 0
+}
+
+fn tc_ty_contains_tr_sub(c Compiler, ty int, depth int) bool
+    requires depth >= 0 && depth <= 8
+    decreases (8 - depth) * 2 + 1{
+    return tc_ty_contains_tr(c, ty, depth)
+}
+
+fn tc_ty_contains_tr(c Compiler, ty int, depth int) bool
+    requires depth >= 0 && depth <= 8
+    decreases (8 - depth) * 2{
+    let k = ty_kind(c, ty)
+    if k == 7 { return true }
+    if depth >= 8 { return false }
+    if k == 6 { return tc_ty_contains_tr_sub(c, ty_a(c, ty), depth + 1) }
+    if k == 8 {
+        let ast = st_ast(c, ty_a(c, ty))
+        if ast < 0 { return false }
+        let mut cell = node_a(c, ast)
+        let mut steps = 0
+        while cell >= 0 && steps < 256
+            invariant steps >= 0 && steps <= 256
+            decreases 256 - steps
+        {
+            let fnd = ls_val(c, cell)
+            if tc_ty_contains_tr_sub(c, nd_ty(c, fnd), depth + 1) { return true }
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+    }
+    return false
 }
 
 fn find_fn_idx(c Compiler, name str) int {
@@ -517,19 +556,19 @@ fn b_param(c Compiler, name str, ty_nd int, next_cell int) int {
 
 fn add_bc(c Compiler, fn_nd int, kind str, expr_src str) int {
     if c.meta.len == 0 { return 0 }
-    if fn_nd < 0 || fn_nd >= 65536 { return 0 }
+    if fn_nd < 0 || fn_nd >= 131072 { return 0 }
     let t0 = c.meta[0]
     tokenize_src(c, expr_src, "<builtin>")
     let t1 = c.meta[0]
     if has_err(c) || t0 < 0 || t1 <= t0 || t1 > 131072 { return 0 }
-    let nx = parse_expr_mode(c, t0, t1, true)
+    let nx = parse_expr_mode(c, t0, t1, true, 0)
     if has_err(c) || nx <= t0 { return 0 }
     let cl = new_node(c, 114, last_node(c), 0, 0, 0, kind, "", "<builtin>", 1)
     let cell = list_cons(c, cl, -1)
     if cell < 0 { return 0 }
     let cur = node_c(c, fn_nd)
     if cur < 0 {
-        set_int(c, 262144 + fn_nd * 6 + 3, cell)
+        set_int(c, 1572864 + fn_nd * 6 + 3, cell)
         return 0
     }
     let mut ccell = cur
@@ -540,7 +579,7 @@ fn add_bc(c Compiler, fn_nd int, kind str, expr_src str) int {
     {
         let nxt = ls_next(c, ccell)
         if nxt < 0 {
-            if ccell < 65536 { set_int(c, 720896 + ccell * 2 + 1, cell) }
+            if ccell < 131072 { set_int(c, 2490368 + ccell * 2 + 1, cell) }
             return 0
         }
         ccell = nxt
@@ -660,6 +699,41 @@ fn register_builtins_agent(c Compiler) int {
     let gp = make_builtin(c, "getpid", -1, b_scalar(c, "int"))
     add_bc(c, gp, "ensures", "result > 0")
 
+    let eas = make_builtin(c, "exec_argv_status", b_param(c, "prog", b_scalar(c, "str"), b_param(c, "args", b_slice(c, "str"), b_param(c, "out_path", b_scalar(c, "str"), b_param(c, "err_path", b_scalar(c, "str"), -1)))), b_scalar(c, "int"))
+    add_bc(c, eas, "requires", "str_len(prog) > 0")
+
+    let fu = make_builtin(c, "fs_unlink", b_param(c, "path", b_scalar(c, "str"), -1), b_scalar(c, "int"))
+    add_bc(c, fu, "requires", "str_len(path) > 0")
+
+    let fmk = make_builtin(c, "fs_mkdir", b_param(c, "path", b_scalar(c, "str"), -1), b_scalar(c, "int"))
+    add_bc(c, fmk, "requires", "str_len(path) > 0")
+
+    let fdt = make_builtin(c, "fs_mkdtemp", b_param(c, "prefix", b_scalar(c, "str"), -1), b_scalar(c, "str"))
+    add_bc(c, fdt, "requires", "str_len(prefix) > 0")
+
+    let frm = make_builtin(c, "fs_rmdir_tree", b_param(c, "path", b_scalar(c, "str"), -1), b_scalar(c, "int"))
+    add_bc(c, frm, "requires", "str_len(path) > 0")
+
+    let frp = make_builtin(c, "fs_realpath", b_param(c, "path", b_scalar(c, "str"), -1), b_scalar(c, "str"))
+    add_bc(c, frp, "requires", "str_len(path) > 0")
+
+    make_builtin(c, "fs_cwd", -1, b_scalar(c, "str"))
+
+    let fid = make_builtin(c, "fs_is_dir", b_param(c, "path", b_scalar(c, "str"), -1), b_scalar(c, "bool"))
+    add_bc(c, fid, "requires", "str_len(path) > 0")
+
+    let fis = make_builtin(c, "fs_is_symlink", b_param(c, "path", b_scalar(c, "str"), -1), b_scalar(c, "bool"))
+    add_bc(c, fis, "requires", "str_len(path) > 0")
+
+    let fld = make_builtin(c, "fs_list_dir", b_param(c, "path", b_scalar(c, "str"), -1), b_tool(c, b_scalar(c, "str")))
+    add_bc(c, fld, "requires", "str_len(path) > 0")
+
+    let fcp = make_builtin(c, "fs_copy", b_param(c, "src", b_scalar(c, "str"), b_param(c, "dst", b_scalar(c, "str"), -1)), b_scalar(c, "int"))
+    add_bc(c, fcp, "requires", "str_len(src) > 0 && str_len(dst) > 0")
+
+    let frn = make_builtin(c, "fs_rename", b_param(c, "src", b_scalar(c, "str"), b_param(c, "dst", b_scalar(c, "str"), -1)), b_scalar(c, "int"))
+    add_bc(c, frn, "requires", "str_len(src) > 0 && str_len(dst) > 0")
+
     let pr = make_builtin(c, "print", b_param(c, "msg", b_scalar(c, "str"), -1), b_scalar(c, "int"))
     add_bc(c, pr, "ensures", "result == 0")
     return 0
@@ -712,7 +786,7 @@ fn register_builtins_std(c Compiler) int {
 
 fn resolve_type_sub(c Compiler, ty_nd int, intro_dims bool, param_names_before int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2 + 1{
     return resolve_type_rec(c, ty_nd, intro_dims, param_names_before, depth)
 }
 
@@ -772,7 +846,7 @@ fn resolve_tensor_type(c Compiler, ty_nd int, intro_dims bool, param_names_befor
 
 fn resolve_type_rec(c Compiler, ty_nd int, intro_dims bool, param_names_before int, depth int) int
     requires depth >= 0 && depth <= 16
-{
+    decreases (16 - depth) * 2{
     if ty_nd < 0 { return 0 }
     let k = node_kind(c, ty_nd)
     if k == 100 {
@@ -842,14 +916,146 @@ fn is_spec_fn_name(c Compiler, name str) bool {
     return fn_is_spec(c, fn_ast(c, fi))
 }
 
-fn check_purity_sub(c Compiler, expr int, kind str, depth int) int
-    requires depth >= 0 && depth <= 128
+fn pure_helper_expr_sub(c Compiler, vis Slice<int>, expr int, depth int) bool
+    requires vis.len >= 1024 && depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2 + 1
 {
-    return check_purity_rec(c, expr, kind, depth)
+    return pure_helper_expr(c, vis, expr, depth)
 }
 
-fn check_purity_rec(c Compiler, expr int, kind str, depth int) int
+fn pure_helper_decl_sub(c Compiler, vis Slice<int>, fi int, depth int) bool
+    requires vis.len >= 1024 && depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2 + 1
+{
+    return pure_helper_decl(c, vis, fi, depth)
+}
+
+fn pure_helper_stmts_sub(c Compiler, vis Slice<int>, head int, depth int) bool
+    requires vis.len >= 1024 && depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2 + 1
+{
+    return pure_helper_stmts(c, vis, head, depth)
+}
+
+fn pure_helper_expr(c Compiler, vis Slice<int>, expr int, depth int) bool
+    requires vis.len >= 1024 && depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2
+{
+    if expr < 0 { return true }
+    if depth >= 32 { return false }
+    let k = node_kind(c, expr)
+    if k == 130 || k == 131 || k == 132 || k == 133 || k == 134 { return true }
+    if k == 135 || k == 137 { return pure_helper_expr_sub(c, vis, node_a(c, expr), depth + 1) }
+    if k == 136 || k == 138 {
+        return pure_helper_expr_sub(c, vis, node_a(c, expr), depth + 1) && pure_helper_expr_sub(c, vis, node_b(c, expr), depth + 1)
+    }
+    if k == 140 {
+        let mut cell = node_a(c, expr)
+        let mut steps = 0
+        while cell >= 0 && steps < 128
+            invariant steps >= 0 && steps <= 128 && vis.len >= 1024
+            decreases 128 - steps
+        {
+            if !pure_helper_expr_sub(c, vis, node_a(c, ls_val(c, cell)), depth + 1) { return false }
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+        return true
+    }
+    if k == 139 {
+        let cname = node_s(c, expr)
+        if !is_pure_builtin(cname) && !is_spec_fn_name(c, cname) {
+            let fi = find_fn_idx(c, cname)
+            if fi < 0 || fi >= 1024 { return false }
+            if vis[fi] != 0 { return false }
+            if !pure_helper_decl_sub(c, vis, fi, depth + 1) { return false }
+        }
+        let mut cell = node_a(c, expr)
+        let mut steps = 0
+        while cell >= 0 && steps < 64
+            invariant steps >= 0 && steps <= 64 && vis.len >= 1024
+            decreases 64 - steps
+        {
+            if !pure_helper_expr_sub(c, vis, ls_val(c, cell), depth + 1) { return false }
+            cell = ls_next(c, cell)
+            steps = steps + 1
+        }
+        return true
+    }
+    return false
+}
+
+fn pure_helper_stmts(c Compiler, vis Slice<int>, head int, depth int) bool
+    requires vis.len >= 1024 && depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2
+{
+    if depth >= 32 { return false }
+    let mut cell = head
+    let mut steps = 0
+    while cell >= 0 && steps < 1024
+        invariant steps >= 0 && steps <= 1024 && vis.len >= 1024
+        decreases 1024 - steps
+    {
+        let st = ls_val(c, cell)
+        let sk = node_kind(c, st)
+        if sk == 120 {
+            if node_c(c, st) != 0 { return false }
+            if !pure_helper_expr_sub(c, vis, node_b(c, st), depth + 1) { return false }
+        } else if sk == 124 {
+            if !pure_helper_expr_sub(c, vis, node_a(c, st), depth + 1) { return false }
+        } else if sk == 126 {
+            if !pure_helper_expr_sub(c, vis, node_a(c, st), depth + 1) { return false }
+            if !pure_helper_stmts_sub(c, vis, node_b(c, st), depth + 1) { return false }
+            if node_d(c, st) >= 0 {
+                let ei = node_d(c, st)
+                if !pure_helper_expr_sub(c, vis, node_a(c, ei), depth + 1) { return false }
+                if !pure_helper_stmts_sub(c, vis, node_b(c, ei), depth + 1) { return false }
+                if node_c(c, ei) >= 0 && !pure_helper_stmts_sub(c, vis, node_c(c, ei), depth + 1) { return false }
+            } else if node_c(c, st) >= 0 {
+                if !pure_helper_stmts_sub(c, vis, node_c(c, st), depth + 1) { return false }
+            }
+        } else {
+            return false
+        }
+        cell = ls_next(c, cell)
+        steps = steps + 1
+    }
+    return cell < 0
+}
+
+fn pure_helper_decl(c Compiler, vis Slice<int>, fi int, depth int) bool
+    requires vis.len >= 1024 && depth >= 0 && depth <= 32
+    decreases (32 - depth) * 2
+{
+    if fi < 0 || fi >= 1024 || depth >= 32 { return false }
+    let fnd = fn_ast(c, fi)
+    if fnd < 0 || fn_is_spec(c, fnd) { return false }
+    if node_file(c, fnd) == "<builtin>" || node_d(c, fnd) < 0 || node_c(c, fnd) >= 0 { return false }
+    if vis[fi] != 0 { return false }
+    let mut v2 = vis
+    v2[fi] = 1
+    let pok = pure_helper_stmts_sub(c, v2, node_d(c, fnd), depth + 1)
+    v2[fi] = 0
+    return pok
+}
+
+fn is_pure_while_helper(c Compiler, name str) bool {
+    let fi = find_fn_idx(c, name)
+    if fi < 0 || fi >= 1024 { return false }
+    let vis = slice_zeros_int(1024)
+    return pure_helper_decl(c, vis, fi, 0)
+}
+
+fn check_purity_sub(c Compiler, expr int, kind str, allow_helpers bool, depth int) int
     requires depth >= 0 && depth <= 128
+    decreases (128 - depth) * 2 + 1
+{
+    return check_purity_rec(c, expr, kind, allow_helpers, depth)
+}
+
+fn check_purity_rec(c Compiler, expr int, kind str, allow_helpers bool, depth int) int
+    requires depth >= 0 && depth <= 128
+    decreases (128 - depth) * 2
 {
     if expr < 0 || has_err(c) { return 0 }
     if depth >= 128 {
@@ -859,7 +1065,11 @@ fn check_purity_rec(c Compiler, expr int, kind str, depth int) int
     let k = node_kind(c, expr)
     if k == 139 {
         let cname = node_s(c, expr)
-        if !is_pure_builtin(cname) && !is_spec_fn_name(c, cname) {
+        let mut allowed = is_pure_builtin(cname) || is_spec_fn_name(c, cname)
+        if !allowed && allow_helpers {
+            allowed = is_pure_while_helper(c, cname)
+        }
+        if !allowed {
             tc_fail_node(c, expr, safe_cat4("impure call '", cname, "' in '", safe_cat(kind, "' contract: only pure expressions, str_len, str_byte_at, str_slice, path_safe, cmd_allowed, arg_count, and spec fns are permitted in contracts")))
             return 0
         }
@@ -869,18 +1079,18 @@ fn check_purity_rec(c Compiler, expr int, kind str, depth int) int
             invariant steps >= 0 && steps <= 64
             decreases 64 - steps
         {
-            check_purity_sub(c, ls_val(c, cell), kind, depth + 1)
+            check_purity_sub(c, ls_val(c, cell), kind, allow_helpers, depth + 1)
             cell = ls_next(c, cell)
             steps = steps + 1
         }
         return 0
     }
     if k == 135 || k == 137 {
-        return check_purity_sub(c, node_a(c, expr), kind, depth + 1)
+        return check_purity_sub(c, node_a(c, expr), kind, allow_helpers, depth + 1)
     }
     if k == 136 {
-        check_purity_sub(c, node_a(c, expr), kind, depth + 1)
-        return check_purity_sub(c, node_b(c, expr), kind, depth + 1)
+        check_purity_sub(c, node_a(c, expr), kind, allow_helpers, depth + 1)
+        return check_purity_sub(c, node_b(c, expr), kind, allow_helpers, depth + 1)
     }
     if k == 138 {
         tc_fail_node(c, expr, safe_cat3("slice indexing is not permitted in '", kind, "' contract (use .len and struct fields)"))
@@ -894,7 +1104,7 @@ fn check_purity_rec(c Compiler, expr int, kind str, depth int) int
             decreases 128 - steps
         {
             let finit = ls_val(c, cell)
-            check_purity_sub(c, node_a(c, finit), kind, depth + 1)
+            check_purity_sub(c, node_a(c, finit), kind, allow_helpers, depth + 1)
             cell = ls_next(c, cell)
             steps = steps + 1
         }
@@ -904,7 +1114,7 @@ fn check_purity_rec(c Compiler, expr int, kind str, depth int) int
 
 fn block_returns(c Compiler, head int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     let mut cell = head
     let mut steps = 0
     while cell >= 0 && steps < 4096
@@ -920,13 +1130,13 @@ fn block_returns(c Compiler, head int, depth int) bool
 
 fn stmt_returns_sub(c Compiler, st int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     return stmt_returns(c, st, depth)
 }
 
 fn stmt_returns(c Compiler, st int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2{
     if st < 0 || depth >= 64 { return false }
     let k = node_kind(c, st)
     if k == 124 { return true }
@@ -946,7 +1156,7 @@ fn stmt_returns(c Compiler, st int, depth int) bool
 
 fn check_expr(c Compiler, expr int, tool_mode int, depth int) int
     requires depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 3 + 2{
     if expr < 0 || has_err(c) { return 0 }
     if depth >= 128 {
         tc_fail_node(c, expr, "expression nesting depth exceeded")
@@ -954,18 +1164,15 @@ fn check_expr(c Compiler, expr int, tool_mode int, depth int) int
     }
     let res = check_expr_inner(c, expr, tool_mode, depth)
     set_nd_ty(c, expr, res)
-    if !has_err(c) && ty_kind(c, res) == 7 && tool_mode == 0 {
-        let ek = node_kind(c, expr)
-        if ek == 134 || ek == 139 {
-            tc_fail_node(c, expr, safe_cat3("unhandled ", format_type(c, res), " value: ToolResult must be explicitly unwrapped with match (or returned/passed onward as a ToolResult)"))
-        }
+    if !has_err(c) && tc_ty_contains_tr(c, res, 0) && tool_mode == 0 {
+        tc_fail_node(c, expr, safe_cat3("unhandled ", format_type(c, res), " value: ToolResult must be explicitly unwrapped with match (or returned/passed onward as a ToolResult)"))
     }
     return res
 }
 
 fn check_expr_inner(c Compiler, expr int, tool_mode int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 3 + 1{
     let k = node_kind(c, expr)
     if k == 130 { return 1 }
     if k == 131 { return 2 }
@@ -1004,7 +1211,7 @@ fn tc_ident(c Compiler, expr int, allow_tool bool) int {
 
 fn tc_unary(c Compiler, expr int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 3{
     let op = node_s(c, expr)
     let ot = check_expr(c, node_a(c, expr), 2, depth + 1)
     if has_err(c) { return 0 }
@@ -1025,7 +1232,7 @@ fn tc_unary(c Compiler, expr int, depth int) int
 
 fn tc_binary(c Compiler, expr int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 3{
     let lt = check_expr(c, node_a(c, expr), 2, depth + 1)
     if has_err(c) { return 0 }
     let rt = check_expr(c, node_b(c, expr), 2, depth + 1)
@@ -1037,7 +1244,7 @@ fn tc_binary(c Compiler, expr int, depth int) int
         return 0
     }
     if op == "+" || op == "-" || op == "*" || op == "/" {
-        if ty_equal(c, lt, rt) && (lt == 1 || lt == 2) { return lt }
+        if ty_equal(c, lt, rt, 1) && (lt == 1 || lt == 2) { return lt }
         tc_fail_node(c, expr, safe_cat4(safe_cat3("operator '", op, "' requires matching int or f32 operands, got "), format_type(c, lt), " and ", format_type(c, rt)))
         return 0
     }
@@ -1047,13 +1254,13 @@ fn tc_binary(c Compiler, expr int, depth int) int
         return 0
     }
     if op == "<" || op == "<=" || op == ">" || op == ">=" {
-        if ty_equal(c, lt, rt) && (lt == 1 || lt == 2) { return 3 }
+        if ty_equal(c, lt, rt, 1) && (lt == 1 || lt == 2) { return 3 }
         tc_fail_node(c, expr, safe_cat4(safe_cat3("operator '", op, "' requires matching int or f32 operands, got "), format_type(c, lt), " and ", format_type(c, rt)))
         return 0
     }
     if op == "==" || op == "!=" {
         let lk = ty_kind(c, lt)
-        if ty_equal(c, lt, rt) && lk >= 1 && lk <= 4 { return 3 }
+        if ty_equal(c, lt, rt, 1) && lk >= 1 && lk <= 4 { return 3 }
         tc_fail_node(c, expr, safe_cat4(safe_cat3("operator '", op, "' requires matching scalar operands, got "), format_type(c, lt), " and ", format_type(c, rt)))
         return 0
     }
@@ -1062,7 +1269,7 @@ fn tc_binary(c Compiler, expr int, depth int) int
 
 fn tc_field(c Compiler, expr int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 3{
     let ot = check_expr(c, node_a(c, expr), 2, depth + 1)
     if has_err(c) { return 0 }
     let oknd = ty_kind(c, ot)
@@ -1088,7 +1295,7 @@ fn tc_field(c Compiler, expr int, depth int) int
 
 fn tc_index(c Compiler, expr int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 3{
     if c.meta.len > 29 && c.meta[29] != 0 {
         tc_fail_node(c, expr, "slice indexing is not permitted in spec fn")
         return 0
@@ -1111,7 +1318,7 @@ fn tc_index(c Compiler, expr int, depth int) int
 
 fn tc_struct_lit(c Compiler, expr int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 3{
     let sname = node_s(c, expr)
     let si = find_struct_idx(c, sname)
     if si < 0 {
@@ -1158,7 +1365,7 @@ fn tc_struct_lit(c Compiler, expr int, depth int) int
         if ty_kind(c, exp_ty) == 7 { mode = 1 }
         let vt = check_expr(c, fval, mode, depth + 1)
         if has_err(c) { return 0 }
-        if !ty_equal(c, vt, exp_ty) {
+        if !ty_equal(c, vt, exp_ty, 1) {
             tc_fail_node(c, fval, safe_cat4(safe_cat4("type mismatch for field '", sname, ".", fname), "': expected ", format_type(c, exp_ty), safe_cat(", got ", format_type(c, vt))))
             return 0
         }
@@ -1194,7 +1401,7 @@ fn tc_struct_lit(c Compiler, expr int, depth int) int
 
 fn tc_call(c Compiler, expr int, depth int) int
     requires depth >= 0 && depth < 128
-{
+    decreases (128 - depth) * 3{
     let fname = node_s(c, expr)
     let fi = find_fn_idx(c, fname)
     if fi < 0 {
@@ -1257,7 +1464,7 @@ fn tc_call(c Compiler, expr int, depth int) int
         if ty_kind(c, pty) == 7 { mode = 1 }
         let aty = check_expr(c, arg, mode, depth + 1)
         if has_err(c) { return 0 }
-        if !ty_equal(c, aty, pty) {
+        if !ty_equal(c, aty, pty, 1) {
             tc_fail_node(c, arg, safe_cat4(safe_cat3("argument type mismatch in call to '", fname, "': expected "), format_type(c, pty), ", got ", format_type(c, aty)))
             return 0
         }
@@ -1277,7 +1484,7 @@ fn tc_call(c Compiler, expr int, depth int) int
 
 fn check_block(c Compiler, head int, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 3 + 2{
     push_scope(c)
     let mut cell = head
     let mut steps = 0
@@ -1297,7 +1504,7 @@ fn check_block(c Compiler, head int, depth int) int
 
 fn tc_let(c Compiler, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases 64 - depth{
     let name = node_s(c, st)
     let ty_nd = node_a(c, st)
     let val = node_b(c, st)
@@ -1312,7 +1519,7 @@ fn tc_let(c Compiler, st int, depth int) int
     if ty_nd >= 0 {
         let ann = resolve_type_rec(c, ty_nd, false, 4096, 0)
         if has_err(c) { return 0 }
-        if !ty_equal(c, vt, ann) {
+        if !ty_equal(c, vt, ann, 1) {
             tc_fail_node(c, val, safe_cat4(safe_cat3("type mismatch for '", name, "': expected "), format_type(c, ann), ", got ", format_type(c, vt)))
             return 0
         }
@@ -1325,7 +1532,7 @@ fn tc_let(c Compiler, st int, depth int) int
 
 fn tc_assign(c Compiler, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases 64 - depth{
     let name = node_s(c, st)
     let bi = scope_lookup(c, name)
     if bi < 0 {
@@ -1346,7 +1553,7 @@ fn tc_assign(c Compiler, st int, depth int) int
     let val = node_a(c, st)
     let vt = check_expr(c, val, mode, depth + 1)
     if has_err(c) { return 0 }
-    if !ty_equal(c, vt, bty) {
+    if !ty_equal(c, vt, bty, 1) {
         tc_fail_node(c, val, safe_cat4(safe_cat3("type mismatch in assignment to '", name, "': expected "), format_type(c, bty), ", got ", format_type(c, vt)))
         return 0
     }
@@ -1357,7 +1564,7 @@ fn tc_assign(c Compiler, st int, depth int) int
 
 fn tc_field_assign(c Compiler, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases 64 - depth{
     let oname = node_s(c, st)
     let fname = node_s2(c, st)
     let bi = scope_lookup(c, oname)
@@ -1380,12 +1587,15 @@ fn tc_field_assign(c Compiler, st int, depth int) int
         tc_fail_node(c, st, safe_cat4("struct '", ty_name(c, bty), "' has no field '", safe_cat(fname, "'")))
         return 0
     }
-    let mut mode = 2
-    if ty_kind(c, exp_ty) == 7 { mode = 1 }
+    if ty_kind(c, exp_ty) == 7 {
+        tc_fail_node(c, st, safe_cat4("cannot overwrite unhandled ", format_type(c, exp_ty), " field '", safe_cat3(oname, ".", safe_cat(fname, "'"))))
+        return 0
+    }
+    let mode = 2
     let val = node_a(c, st)
     let vt = check_expr(c, val, mode, depth + 1)
     if has_err(c) { return 0 }
-    if !ty_equal(c, vt, exp_ty) {
+    if !ty_equal(c, vt, exp_ty, 1) {
         tc_fail_node(c, val, safe_cat4(safe_cat4("type mismatch in assignment to '", oname, ".", fname), "': expected ", format_type(c, exp_ty), safe_cat(", got ", format_type(c, vt))))
         return 0
     }
@@ -1395,7 +1605,7 @@ fn tc_field_assign(c Compiler, st int, depth int) int
 
 fn tc_index_assign(c Compiler, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases 64 - depth{
     let target = node_a(c, st)
     let idx = node_b(c, st)
     let val = node_c(c, st)
@@ -1435,6 +1645,7 @@ fn tc_index_assign(c Compiler, st int, depth int) int
                 tc_fail_node(c, target, safe_cat4("struct '", ty_name(c, bty), "' has no field '", safe_cat(node_s(c, target), "'")))
                 return 0
             }
+            set_nd_ty(c, node_a(c, target), bty)
             ttype = fty
         } else {
             tc_fail_node(c, target, "invalid slice assignment target")
@@ -1455,7 +1666,7 @@ fn tc_index_assign(c Compiler, st int, depth int) int
     let vt = check_expr(c, val, 2, depth + 1)
     if has_err(c) { return 0 }
     let elem = ty_a(c, ttype)
-    if !ty_equal(c, vt, elem) {
+    if !ty_equal(c, vt, elem, 1) {
         tc_fail_node(c, val, safe_cat4("type mismatch in slice element assignment: expected ", format_type(c, elem), ", got ", format_type(c, vt)))
         return 0
     }
@@ -1465,8 +1676,10 @@ fn tc_index_assign(c Compiler, st int, depth int) int
 
 fn tc_while(c Compiler, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases (64 - depth) * 3{
     let cond = node_a(c, st)
+    check_purity_rec(c, cond, "while condition", true, 0)
+    if has_err(c) { return 0 }
     let ct = check_expr(c, cond, 2, depth + 1)
     if has_err(c) { return 0 }
     if ct != 3 {
@@ -1481,7 +1694,7 @@ fn tc_while(c Compiler, st int, depth int) int
         decreases 64 - steps
     {
         let inv = ls_val(c, icell)
-        check_purity_rec(c, inv, "invariant", 0)
+        check_purity_rec(c, inv, "invariant", false, 0)
         if has_err(c) { return 0 }
         c.meta[30] = 1
         let it = check_expr(c, inv, 2, depth + 1)
@@ -1495,7 +1708,7 @@ fn tc_while(c Compiler, st int, depth int) int
         steps = steps + 1
     }
     let dec = node_c(c, st)
-    check_purity_rec(c, dec, "decreases", 0)
+    check_purity_rec(c, dec, "decreases", false, 0)
     if has_err(c) { return 0 }
     c.meta[30] = 1
     let dt = check_expr(c, dec, 2, depth + 1)
@@ -1510,7 +1723,7 @@ fn tc_while(c Compiler, st int, depth int) int
 
 fn tc_match(c Compiler, st int, depth int) int
     requires depth >= 0 && depth < 64
-{
+    decreases (64 - depth) * 3{
     let expr = node_a(c, st)
     let scr = check_expr(c, expr, 1, depth + 1)
     if has_err(c) { return 0 }
@@ -1552,7 +1765,7 @@ fn tc_match(c Compiler, st int, depth int) int
 
 fn check_stmt(c Compiler, st int, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 3 + 1{
     if st < 0 || has_err(c) { return 0 }
     if depth >= 64 {
         tc_fail_node(c, st, "statement nesting depth exceeded")
@@ -1589,7 +1802,7 @@ fn check_stmt(c Compiler, st int, depth int) int
         let re = node_a(c, st)
         let vt = check_expr(c, re, mode, depth + 1)
         if has_err(c) { return 0 }
-        if !ty_equal(c, vt, exp) {
+        if !ty_equal(c, vt, exp, 1) {
             tc_fail_node(c, re, safe_cat4("return type mismatch: expected ", format_type(c, exp), ", got ", format_type(c, vt)))
         }
         return 0
@@ -1623,7 +1836,7 @@ fn check_stmt(c Compiler, st int, depth int) int
 
 fn check_stmt_sub(c Compiler, st int, depth int) int
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 3 + 2{
     return check_stmt(c, st, depth)
 }
 
@@ -1631,13 +1844,13 @@ fn check_stmt_sub(c Compiler, st int, depth int) int
 
 fn check_struct_cycle_sub(c Compiler, si int, file str, line int, depth int) int
     requires depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2 + 1{
     return check_struct_cycle_dfs(c, si, file, line, depth)
 }
 
 fn check_struct_cycle_dfs(c Compiler, si int, file str, line int, depth int) int
     requires depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2{
     if si < 0 || si >= 512 || has_err(c) { return 0 }
     if depth >= 128 {
         tc_fail(c, file, line, "struct nesting depth exceeded")
@@ -1717,14 +1930,15 @@ fn check_function_decl(c Compiler, fnd int) int {
 
     let mut ccell = node_c(c, fnd)
     let mut csteps = 0
+    let mut dec_count = 0
     while ccell >= 0 && csteps < 64 && !has_err(c)
-        invariant csteps >= 0 && csteps <= 64 && c.meta.len > 30 && c.diag.len > 7
+        invariant csteps >= 0 && csteps <= 64 && dec_count >= 0 && dec_count <= csteps && c.meta.len > 30 && c.diag.len > 7
         decreases 64 - csteps
     {
         let cl = ls_val(c, ccell)
         let ckind = node_s(c, cl)
         let cexpr = node_a(c, cl)
-        check_purity_rec(c, cexpr, ckind, 0)
+        check_purity_rec(c, cexpr, ckind, false, 0)
         if has_err(c) { return 0 }
         if ckind == "ensures" { c.meta[26] = 1 } else { c.meta[26] = 0 }
         c.meta[30] = 1
@@ -1733,6 +1947,11 @@ fn check_function_decl(c Compiler, fnd int) int {
         c.meta[30] = 0
         if has_err(c) { return 0 }
         if ckind == "decreases" {
+            dec_count = dec_count + 1
+            if dec_count > 1 {
+                tc_fail_node(c, fnd, safe_cat3("function '", fname, "' may have at most one 'decreases' clause"))
+                return 0
+            }
             if ct != 1 {
                 tc_fail_node(c, cexpr, safe_cat("'decreases' clause must have type int, got ", format_type(c, ct)))
                 return 0
@@ -1770,19 +1989,19 @@ fn check_function_decl(c Compiler, fnd int) int {
 
 fn check_spec_rec_dfs_sub(c Compiler, colors Slice<int>, fi int, file str, line int, depth int) int
     requires colors.len >= 1024 && depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2 + 1{
     return check_spec_rec_dfs(c, colors, fi, file, line, depth)
 }
 
 fn check_spec_rec_expr_sub(c Compiler, colors Slice<int>, expr int, depth int) int
     requires colors.len >= 1024 && depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2 + 1{
     return check_spec_rec_expr(c, colors, expr, depth)
 }
 
 fn check_spec_rec_expr(c Compiler, colors Slice<int>, expr int, depth int) int
     requires colors.len >= 1024 && depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2{
     if expr < 0 || has_err(c) || depth >= 128 { return 0 }
     let k = node_kind(c, expr)
     if k == 139 {
@@ -1827,13 +2046,13 @@ fn check_spec_rec_expr(c Compiler, colors Slice<int>, expr int, depth int) int
 
 fn check_spec_rec_block_sub(c Compiler, colors Slice<int>, head int, depth int) int
     requires colors.len >= 1024 && depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2 + 1{
     return check_spec_rec_block(c, colors, head, depth)
 }
 
 fn check_spec_rec_block(c Compiler, colors Slice<int>, head int, depth int) int
     requires colors.len >= 1024 && depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2{
     if depth >= 128 || has_err(c) { return 0 }
     let mut cell = head
     let mut steps = 0
@@ -1865,7 +2084,7 @@ fn check_spec_rec_block(c Compiler, colors Slice<int>, head int, depth int) int
 
 fn check_spec_rec_dfs(c Compiler, colors Slice<int>, fi int, file str, line int, depth int) int
     requires colors.len >= 1024 && depth >= 0 && depth <= 128
-{
+    decreases (128 - depth) * 2{
     if fi < 0 || fi >= 1024 || has_err(c) { return 0 }
     let fnd = fn_ast(c, fi)
     if !fn_is_spec(c, fnd) { return 0 }
@@ -1902,13 +2121,13 @@ fn fn_has_decreases(c Compiler, fnd int) bool {
 
 fn fn_calls_expr_sub(c Compiler, target str, expr int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     return fn_calls_expr(c, target, expr, depth)
 }
 
 fn fn_calls_expr(c Compiler, target str, expr int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2{
     if expr < 0 || depth >= 64 { return false }
     let k = node_kind(c, expr)
     if k == 135 || k == 137 { return fn_calls_expr_sub(c, target, node_a(c, expr), depth + 1) }
@@ -1946,13 +2165,13 @@ fn fn_calls_expr(c Compiler, target str, expr int, depth int) bool
 
 fn fn_calls_block_sub(c Compiler, target str, head int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2 + 1{
     return fn_calls_block(c, target, head, depth)
 }
 
 fn fn_calls_block(c Compiler, target str, head int, depth int) bool
     requires depth >= 0 && depth <= 64
-{
+    decreases (64 - depth) * 2{
     if head < 0 || depth >= 64 { return false }
     let mut cell = head
     let mut s = 0
@@ -1989,45 +2208,44 @@ fn fn_calls_block(c Compiler, target str, head int, depth int) bool
     return false
 }
 
-fn fn_reaches_expr_sub(c Compiler, vis Slice<int>, target int, expr int, depth int) bool
-    requires vis.len >= 1024 && depth >= 0 && depth <= 64
-{
-    return fn_reaches_expr(c, vis, target, expr, depth)
+fn fn_reaches_expr_sub(c Compiler, stamp int, target int, expr int, depth int) bool
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2 + 1{
+    return fn_reaches_expr(c, stamp, target, expr, depth)
 }
 
-fn fn_reaches_block_sub(c Compiler, vis Slice<int>, target int, head int, depth int) bool
-    requires vis.len >= 1024 && depth >= 0 && depth <= 64
-{
-    return fn_reaches_block(c, vis, target, head, depth)
+fn fn_reaches_block_sub(c Compiler, stamp int, target int, head int, depth int) bool
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2 + 1{
+    return fn_reaches_block(c, stamp, target, head, depth)
 }
 
-fn fn_reaches_expr(c Compiler, vis Slice<int>, target int, expr int, depth int) bool
-    requires vis.len >= 1024 && depth >= 0 && depth <= 64
-{
+fn fn_reaches_expr(c Compiler, stamp int, target int, expr int, depth int) bool
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2{
     if expr < 0 || depth >= 64 { return false }
     let k = node_kind(c, expr)
-    if k == 135 || k == 137 { return fn_reaches_expr_sub(c, vis, target, node_a(c, expr), depth + 1) }
+    if k == 135 || k == 137 { return fn_reaches_expr_sub(c, stamp, target, node_a(c, expr), depth + 1) }
     if k == 136 || k == 138 {
-        return fn_reaches_expr_sub(c, vis, target, node_a(c, expr), depth + 1) || fn_reaches_expr_sub(c, vis, target, node_b(c, expr), depth + 1)
+        return fn_reaches_expr_sub(c, stamp, target, node_a(c, expr), depth + 1) || fn_reaches_expr_sub(c, stamp, target, node_b(c, expr), depth + 1)
     }
     if k == 139 {
         let ci = find_fn_idx(c, node_s(c, expr))
         if ci == target { return true }
         if ci >= 0 && ci < 1024 {
             let cf = fn_ast(c, ci)
-            if !fn_is_spec(c, cf) && vis[ci] == 0 {
-                let mut mvis = vis
-                mvis[ci] = 1
-                if fn_reaches_block_sub(c, mvis, target, node_d(c, cf), depth + 1) { return true }
+            if !fn_is_spec(c, cf) && get_int(c, 1034001 + ci) != stamp {
+                set_int(c, 1034001 + ci, stamp)
+                if fn_reaches_block_sub(c, stamp, target, node_d(c, cf), depth + 1) { return true }
             }
         }
         let mut ac = node_a(c, expr)
         let mut s = 0
         while ac >= 0 && s < 64
-            invariant s >= 0 && s <= 64 && vis.len >= 1024
+            invariant s >= 0 && s <= 64
             decreases 64 - s
         {
-            if fn_reaches_expr_sub(c, vis, target, ls_val(c, ac), depth + 1) { return true }
+            if fn_reaches_expr_sub(c, stamp, target, ls_val(c, ac), depth + 1) { return true }
             ac = ls_next(c, ac)
             s = s + 1
         }
@@ -2037,10 +2255,10 @@ fn fn_reaches_expr(c Compiler, vis Slice<int>, target int, expr int, depth int) 
         let mut fc = node_a(c, expr)
         let mut s = 0
         while fc >= 0 && s < 64
-            invariant s >= 0 && s <= 64 && vis.len >= 1024
+            invariant s >= 0 && s <= 64
             decreases 64 - s
         {
-            if fn_reaches_expr_sub(c, vis, target, node_a(c, ls_val(c, fc)), depth + 1) { return true }
+            if fn_reaches_expr_sub(c, stamp, target, node_a(c, ls_val(c, fc)), depth + 1) { return true }
             fc = ls_next(c, fc)
             s = s + 1
         }
@@ -2048,38 +2266,38 @@ fn fn_reaches_expr(c Compiler, vis Slice<int>, target int, expr int, depth int) 
     return false
 }
 
-fn fn_reaches_block(c Compiler, vis Slice<int>, target int, head int, depth int) bool
-    requires vis.len >= 1024 && depth >= 0 && depth <= 64
-{
+fn fn_reaches_block(c Compiler, stamp int, target int, head int, depth int) bool
+    requires depth >= 0 && depth <= 64
+    decreases (64 - depth) * 2{
     if head < 0 || depth >= 64 { return false }
     let mut cell = head
     let mut s = 0
     while cell >= 0 && s < 4096
-        invariant s >= 0 && s <= 4096 && vis.len >= 1024
+        invariant s >= 0 && s <= 4096
         decreases 4096 - s
     {
         let st = ls_val(c, cell)
         let k = node_kind(c, st)
-        if k == 120 { if fn_reaches_expr(c, vis, target, node_b(c, st), 0) { return true } }
+        if k == 120 { if fn_reaches_expr(c, stamp, target, node_b(c, st), depth + 1) { return true } }
         if k == 121 || k == 122 || k == 124 || k == 125 {
-            if fn_reaches_expr(c, vis, target, node_a(c, st), 0) { return true }
+            if fn_reaches_expr(c, stamp, target, node_a(c, st), depth + 1) { return true }
         }
         if k == 123 {
-            if fn_reaches_expr(c, vis, target, node_b(c, st), 0) || fn_reaches_expr(c, vis, target, node_c(c, st), 0) { return true }
+            if fn_reaches_expr(c, stamp, target, node_b(c, st), depth + 1) || fn_reaches_expr(c, stamp, target, node_c(c, st), depth + 1) { return true }
         }
         if k == 126 {
-            if fn_reaches_expr(c, vis, target, node_a(c, st), 0) { return true }
-            if fn_reaches_block_sub(c, vis, target, node_b(c, st), depth + 1) { return true }
-            if node_c(c, st) >= 0 && fn_reaches_block_sub(c, vis, target, node_c(c, st), depth + 1) { return true }
+            if fn_reaches_expr(c, stamp, target, node_a(c, st), depth + 1) { return true }
+            if fn_reaches_block_sub(c, stamp, target, node_b(c, st), depth + 1) { return true }
+            if node_c(c, st) >= 0 && fn_reaches_block_sub(c, stamp, target, node_c(c, st), depth + 1) { return true }
         }
         if k == 127 {
-            if fn_reaches_expr(c, vis, target, node_a(c, st), 0) { return true }
-            if fn_reaches_block_sub(c, vis, target, node_d(c, st), depth + 1) { return true }
+            if fn_reaches_expr(c, stamp, target, node_a(c, st), depth + 1) { return true }
+            if fn_reaches_block_sub(c, stamp, target, node_d(c, st), depth + 1) { return true }
         }
         if k == 128 {
-            if fn_reaches_expr(c, vis, target, node_a(c, st), 0) { return true }
-            if fn_reaches_block_sub(c, vis, target, node_b(c, st), depth + 1) { return true }
-            if fn_reaches_block_sub(c, vis, target, node_c(c, st), depth + 1) { return true }
+            if fn_reaches_expr(c, stamp, target, node_a(c, st), depth + 1) { return true }
+            if fn_reaches_block_sub(c, stamp, target, node_b(c, st), depth + 1) { return true }
+            if fn_reaches_block_sub(c, stamp, target, node_c(c, st), depth + 1) { return true }
         }
         cell = ls_next(c, cell)
         s = s + 1
@@ -2087,10 +2305,17 @@ fn fn_reaches_block(c Compiler, vis Slice<int>, target int, head int, depth int)
     return false
 }
 
+fn next_reaches_stamp(c Compiler) int {
+    let cur = get_int(c, 1034000)
+    let mut nxt = 1
+    if cur >= 0 && cur < 1000000000 { nxt = cur + 1 }
+    set_int(c, 1034000, nxt)
+    return nxt
+}
+
 fn check_fn_recursion(c Compiler) int {
     if c.meta.len <= 21 { return 0 }
     let nf = c.meta[21]
-    let sandbox = c.meta[16] != 0
     let mut fi = 0
     while fi < nf && fi < 1024 && !has_err(c)
         invariant fi >= 0 && c.meta.len > 21
@@ -2103,12 +2328,10 @@ fn check_fn_recursion(c Compiler) int {
                 tc_fail_node(c, fnd, safe_cat3("recursive function '", fname, "' requires a 'decreases' clause to prove termination"))
                 return 0
             }
-            if sandbox {
-                let vis = slice_zeros_int(1024)
-                if fn_reaches_block(c, vis, fi, node_d(c, fnd), 0) {
-                    tc_fail_node(c, fnd, safe_cat3("mutually recursive function '", fname, "' requires a 'decreases' clause under --sandbox"))
-                    return 0
-                }
+            let st = next_reaches_stamp(c)
+            if fn_reaches_block(c, st, fi, node_d(c, fnd), 0) {
+                tc_fail_node(c, fnd, safe_cat3("mutually recursive function '", fname, "' requires a 'decreases' clause"))
+                return 0
             }
         }
         fi = fi + 1

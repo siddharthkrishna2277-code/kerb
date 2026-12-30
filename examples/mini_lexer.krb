@@ -24,11 +24,12 @@ fn tokenize(src str, max_tokens int) LexResult
         invariant tokens.len == max_tokens
         decreases n - i
     {
-        if is_space(str_byte_at(src, i)) {
+        let b0 = str_byte_at(src, i)
+        if b0 == 32 || b0 == 9 || b0 == 10 {
             i = i + 1
         } else {
             let start = i
-            while i < n && !is_space(str_byte_at(src, i))
+            while i < n && !(str_byte_at(src, i) == 32 || str_byte_at(src, i) == 9 || str_byte_at(src, i) == 10)
                 invariant i >= start && i <= n
                 invariant count >= 0 && count < tokens.len
                 decreases n - i

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -108,14 +109,20 @@ def validate_rel_entry(entry: str) -> str:
 
 
 def validate_path_value(path_str: str) -> str:
-    if not path_str or _has_bad_chars(path_str):
-        raise PackageError(f"invalid dependency path '{path_str}'")
+    if not path_str or _has_bad_chars(path_str) or os.path.isabs(path_str) or Path(path_str).is_absolute():
+        raise PackageError(f"invalid dependency path '{path_str}' (must be relative to project root)")
     return path_str
 
 
 def validate_git_url(url: str) -> str:
     if not url or url.startswith("-") or _has_bad_chars(url, forbid_space=True):
         raise PackageError(f"invalid git URL '{url}'")
+    if url.lower().startswith("ext::") or "::" in url:
+        raise PackageError(f"invalid git URL '{url}' (ext:: transport is forbidden)")
+    if "://" in url:
+        scheme = url.split("://", 1)[0].lower()
+        if scheme not in ("https", "ssh", "git"):
+            raise PackageError(f"invalid git URL scheme '{scheme}://' in '{url}' (allowed: https://, ssh://, git://)")
     return url
 
 
@@ -184,8 +191,33 @@ def _parse_inline_table(raw: str, dep_name: str) -> dict[str, str]:
     inner = s[1:-1].strip()
     if not inner:
         raise PackageError(f"dependency '{dep_name}' table is empty", package=dep_name)
+    items: list[str] = []
+    buf: list[str] = []
+    in_str = False
+    esc = False
+    for ch in inner:
+        if esc:
+            esc = False
+            buf.append(ch)
+            continue
+        if ch == "\\" and in_str:
+            esc = True
+            buf.append(ch)
+            continue
+        if ch == '"':
+            in_str = not in_str
+            buf.append(ch)
+            continue
+        if ch == "," and not in_str:
+            items.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    if in_str:
+        raise PackageError(f"unterminated quoted string in dependency '{dep_name}'", package=dep_name)
+    items.append("".join(buf))
     out: dict[str, str] = {}
-    for item in inner.split(","):
+    for item in items:
         item = item.strip()
         if not item:
             continue
@@ -277,6 +309,8 @@ def parse_lock(path: str | Path) -> dict[str, LockedPackage]:
     text = p.read_text(encoding="utf-8")
     entries: list[dict[str, str]] = []
     current: dict[str, str] | None = None
+    seen_lock_version = False
+    allowed_keys = {"name", "version", "source", "entry", "tree_sha256", "contracts_sha256", "verified_by"}
     for lineno, orig in enumerate(text.splitlines(), start=1):
         line = _strip_comment(orig).strip()
         if not line:
@@ -291,14 +325,19 @@ def parse_lock(path: str | Path) -> dict[str, LockedPackage]:
         k, v = line.split("=", 1)
         key = k.strip()
         if current is None:
-            if key == "lock_version" and v.strip() == "1":
+            if key == "lock_version" and v.strip() == "1" and not seen_lock_version:
+                seen_lock_version = True
                 continue
-            raise PackageError(f"{p}:{lineno}: unexpected header key '{key}' in kerb.lock", path=str(p))
+            raise PackageError(f"{p}:{lineno}: unexpected or invalid header key '{key}' in kerb.lock", path=str(p))
+        if key not in allowed_keys:
+            raise PackageError(f"{p}:{lineno}: unknown key '{key}' in kerb.lock", path=str(p))
         if key in current:
             raise PackageError(f"{p}:{lineno}: duplicate key '{key}' in kerb.lock", path=str(p))
         current[key] = _parse_quoted_str(v, f"lock.{key}")
     if current is not None:
         entries.append(current)
+    if not seen_lock_version:
+        raise PackageError(f"{p}: kerb.lock missing required 'lock_version = 1' header", path=str(p))
 
     locked: dict[str, LockedPackage] = {}
     req_keys = ("name", "version", "source", "entry", "tree_sha256", "contracts_sha256", "verified_by")
@@ -355,16 +394,43 @@ def _collect_pkg_files(pkg_dir: Path, *, include_manifest: bool = True) -> list[
     rels: list[str] = []
     if not pkg_dir.is_dir():
         return rels
-    for child in sorted(pkg_dir.rglob("*")):
-        if not child.is_file():
-            continue
-        rel = child.relative_to(pkg_dir)
-        if any(part in (".git", ".kerb") for part in rel.parts):
-            continue
-        if child.name == "kerb.toml" and include_manifest:
-            rels.append(rel.as_posix())
-        elif child.suffix == ".krb":
-            rels.append(rel.as_posix())
+    root = pkg_dir.resolve()
+    for dirpath, dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+        cur = Path(dirpath)
+        # Prune excluded metadata directories, but reject symlinks elsewhere.
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            dpath = cur / dname
+            if dname in (".git", ".kerb"):
+                continue
+            if dpath.is_symlink():
+                raise PackageError(
+                    f"symlink not permitted inside package tree: {dpath}",
+                    path=str(dpath),
+                )
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if fpath.is_symlink():
+                raise PackageError(
+                    f"symlink not permitted inside package tree: {fpath}",
+                    path=str(fpath),
+                )
+            if not fpath.is_file():
+                continue
+            try:
+                fpath.resolve().relative_to(root)
+            except ValueError as exc:
+                raise PackageError(
+                    f"package file escapes package directory: {fpath}",
+                    path=str(fpath),
+                ) from exc
+            rel = fpath.relative_to(pkg_dir)
+            if fname == "kerb.toml" and include_manifest:
+                rels.append(rel.as_posix())
+            elif fpath.suffix == ".krb":
+                rels.append(rel.as_posix())
     return sorted(rels)
 
 
@@ -492,18 +558,47 @@ def compute_contracts_sha256(pkg_dir: str | Path) -> str:
             else:
                 reqs = ";".join(_expr_sig(c.expr) for c in fn.contracts if c.kind == "requires")
                 enss = ";".join(_expr_sig(c.expr) for c in fn.contracts if c.kind == "ensures")
-                lines.append(f"FN {fn.name}({params})->{ret} R[{reqs}] E[{enss}]\n")
+                decs = ";".join(_expr_sig(c.expr) for c in fn.contracts if c.kind == "decreases")
+                lines.append(f"FN {fn.name}({params})->{ret} R[{reqs}] E[{enss}] D[{decs}]\n")
     return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
 
 
 def locked_pkg_dir(project_root: Path, locked: LockedPackage) -> Path:
+    validate_pkg_name(locked.name)
+    validate_rel_entry(locked.entry)
+    root = project_root.resolve()
     if locked.source.startswith("path:"):
         raw = locked.source[5:]
         p = Path(raw)
-        return p.resolve() if p.is_absolute() else (project_root / p).resolve()
+        if not raw or os.path.isabs(raw) or p.is_absolute():
+            raise PackageError(
+                f"invalid path source '{locked.source}' for package '{locked.name}'",
+                package=locked.name,
+            )
+        resolved = (project_root / p).resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise PackageError(
+                f"path dependency '{locked.name}' escapes project root: {resolved}",
+                package=locked.name,
+                path=str(resolved),
+            ) from exc
+        return resolved
     if locked.source.startswith("git+") and "#" in locked.source:
         rev = locked.source.rsplit("#", 1)[1]
-        return (project_root / ".kerb" / "pkg" / f"{locked.name}@{rev}").resolve()
+        validate_git_rev(rev, locked.name)
+        pkg_root = (root / ".kerb" / "pkg").resolve()
+        resolved = (pkg_root / f"{locked.name}@{rev}").resolve()
+        try:
+            resolved.relative_to(pkg_root)
+        except ValueError as exc:
+            raise PackageError(
+                f"git package '{locked.name}' escapes .kerb/pkg: {resolved}",
+                package=locked.name,
+                path=str(resolved),
+            ) from exc
+        return resolved
     raise PackageError(f"unsupported source '{locked.source}' for package '{locked.name}'", package=locked.name)
 
 
@@ -598,8 +693,11 @@ def _git_clone_pinned(url: str, rev: str, dest: Path, pkg_name: str) -> None:
         if head.returncode == 0 and head.stdout.strip().lower() == rev:
             return
         shutil.rmtree(dest)
+    protocol_args = ["-c", "protocol.ext.allow=never"]
+    if "://" in url:
+        protocol_args += ["-c", "protocol.file.allow=never"]
     c1 = subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "clone", "--no-checkout", url, str(dest)],
+        ["git", "-c", "core.hooksPath=/dev/null", *protocol_args, "clone", "--no-checkout", "--", url, str(dest)],
         capture_output=True,
         text=True,
     )
@@ -609,7 +707,7 @@ def _git_clone_pinned(url: str, rev: str, dest: Path, pkg_name: str) -> None:
             package=pkg_name,
         )
     c2 = subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(dest), "checkout", "--detach", rev],
+        ["git", "-c", "core.hooksPath=/dev/null", *protocol_args, "-C", str(dest), "checkout", "--detach", rev],
         capture_output=True,
         text=True,
     )
@@ -698,6 +796,29 @@ def _resolve_dep_tree(
                     package=dep.name,
                     path=str(dep_dir),
                 )
+            # Report dependency cycles before containment checks so circular
+            # graphs fail with the more specific diagnostic.
+            pre_manifest_path = dep_dir / "kerb.toml"
+            if pre_manifest_path.is_file():
+                try:
+                    pre_manifest = parse_manifest(pre_manifest_path)
+                    for sub in pre_manifest.deps:
+                        if sub.name in visiting:
+                            cycle = " -> ".join([*visiting, sub.name])
+                            raise PackageError(
+                                f"circular package dependency detected: {cycle}",
+                                package=sub.name,
+                            )
+                except PackageError:
+                    raise
+            try:
+                dep_dir.relative_to(root.resolve())
+            except ValueError as exc:
+                raise PackageError(
+                    f"path dependency '{dep.name}' escapes project root: {dep_dir}",
+                    package=dep.name,
+                    path=str(dep_dir),
+                ) from exc
             source = f"path:{dep.value}"
         else:
             dep_dir = (pkg_cache_dir / f"{dep.name}@{dep.rev}").resolve()

@@ -1,3 +1,5 @@
+import math
+
 from .ast_nodes import (
     AssignStmt,
     BinaryOp,
@@ -72,6 +74,18 @@ BUILTIN_CALLS = {
     "exec_argv": "kerb_exec_argv",
     "argv_allowed": "kerb_argv_allowed",
     "getpid": "kerb_getpid",
+    "exec_argv_status": "kerb_exec_argv_status",
+    "fs_unlink": "kerb_fs_unlink",
+    "fs_mkdir": "kerb_fs_mkdir",
+    "fs_mkdtemp": "kerb_fs_mkdtemp",
+    "fs_rmdir_tree": "kerb_fs_rmdir_tree",
+    "fs_realpath": "kerb_fs_realpath",
+    "fs_cwd": "kerb_fs_cwd",
+    "fs_is_dir": "kerb_fs_is_dir",
+    "fs_is_symlink": "kerb_fs_is_symlink",
+    "fs_list_dir": "kerb_fs_list_dir",
+    "fs_copy": "kerb_fs_copy",
+    "fs_rename": "kerb_fs_rename",
 }
 
 SLICE_CLONE_CALLS = {
@@ -120,7 +134,11 @@ def _c_string_literal(value: str) -> str:
         elif byte == 9:
             parts.append("\\t")
         elif 32 <= byte < 127:
-            parts.append(chr(byte))
+            ch = chr(byte)
+            if ch == '?':
+                parts.append('\\?')
+            else:
+                parts.append(ch)
         else:
             parts.append(f"\\{byte:03o}")
     parts.append('"')
@@ -144,6 +162,8 @@ class CodeGen:
         self.match_counter = 0
         self.loop_counter = 0
         self.env: list[dict[str, Type]] = []
+        self.cenv: list[dict[str, str]] = []
+        self.used_cnames: set[str] = set()
 
     # Types
 
@@ -172,6 +192,26 @@ class CodeGen:
             if name in scope:
                 return scope[name]
         raise AssertionError(f"unbound identifier {name} in codegen (typecheck should have rejected)")
+
+    def alloc_cname(self, name: str) -> str:
+        base = f"kv_{name}"
+        candidate = base
+        idx = 0
+        while candidate in self.used_cnames:
+            idx += 1
+            candidate = f"{base}_{idx}"
+        self.used_cnames.add(candidate)
+        return candidate
+
+    def lookup_cname(self, name: str) -> str:
+        for scope in reversed(self.cenv):
+            if name in scope:
+                return scope[name]
+        raise AssertionError(f"unbound identifier {name} in codegen")
+
+    @staticmethod
+    def field_cname(name: str) -> str:
+        return "kf_" + name
 
     def infer(self, expr: Expr) -> Type:
         if isinstance(expr, IntLit):
@@ -225,11 +265,12 @@ class CodeGen:
             "#include <stdint.h>",
             '#include "kerb_kernels.h"',
             "#include <string.h>",
+            "#include <math.h>",
             "",
         ]
         for decl in self._ordered_structs():
             if decl.fields:
-                field_defs = " ".join(f"{self.c_type(f.type)} {f.name};" for f in decl.fields)
+                field_defs = " ".join(f"{self.c_type(f.type)} {self.field_cname(f.name)};" for f in decl.fields)
             else:
                 field_defs = "uint8_t _empty;"
             lines.append(f"typedef struct {{ {field_defs} }} KerbStruct_{decl.name};")
@@ -246,19 +287,6 @@ class CodeGen:
             )
         if emitted:
             lines.append("")
-        if self.need_str_equal:
-            lines += [
-                "static bool kerb_gen_str_equal(KerbStr a, KerbStr b) {",
-                "    if (a.len != b.len) {",
-                "        return false;",
-                "    }",
-                "    if (a.len == 0) {",
-                "        return true;",
-                "    }",
-                "    return memcmp(a.data, b.data, (size_t)a.len) == 0;",
-                "}",
-                "",
-            ]
         clone_helpers_emitted = False
         for decl in self._ordered_structs():
             if not self._struct_contains_slice(decl.name):
@@ -266,9 +294,9 @@ class CodeGen:
             lines.append(f"__attribute__((unused)) static KerbStruct_{decl.name} kerb_clone_{decl.name}(KerbStruct_{decl.name} x) {{")
             lines.append(f"    KerbStruct_{decl.name} r = x;")
             for f in decl.fields:
-                clone_expr = self._clone_call_for_type(f.type, f"x.{f.name}")
-                if clone_expr != f"x.{f.name}":
-                    lines.append(f"    r.{f.name} = {clone_expr};")
+                clone_expr = self._clone_call_for_type(f.type, f"x.{self.field_cname(f.name)}")
+                if clone_expr != f"x.{self.field_cname(f.name)}":
+                    lines.append(f"    r.{self.field_cname(f.name)} = {clone_expr};")
             lines.append("    return r;")
             lines.append("}")
             clone_helpers_emitted = True
@@ -291,6 +319,19 @@ class CodeGen:
             tr_clone_helpers_emitted = True
         if tr_clone_helpers_emitted:
             lines.append("")
+        if self.need_str_equal:
+            lines += [
+                "static bool kerb_gen_str_equal(KerbStr a, KerbStr b) {",
+                "    if (a.len != b.len) {",
+                "        return false;",
+                "    }",
+                "    if (a.len == 0) {",
+                "        return true;",
+                "    }",
+                "    return memcmp(a.data, b.data, (size_t)a.len) == 0;",
+                "}",
+                "",
+            ]
         for function in runtime_fns:
             lines.append(f"{self.signature(function)};")
         if runtime_fns:
@@ -357,12 +398,34 @@ class CodeGen:
             visit_struct(decl.name)
         return ordered
 
+    _C_KEYWORDS = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do",
+        "double", "else", "enum", "extern", "float", "for", "goto", "if",
+        "inline", "int", "long", "register", "restrict", "return", "short",
+        "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+        "unsigned", "void", "volatile", "while", "_Bool", "_Complex", "_Imaginary",
+        "bool", "true", "false", "int64_t", "uint64_t", "size_t",
+        "printf", "malloc", "free", "memcpy", "memcmp", "memset", "strcmp",
+        "strncmp", "strlen", "fopen", "fclose", "exit", "abort", "system",
+        "getenv", "popen", "pclose", "atoi", "abs", "div", "open", "close",
+        "read", "write", "stat", "unlink", "mkdir", "rename",
+    }
+
     def c_function_name(self, name: str) -> str:
-        return "kerb_main" if name == "main" else name
+        if name == "main":
+            return "kerb_main"
+        if (
+            name in self._C_KEYWORDS
+            or name.startswith("kerb_")
+            or name.startswith("Kerb")
+            or name.startswith("g_kerb_")
+        ):
+            return "kerb_u_" + name
+        return name
 
     def signature(self, function: FunctionDecl) -> str:
         params = ", ".join(
-            f"{self.c_type(param.type)} {param.name}" for param in function.params
+            f"{self.c_type(param.type)} kv_{param.name}" for param in function.params
         ) or "void"
         return (
             f"__attribute__((noinline, used)) {self.c_type(function.return_type)} "
@@ -474,18 +537,22 @@ class CodeGen:
         lines = [f"{self.signature(function)} {{"]
         self.loop_counter = 0
         self.env = [{param.name: param.type for param in function.params}, {}]
+        self.cenv = [{param.name: f"kv_{param.name}" for param in function.params}, {}]
+        self.used_cnames = {f"kv_{param.name}" for param in function.params}
         for param in function.params:
-            lines.append(f"    (void){param.name};")
+            cname = f"kv_{param.name}"
+            lines.append(f"    (void){cname};")
             if (
                 isinstance(param.type, SliceType)
                 and isinstance(param.type.elem, ScalarType)
                 and self._param_needs_slice_clone(param.name, function.body)
             ):
                 clone_fn = SLICE_CLONE_CALLS[param.type.elem.name]
-                lines.append(f"    {param.name} = {clone_fn}({param.name});")
+                lines.append(f"    {cname} = {clone_fn}({cname});")
         for stmt in function.body:
             lines.extend(self.gen_stmt(stmt, 1))
         self.env = []
+        self.cenv = []
         lines.append("}")
         return "\n".join(lines)
 
@@ -493,12 +560,14 @@ class CodeGen:
 
     def gen_block(self, statements, indent: int) -> list[str]:
         self.env.append({})
+        self.cenv.append({})
         try:
             lines: list[str] = []
             for stmt in statements:
                 lines.extend(self.gen_stmt(stmt, indent))
             return lines
         finally:
+            self.cenv.pop()
             self.env.pop()
 
     def gen_stmt(self, stmt: Stmt, indent: int) -> list[str]:
@@ -506,21 +575,24 @@ class CodeGen:
         if isinstance(stmt, LetStmt):
             value_type = stmt.type if stmt.type is not None else self.infer(stmt.value)
             value = self._slice_clone_expr(value_type, stmt.value, self.gen_expr(stmt.value))
-            lines = [f"{pad}{self.c_type(value_type)} {stmt.name} = {value};", f"{pad}(void){stmt.name};"]
+            cname = self.alloc_cname(stmt.name)
+            lines = [f"{pad}{self.c_type(value_type)} {cname} = {value};", f"{pad}(void){cname};"]
             self.env[-1][stmt.name] = value_type
+            self.cenv[-1][stmt.name] = cname
             return lines
         if isinstance(stmt, AssignStmt):
             target_type = self.lookup(stmt.name)
+            target_c = self.lookup_cname(stmt.name)
             val_c = self.gen_expr(stmt.value)
             if not (isinstance(stmt.value, Ident) and stmt.value.name == stmt.name):
                 val_c = self._slice_clone_expr(target_type, stmt.value, val_c)
-            return [f"{pad}{stmt.name} = {val_c};"]
+            return [f"{pad}{target_c} = {val_c};"]
         if isinstance(stmt, FieldAssignStmt):
             obj_type = self.lookup(stmt.obj_name)
             assert isinstance(obj_type, StructType)
             field_type = self.struct_fields[obj_type.name][stmt.field]
             value_c = self._copy_clone_expr(field_type, stmt.value, self.gen_expr(stmt.value))
-            return [f"{pad}{stmt.obj_name}.{stmt.field} = {value_c};"]
+            return [f"{pad}{self.lookup_cname(stmt.obj_name)}.{self.field_cname(stmt.field)} = {value_c};"]
         if isinstance(stmt, IndexAssignStmt):
             target_type = self.infer(stmt.target)
             assert isinstance(target_type, SliceType) and isinstance(target_type.elem, ScalarType)
@@ -549,10 +621,14 @@ class CodeGen:
         locals_map: dict[str, Type] = {}
         for scope in self.env[1:]:
             locals_map.update(scope)
+        c_locals: dict[str, str] = {}
+        for scope in self.cenv[1:]:
+            c_locals.update(scope)
         cp_names = sorted(locals_map.keys())
+        cp_cnames = [c_locals[n] for n in cp_names]
         lines: list[str] = []
         if cp_names:
-            ptrs = ", ".join(f"(void *)&{name}" for name in cp_names)
+            ptrs = ", ".join(f"(void *)&{cname}" for cname in cp_cnames)
             lines.append(f"{pad}void *__kerb_cp_{loop_id}[] = {{ {ptrs} }};")
             cp_arg = f"__kerb_cp_{loop_id}"
             cp_count = len(cp_names)
@@ -592,28 +668,34 @@ class CodeGen:
         self.match_counter += 1
         lines = [f"{pad}{self.c_type(scrutinee_type)} {temp} = {self.gen_expr(stmt.expr)};"]
         lines.append(f"{pad}if ({temp}.is_ok) {{")
+        ok_c = self.alloc_cname(stmt.ok_param)
         self.env.append({stmt.ok_param: scrutinee_type.inner})
+        self.cenv.append({stmt.ok_param: ok_c})
         try:
             ok_init = f"{temp}.value"
             if self._type_contains_slice(scrutinee_type.inner):
                 ok_init = self._clone_call_for_type(scrutinee_type.inner, ok_init)
             lines.append(
-                f"{pad}    {self.c_type(scrutinee_type.inner)} {stmt.ok_param} = {ok_init};"
+                f"{pad}    {self.c_type(scrutinee_type.inner)} {ok_c} = {ok_init};"
             )
-            lines.append(f"{pad}    (void){stmt.ok_param};")
+            lines.append(f"{pad}    (void){ok_c};")
             for inner in stmt.ok_body:
                 lines.extend(self.gen_stmt(inner, indent + 1))
         finally:
+            self.cenv.pop()
             self.env.pop()
         lines.append(f"{pad}}} else {{")
         err_type = self.scalar("str", stmt.expr)
+        err_c = self.alloc_cname(stmt.err_param)
         self.env.append({stmt.err_param: err_type})
+        self.cenv.append({stmt.err_param: err_c})
         try:
-            lines.append(f"{pad}    KerbStr {stmt.err_param} = {temp}.err;")
-            lines.append(f"{pad}    (void){stmt.err_param};")
+            lines.append(f"{pad}    KerbStr {err_c} = {temp}.err;")
+            lines.append(f"{pad}    (void){err_c};")
             for inner in stmt.err_body:
                 lines.extend(self.gen_stmt(inner, indent + 1))
         finally:
+            self.cenv.pop()
             self.env.pop()
         lines.append(f"{pad}}}")
         return lines
@@ -624,13 +706,17 @@ class CodeGen:
         if isinstance(expr, IntLit):
             return str(expr.value)
         if isinstance(expr, FloatLit):
+            if math.isnan(expr.value):
+                return "(0.0f / 0.0f)"
+            if math.isinf(expr.value):
+                return "(INFINITY)" if expr.value > 0 else "(-INFINITY)"
             return f"{expr.value!r}f"
         if isinstance(expr, BoolLit):
             return "true" if expr.value else "false"
         if isinstance(expr, StrLit):
             return f"(KerbStr){{{_c_string_literal(expr.value)}, {len(expr.value.encode('utf-8'))}}}"
         if isinstance(expr, Ident):
-            return expr.name
+            return self.lookup_cname(expr.name)
         if isinstance(expr, UnaryOp):
             return f"({expr.op}({self.gen_expr(expr.operand)}))"
         if isinstance(expr, BinaryOp):
@@ -648,13 +734,15 @@ class CodeGen:
                     "cols": rank - 1,
                 }[expr.field]
                 return f"(({self.gen_expr(expr.obj)}).dims[{dim_index}])"
-            return f"(({self.gen_expr(expr.obj)}).{expr.field})"
+            if isinstance(obj_type, (SliceType, WeightsType, ToolResultType)):
+                return f"(({self.gen_expr(expr.obj)}).{expr.field})"
+            return f"(({self.gen_expr(expr.obj)}).{self.field_cname(expr.field)})"
         if isinstance(expr, StructLit):
             decl = self.structs[expr.name]
             by_name = dict(expr.fields)
             if decl.fields:
                 inits = ", ".join(
-                    f".{f.name} = {self._slice_clone_expr(f.type, by_name[f.name], self.gen_expr(by_name[f.name]))}"
+                    f".{self.field_cname(f.name)} = {self._slice_clone_expr(f.type, by_name[f.name], self.gen_expr(by_name[f.name]))}"
                     for f in decl.fields
                 )
             else:

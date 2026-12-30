@@ -8,10 +8,32 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Get-CanonicalPath([string]$PathValue) {
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        throw "path must not be empty"
+    }
+    if (-not [System.IO.Path]::IsPathRooted($PathValue)) {
+        $PathValue = Join-Path (Get-Location).Path $PathValue
+    }
+    $FullPath = [System.IO.Path]::GetFullPath($PathValue)
+    if ($FullPath.Length -gt 3) {
+        $FullPath = $FullPath.TrimEnd('\', '/')
+    }
+    return $FullPath
+}
+
+$HomePath = Get-CanonicalPath $env:USERPROFILE
+$Prefix = Get-CanonicalPath $Prefix
+if ($Prefix -eq [System.IO.Path]::GetPathRoot($Prefix) -or $Prefix -eq $HomePath) {
+    throw "refusing to install to unsafe prefix '$Prefix'"
+}
+
 $RepoUrl = if ($env:KERB_REPO_URL) { $env:KERB_REPO_URL } else { "https://github.com/siddharthkrishna2277-code/kerb.git" }
+$DefaultGitRef = "v2.6.3"
+$GitRef = if ($env:KERB_GIT_REF) { $env:KERB_GIT_REF } else { $DefaultGitRef }
 $RepoDir = Join-Path $Prefix "repo"
 $VenvDir = Join-Path $Prefix "venv"
-$BinDir = Join-Path $Prefix "bin"
+$BinDir = Get-CanonicalPath (Join-Path $Prefix "bin")
 
 $PythonCmd = Get-Command $Python -ErrorAction SilentlyContinue
 if (-not $PythonCmd) {
@@ -45,11 +67,23 @@ if ($Local) {
     if (-not $SrcRepo) {
         throw "-Local requires running from a Kerb repository checkout (kerbc.py not found)."
     }
+    $SrcRepo = Get-CanonicalPath $SrcRepo
+    $PrefixReal = Get-CanonicalPath $Prefix
+    $RepoDirReal = Get-CanonicalPath (Join-Path $PrefixReal "repo")
+    $Sep = [System.IO.Path]::DirectorySeparatorChar
+    if ([string]::Equals($SrcRepo, $PrefixReal, [System.StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($SrcRepo, $RepoDirReal, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $SrcRepo.StartsWith($PrefixReal + $Sep, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $PrefixReal.StartsWith($SrcRepo + $Sep, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $SrcRepo.StartsWith($RepoDirReal + $Sep, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $RepoDirReal.StartsWith($SrcRepo + $Sep, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "install prefix ($PrefixReal) overlaps the local source repository ($SrcRepo)"
+    }
     if (Test-Path $RepoDir) {
         Remove-Item -Recurse -Force $RepoDir
     }
     Copy-Item -Recurse -Force $SrcRepo $RepoDir
-    foreach ($SkipDir in @(".git", ".venv", "build", ".pytest_cache")) {
+    foreach ($SkipDir in @(".git", ".venv", "build", ".pytest_cache", "__pycache__")) {
         $Target = Join-Path $RepoDir $SkipDir
         if (Test-Path $Target) {
             Remove-Item -Recurse -Force $Target
@@ -59,11 +93,37 @@ if ($Local) {
     if (-not (Get-Command "git" -ErrorAction SilentlyContinue)) {
         throw "git is required for remote installation."
     }
+    if ([string]::IsNullOrWhiteSpace($RepoUrl) -or $RepoUrl.StartsWith("-") -or
+        $RepoUrl.StartsWith("ext::") -or $RepoUrl.StartsWith("file://") -or
+        $RepoUrl.Contains("`n") -or $RepoUrl.Contains("`r")) {
+        throw "refusing unsafe repository URL '$RepoUrl'"
+    }
+    if ($env:KERB_GIT_REF -and ($GitRef -ne $DefaultGitRef)) {
+        Write-Warning "KERB_GIT_REF overridden to '$GitRef' (default pinned release: '$DefaultGitRef')"
+    }
+    if ([string]::IsNullOrWhiteSpace($GitRef) -or $GitRef.StartsWith("-") -or ($GitRef -match "\s")) {
+        throw "refusing unsafe KERB_GIT_REF '$GitRef'"
+    }
     $TmpClone = Join-Path $Prefix ("repo_tmp_" + [Guid]::NewGuid().ToString("N"))
     try {
-        git clone --depth 1 $RepoUrl $TmpClone
-        if ($LASTEXITCODE -ne 0) {
-            throw "git clone failed with exit code $LASTEXITCODE"
+        if ($GitRef -match "^[0-9a-fA-F]{40}$") {
+            git -c protocol.ext.allow=never -c protocol.file.allow=never -c core.hooksPath=/dev/null clone --no-checkout -- $RepoUrl $TmpClone
+            if ($LASTEXITCODE -ne 0) {
+                throw "git clone failed with exit code $LASTEXITCODE"
+            }
+            git -C $TmpClone -c protocol.ext.allow=never -c protocol.file.allow=never -c core.hooksPath=/dev/null fetch --depth 1 origin $GitRef
+            if ($LASTEXITCODE -ne 0) {
+                throw "git fetch pinned commit failed with exit code $LASTEXITCODE"
+            }
+            git -C $TmpClone checkout --detach $GitRef
+            if ($LASTEXITCODE -ne 0) {
+                throw "git checkout failed with exit code $LASTEXITCODE"
+            }
+        } else {
+            git -c protocol.ext.allow=never -c protocol.file.allow=never -c core.hooksPath=/dev/null clone --depth 1 --branch $GitRef -- $RepoUrl $TmpClone
+            if ($LASTEXITCODE -ne 0) {
+                throw "git clone failed with exit code $LASTEXITCODE"
+            }
         }
         if (Test-Path $RepoDir) {
             Remove-Item -Recurse -Force $RepoDir
@@ -86,8 +146,11 @@ if ($SkipPip) {
             throw "venv creation failed"
         }
     }
-    & $VenvPython -m pip install --upgrade pip
-    & $VenvPython -m pip install z3-solver angr
+    $LockFile = Join-Path $RepoDir "requirements.lock"
+    if (-not (Test-Path $LockFile)) {
+        throw "missing hashed dependency lockfile '$LockFile'"
+    }
+    & $VenvPython -m pip install --require-hashes -r $LockFile
     if ($LASTEXITCODE -ne 0) {
         throw "pip install failed"
     }
@@ -102,7 +165,16 @@ if (Test-Path $SkillSrc) {
 
 $KerbcPy = Join-Path $RepoDir "kerbc.py"
 $ShimPath = Join-Path $BinDir "kerbc.cmd"
-$ShimContent = "@echo off`r`n`"$WrapperPy`" `"$KerbcPy`" %*`r`n"
+$ValidateAndEscapeBatch = {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text) -or $Text -match '[\r\n\x00"&|<>^!;]') {
+        throw "refusing unsafe batch shim path '$Text'"
+    }
+    return $Text.Replace("%", "%%")
+}
+$WrapperPyEsc = & $ValidateAndEscapeBatch $WrapperPy
+$KerbcPyEsc = & $ValidateAndEscapeBatch $KerbcPy
+$ShimContent = "@echo off`r`n`"$WrapperPyEsc`" `"$KerbcPyEsc`" %*`r`n"
 Set-Content -Path $ShimPath -Value $ShimContent -Encoding Ascii
 
 Write-Host "Running post-install smoke checks..."

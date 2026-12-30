@@ -359,6 +359,15 @@ Phases 0–6 implemented and gated: toolchain (`z3-solver`/`angr`/`pytest`), lex
 
 ---
 
+### `v3.0` Phase 1 — Tamper-Resistant Per-Function Incremental `kerbc check` ✅
+
+* **Out-of-Repo Proof Cache Layout & Security Invariants (`src/cache.py`, `compiler/verifier.krb`):** Content-addressed per-function proof receipts stored strictly outside project checkouts (`$XDG_CACHE_HOME/kerb/v1` / `~/.cache/kerb/v1` on Linux/macOS; `%LOCALAPPDATA%\kerb\cache\v1` on Windows). Repo-local `.kerb/` directories are never read or trusted, `KERB_CACHE_DIR` overrides require explicit `--allow-tool-overrides`, and entries are plain UTF-8 JSON (`version`, `key`, `function`, `solvers`, `status`) written atomically (temp file + rename) and validated fail-closed (symlinks, corrupt JSON, and key/version/solver/function mismatches are treated as cache misses).
+* **Canonical Per-Function Proof Key (`src/cache.py`, `src/verifier.py`, `compiler/verifier.krb`):** Deterministic 64-hex SHA-256 over `kerbc` version, active solvers, `--sandbox` flag, canonical `--policy` TOML allowlist hash, span-free normalized function AST, and transitive hashes of referenced `struct`s, `spec fn`s, and callee signatures/contracts/`may_mutate` masks/intra-SCC cycle status (excluding callee bodies).
+* **Two-Speed Pipeline Enforcement (`kerbc.py`, `src/verifier.py`, `compiler/kerbc_main.krb`, `compiler/verifier.krb`):** `kerbc check` enables incremental caching by default (unless `--no-cache` is passed) and reports `cached_functions` and `checked_functions` in `kerbc check --json`; `kerbc build` and `kerbc run` always pass `use_cache=False` so poisoned caches can never produce a binary. Added `kerbc cache status [--json] [--allow-tool-overrides]` and `kerbc cache clear [--json] [--allow-tool-overrides]`.
+* **Verification & Soundness Coverage (`tests/test_incremental_cache.py`, `tests/test_soundness_fuzz.py`):** Verified cold/warm checks, comment invariance, `< 500 ms` 1-line body-edit incremental re-check, contract/`struct`/`spec fn` invalidation, `--no-cache`, `kerbc cache status|clear`, tamper rejection, `.kerb/` isolation, and uncached `kerbc build` fail-closed behavior across both Python `kerbc.py` and native `build/kerbc-stage2`.
+
+---
+
 ## Hardware-Gated Future Work
 
 * **Optional `dlopen` GPU Compute Backends (CUDA + ROCm):** Unimplemented and explicitly **hardware-gated** behind the `KerbTensor` handle ABI until real NVIDIA/AMD hardware is available to run end-to-end `< 1e-5` numerical parity verification against CPU AVX2/OpenMP.

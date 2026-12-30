@@ -43,6 +43,12 @@ from .ast_nodes import (
     WeightsType,
     WhileStmt,
 )
+from .cache import (
+    compute_function_proof_key,
+    read_cache_receipt,
+    resolve_cache_dir,
+    write_cache_receipt,
+)
 from .parser import parse_file
 from .typecheck import BUILTINS, typecheck
 
@@ -232,6 +238,9 @@ class Verifier:
         allow_tool_overrides: bool = False,
         sandbox: bool = False,
         sandbox_policy: SandboxPolicy | None = None,
+        use_cache: bool = False,
+        cache_stats: dict[str, int] | None = None,
+        version: str = "2.6.3",
     ):
         self.program = program
         self.timeout_ms = timeout_ms
@@ -239,6 +248,9 @@ class Verifier:
         self.allow_tool_overrides = allow_tool_overrides
         self.sandbox = sandbox
         self.sandbox_policy = sandbox_policy
+        self.use_cache = use_cache
+        self.cache_stats = cache_stats
+        self.version = version
         self._may_mutate: dict[str, list[int]] = {}
         self.cvc5_bin: str | None = None
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
@@ -252,9 +264,11 @@ class Verifier:
         self.fresh_counter = 0
         self.check_obligations = True
         self.in_contract = False
+        self._in_while_post = False
         self.result_sym: Sym | None = None
         self.current_function = ""
         self.entry_decreases_sym: z3.ArithRef | None = None
+        self.entry_param_syms: dict[str, Sym] = {}
         self.literal_ids: dict[str, z3.ArithRef] = {}
         self.str_id_counter = 0
         self.argc_var: z3.ArithRef | None = None
@@ -810,15 +824,132 @@ class Verifier:
 
     # Function verification
 
+    def _compute_sccs(self) -> dict[str, int]:
+        from .parser import CallExpr
+
+        def _body_callees(node) -> set[str]:
+            out: set[str] = set()
+            if node is None:
+                return out
+            if isinstance(node, CallExpr):
+                out.add(node.name)
+                for a in node.args:
+                    out.update(_body_callees(a))
+            elif isinstance(node, (list, tuple)):
+                for x in node:
+                    out.update(_body_callees(x))
+            elif hasattr(node, "__dict__"):
+                for v in node.__dict__.values():
+                    if isinstance(v, (list, tuple)) or hasattr(v, "__dict__"):
+                        out.update(_body_callees(v))
+            return out
+
+        fn_map = {f.name: f for f in self.program.functions if not f.is_spec}
+        index_counter = [0]
+        indices: dict[str, int] = {}
+        lowlink: dict[str, int] = {}
+        stack: list[str] = []
+        on_stack: set[str] = set()
+        scc_map: dict[str, int] = {}
+        scc_id = [0]
+
+        def strongconnect(v: str):
+            indices[v] = lowlink[v] = index_counter[0]
+            index_counter[0] += 1
+            stack.append(v)
+            on_stack.add(v)
+            fn = fn_map.get(v)
+            if fn is not None:
+                for callee in _body_callees(fn.body):
+                    if callee not in fn_map:
+                        continue
+                    if callee not in indices:
+                        strongconnect(callee)
+                        lowlink[v] = min(lowlink[v], lowlink[callee])
+                    elif callee in on_stack:
+                        lowlink[v] = min(lowlink[v], indices[callee])
+            if lowlink[v] == indices[v]:
+                cid = scc_id[0]
+                scc_id[0] += 1
+                while True:
+                    w = stack.pop()
+                    on_stack.remove(w)
+                    scc_map[w] = cid
+                    if w == v:
+                        break
+
+        for name in fn_map:
+            if name not in indices:
+                strongconnect(name)
+        self._scc_map = scc_map
+        return scc_map
+
+    def _same_scc(self, caller: str | None, callee: str) -> bool:
+        if not caller:
+            return False
+        if caller == callee:
+            return True
+        scc_map = getattr(self, "_scc_map", None)
+        if scc_map is None:
+            scc_map = self._compute_sccs()
+        c1 = scc_map.get(caller)
+        c2 = scc_map.get(callee)
+        return c1 is not None and c1 == c2
+
     def verify_program(self):
+        scc_map = self._compute_sccs()
         self._compute_may_mutate()
+        if self.cache_stats is not None:
+            self.cache_stats["cached_functions"] = 0
+            self.cache_stats["checked_functions"] = 0
+
         if self.dual_solver:
             self.cvc5_bin = self._resolve_cvc5_bin()
             self._probe_cvc5_sanity(self.cvc5_bin)
+        if not self.use_cache:
+            for function in self.program.functions:
+                if function.is_spec:
+                    continue
+                if self.cache_stats is not None:
+                    self.cache_stats["checked_functions"] += 1
+                self.verify_function(function)
+            return
+
+        cache_dir = resolve_cache_dir(self.allow_tool_overrides)
+        solvers = ["z3", "cvc5"] if self.dual_solver else ["z3"]
         for function in self.program.functions:
             if function.is_spec:
                 continue
+            key = compute_function_proof_key(
+                self.program,
+                function,
+                version=self.version,
+                solvers=solvers,
+                sandbox=self.sandbox,
+                sandbox_policy=self.sandbox_policy,
+                may_mutate=self._may_mutate,
+                scc_map=scc_map,
+            )
+            if read_cache_receipt(
+                cache_dir,
+                key,
+                version=self.version,
+                solvers=solvers,
+                function_name=function.name,
+            ):
+                if self.cache_stats is not None:
+                    self.cache_stats["cached_functions"] += 1
+                continue
+            if self.cache_stats is not None:
+                self.cache_stats["checked_functions"] += 1
             self.verify_function(function)
+            write_cache_receipt(
+                cache_dir,
+                key,
+                version=self.version,
+                solvers=solvers,
+                function_name=function.name,
+            )
 
     def verify_function(self, function: FunctionDecl):
         self.current_function = function.name
@@ -840,6 +971,7 @@ class Verifier:
         self.entry_decreases_sym = None
 
         param_syms = self.make_param_syms(function)
+        self.entry_param_syms = dict(param_syms)
         self.env[0].update(param_syms)
 
         requires = [c for c in function.contracts if c.kind == "requires"]
@@ -1282,7 +1414,12 @@ class Verifier:
             inv_sym = self.eval_spec_expr(inv)
             assert isinstance(inv_sym, SymBool)
             self.add_fact(inv_sym.value)
-        post_cond = self.eval_spec_expr(stmt.cond)
+        prev_while_post = self._in_while_post
+        self._in_while_post = True
+        try:
+            post_cond = self.eval_spec_expr(stmt.cond)
+        finally:
+            self._in_while_post = prev_while_post
         assert isinstance(post_cond, SymBool)
         self.add_fact(z3.Not(post_cond.value))
 
@@ -1346,9 +1483,9 @@ class Verifier:
         result_sym = self.eval_expr(stmt.expr)
         ensures = [c for c in function.contracts if c.kind == "ensures"]
         if ensures:
-            # Rebuild param syms view from the base environment.
+            # Ensures clauses refer to parameter values at function entry.
             param_syms = {
-                param.name: self.env[0][param.name] for param in function.params
+                param.name: self.entry_param_syms[param.name] for param in function.params
             }
             translated = self.translate_contracts(function, ensures, param_syms, result_sym)
             description = f"{function.name} ensures " + " && ".join(
@@ -1587,27 +1724,37 @@ class Verifier:
                     return z3.BoolVal(False)
                 return z3.Or([key_id == self.literal_str_id(v) for v in values])
 
-            if expr.name in ("fs_read", "fs_write", "fs_append", "weights_open"):
-                target_id = arg_syms[0].sym_id
-                cond = (
-                    z3.Or([
-                        z3.And(p, target_id == tid, policy_cond(root_id, policy.roots if policy else ()))
-                        for p, tid, root_id in self._sandbox_path_guards
-                    ])
-                    if self._sandbox_path_guards
-                    else z3.BoolVal(False)
-                )
+            def path_guard_cond(target_id):
+                if not self._sandbox_path_guards:
+                    return z3.BoolVal(False)
+                return z3.Or([
+                    z3.And(p, target_id == tid, policy_cond(root_id, policy.roots if policy else ()))
+                    for p, tid, root_id in self._sandbox_path_guards
+                ])
+
+            if expr.name in (
+                "fs_read", "fs_write", "fs_append", "weights_open",
+                "fs_unlink", "fs_mkdir", "fs_mkdtemp", "fs_rmdir_tree",
+                "fs_realpath", "fs_is_dir", "fs_is_symlink", "fs_list_dir",
+            ):
                 self.prove_unsat(
-                    z3.Not(cond),
+                    z3.Not(path_guard_cond(arg_syms[0].sym_id)),
                     expr.span,
                     f"--sandbox: '{expr.name}' requires a proven path_safe(...) guard"
                     + (" under the host --policy allowlist" if policy is not None else ""),
                 )
-            elif expr.name == "env_get":
+            elif expr.name in ("fs_copy", "fs_rename"):
+                self.prove_unsat(
+                    z3.Not(z3.And(path_guard_cond(arg_syms[0].sym_id), path_guard_cond(arg_syms[1].sym_id))),
+                    expr.span,
+                    f"--sandbox: '{expr.name}' requires proven path_safe(...) guards for both paths"
+                    + (" under the host --policy allowlist" if policy is not None else ""),
+                )
+            elif expr.name in ("env_get", "fs_cwd"):
                 self.prove_unsat(
                     z3.BoolVal(True),
                     expr.span,
-                    "--sandbox: 'env_get' is forbidden under host sandbox policy",
+                    f"--sandbox: '{expr.name}' is forbidden under host sandbox policy",
                 )
             elif expr.name in ("exec_cmd", "exec_cmd_status"):
                 self.prove_unsat(
@@ -1615,7 +1762,7 @@ class Verifier:
                     expr.span,
                     f"--sandbox: legacy shell execution '{expr.name}' is forbidden; use shell-less exec_argv with argv_allowed",
                 )
-            elif expr.name == "exec_argv":
+            elif expr.name in ("exec_argv", "exec_argv_status"):
                 prog_sym, argv_sym = arg_syms[0], arg_syms[1]
                 assert isinstance(prog_sym, SymStr) and isinstance(argv_sym, SymSlice) and argv_sym.str_id_array is not None
                 cond = (
@@ -1632,16 +1779,28 @@ class Verifier:
                     if self._sandbox_argv_guards
                     else z3.BoolVal(False)
                 )
+                if expr.name == "exec_argv_status":
+                    out_sym, err_sym = arg_syms[2], arg_syms[3]
+                    cond = z3.And(
+                        cond,
+                        z3.Implies(out_sym.length != 0, path_guard_cond(out_sym.sym_id)),
+                        z3.Implies(err_sym.length != 0, path_guard_cond(err_sym.sym_id)),
+                    )
                 self.prove_unsat(
                     z3.Not(cond),
                     expr.span,
-                    "--sandbox: 'exec_argv' requires a proven argv_allowed(...) guard"
+                    f"--sandbox: '{expr.name}' requires a proven argv_allowed(...) guard"
                     + (" under the host --policy allowlist" if policy is not None else ""),
                 )
 
         callee_decs = [c for c in decl.contracts if c.kind == "decreases"]
-        if callee_decs and self.entry_decreases_sym is not None and self.check_obligations:
-            new_dec = self.translate_contracts(decl, callee_decs, param_syms, None, check_safety=False)[0]
+        if (
+            callee_decs
+            and self.entry_decreases_sym is not None
+            and self.check_obligations
+            and self._same_scc(self.current_function, decl.name)
+        ):
+            new_dec = self.translate_contracts(decl, callee_decs, param_syms, None)[0]
             self.prove_unsat(
                 z3.Not(z3.And(new_dec >= 0, new_dec < self.entry_decreases_sym)),
                 expr.span,
@@ -1650,7 +1809,12 @@ class Verifier:
 
         requires = [c for c in decl.contracts if c.kind == "requires"]
         if requires and self.check_obligations:
-            translated = self.translate_contracts(decl, requires, param_syms, None, check_safety=False)
+            # Builtin contract expressions are written in mathematical integers
+            # (some intentionally include wide products); report a failed
+            # precondition rather than an internal overflow diagnostic.
+            translated = self.translate_contracts(
+                decl, requires, param_syms, None, check_safety=decl.name not in BUILTINS
+            )
             description = f"{expr.name} requires " + " && ".join(
                 expr_to_string(clause.expr) for clause in requires
             )
@@ -1728,8 +1892,8 @@ class Verifier:
 
         result_sym = self.next_fresh_sym(decl.return_type, expr.name)
         ensures = [c for c in decl.contracts if c.kind == "ensures"]
-        if ensures:
-            for condition in self.translate_contracts(decl, ensures, param_syms, result_sym, check_safety=False):
+        if ensures and not self._in_while_post:
+            for condition in self.translate_contracts(decl, ensures, param_syms, result_sym):
                 self.add_fact(condition)
         return result_sym
 
@@ -1814,6 +1978,9 @@ def verify(
     allow_tool_overrides: bool = False,
     sandbox: bool = False,
     sandbox_policy: SandboxPolicy | None = None,
+    use_cache: bool = False,
+    cache_stats: dict[str, int] | None = None,
+    version: str = "2.6.3",
 ) -> None:
     Verifier(
         program,
@@ -1822,6 +1989,9 @@ def verify(
         allow_tool_overrides=allow_tool_overrides,
         sandbox=sandbox,
         sandbox_policy=sandbox_policy,
+        use_cache=use_cache,
+        cache_stats=cache_stats,
+        version=version,
     ).verify_program()
 
 

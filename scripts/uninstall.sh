@@ -47,10 +47,56 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "$PREFIX" || "$PREFIX" == "/" || "$PREFIX" == "$HOME" ]]; then
+canonical_dir_path() {
+    local p="$1" tail=""
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "$p" 2>/dev/null && return 0
+    fi
+    while [[ "$p" == */ && "$p" != "/" ]]; do
+        p="${p%/}"
+    done
+    while [[ -n "$p" && "$p" != "/" && ! -d "$p" ]]; do
+        tail="/$(basename -- "$p")${tail}"
+        p="$(dirname -- "$p")"
+    done
+    if [[ -d "$p" ]]; then
+        local resolved
+        resolved="$(cd -P -- "$p" && pwd -P)"
+        if [[ "$resolved" == "/" ]]; then
+            printf '/%s\n' "${tail#/}"
+        else
+            printf '%s%s\n' "$resolved" "$tail"
+        fi
+        return 0
+    fi
+    printf '%s%s\n' "$p" "$tail"
+}
+
+is_unsafe_dir() {
+    case "$1" in
+        ""|"/"|"$HOME_CANON"|"/bin"|"/boot"|"/dev"|"/etc"|"/home"|"/lib"|"/lib64"|"/opt"|"/proc"|"/root"|"/run"|"/sbin"|"/sys"|"/tmp"|"/usr"|"/var"|"/System"|"/Applications"|"/Library"|"/Users")
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+PREFIX_CANON="$(canonical_dir_path "$PREFIX")"
+HOME_CANON="$(canonical_dir_path "$HOME")"
+if is_unsafe_dir "$PREFIX_CANON"; then
     echo "error: refusing to remove unsafe prefix '$PREFIX'" >&2
     exit 1
 fi
+PREFIX="$PREFIX_CANON"
+
+BIN_DIR_CANON="$(canonical_dir_path "$BIN_DIR")"
+if is_unsafe_dir "$BIN_DIR_CANON"; then
+    echo "error: refusing to use unsafe bin directory '$BIN_DIR'" >&2
+    exit 1
+fi
+BIN_DIR="$BIN_DIR_CANON"
 
 WRAPPER_PATH="$BIN_DIR/kerbc"
 if [[ ! -e "$WRAPPER_PATH" && ! -L "$WRAPPER_PATH" && ! -e "$PREFIX" ]]; then
@@ -74,12 +120,12 @@ if [[ "$ASSUME_YES" -ne 1 ]]; then
 fi
 
 if [[ -e "$WRAPPER_PATH" || -L "$WRAPPER_PATH" ]]; then
-    rm -f "$WRAPPER_PATH"
+    rm -f -- "$WRAPPER_PATH"
     echo "Removed $WRAPPER_PATH"
 fi
 
 if [[ -e "$PREFIX" ]]; then
-    rm -rf "$PREFIX"
+    rm -rf -- "$PREFIX"
     echo "Removed $PREFIX"
 fi
 
