@@ -469,3 +469,40 @@ def test_cache_tamper_and_out_of_repo_invariants(tmp_path: Path, cname: str):
     )
     assert r_bld.returncode == 1, f"{cname} build falsely accepted poisoned cache!"
     assert not out_bin.exists()
+
+
+def test_verifier_fingerprint_changes_on_proof_affecting_files(tmp_path: Path):
+    """Verifier fingerprint must change when any proof-affecting source file is modified."""
+    from src.cache import _verifier_fingerprint, clear_verifier_fingerprint_cache
+
+    # Get baseline fingerprint
+    fp_baseline = _verifier_fingerprint()
+    assert len(fp_baseline) == 64
+
+    # Modify a proof-affecting file and verify fingerprint changes
+    proof_files = [
+        "src/ast_nodes.py",
+        "src/lexer.py",
+        "src/parser.py",
+        "src/typecheck.py",
+        "src/verifier.py",
+        "src/cache.py",
+    ]
+
+    for pf in proof_files:
+        fpath = ROOT / pf
+        orig = fpath.read_text(encoding="utf-8")
+        try:
+            # Add a harmless comment
+            fpath.write_text(orig + "\n# fingerprint test\n", encoding="utf-8")
+            # Clear cache and recompute
+            clear_verifier_fingerprint_cache()
+            fp_new = _verifier_fingerprint()
+            assert fp_new != fp_baseline, f"Fingerprint did not change after modifying {pf}"
+        finally:
+            fpath.write_text(orig, encoding="utf-8")
+
+    # Verify fingerprint is stable when nothing changes
+    clear_verifier_fingerprint_cache()
+    fp_stable = _verifier_fingerprint()
+    assert fp_stable == fp_baseline

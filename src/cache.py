@@ -236,11 +236,11 @@ def _canon_callee_iface(
 
 
 def _verifier_fingerprint() -> str:
-    """Hash of the verifier/cache implementation sources (audit finding 3).
+    """Hash of all proof-affecting implementation sources.
 
     Including the implementation fingerprint in every proof key means a
-    verifier bugfix invalidates receipts issued by the buggy verifier even
-    when VERSION is unchanged.
+    verifier/typecheck/parser bugfix invalidates receipts issued by the
+    buggy implementation even when VERSION is unchanged.
     """
     import functools
 
@@ -248,7 +248,15 @@ def _verifier_fingerprint() -> str:
     def _compute() -> str:
         h = hashlib.sha256()
         here = Path(__file__).resolve().parent
-        for name in ("verifier.py", "cache.py"):
+        # All files that affect proof semantics: AST, lexer, parser, typecheck, verifier, cache
+        for name in (
+            "ast_nodes.py",
+            "lexer.py",
+            "parser.py",
+            "typecheck.py",
+            "verifier.py",
+            "cache.py",
+        ):
             try:
                 h.update((here / name).read_bytes())
             except OSError:
@@ -260,6 +268,59 @@ def _verifier_fingerprint() -> str:
 
 def verifier_fingerprint() -> str:
     return _verifier_fingerprint()
+
+
+def clear_verifier_fingerprint_cache() -> None:
+    """Clear the verifier fingerprint LRU cache (for testing)."""
+    # Access the inner _compute function's cache_clear
+    import functools
+    # The _compute function is a closure inside _verifier_fingerprint
+    # We need to clear it by calling _verifier_fingerprint.__wrapped__ if it exists
+    # or we just re-import the module. For testing, we use a module-level cache.
+    # Since _verifier_fingerprint is not decorated, we need to clear the inner function.
+    # The simplest approach: use a module-level variable.
+    global _VERIFIER_FINGERPRINT_CACHE
+    _VERIFIER_FINGERPRINT_CACHE = None
+
+
+_VERIFIER_FINGERPRINT_CACHE: str | None = None
+
+
+def _verifier_fingerprint_cached() -> str:
+    global _VERIFIER_FINGERPRINT_CACHE
+    if _VERIFIER_FINGERPRINT_CACHE is not None:
+        return _VERIFIER_FINGERPRINT_CACHE
+    import functools
+
+    @functools.lru_cache(maxsize=1)
+    def _compute() -> str:
+        h = hashlib.sha256()
+        here = Path(__file__).resolve().parent
+        for name in (
+            "ast_nodes.py",
+            "lexer.py",
+            "parser.py",
+            "typecheck.py",
+            "verifier.py",
+            "cache.py",
+        ):
+            try:
+                h.update((here / name).read_bytes())
+            except OSError:
+                h.update(b"missing:" + name.encode("utf-8"))
+        return h.hexdigest()
+
+    _VERIFIER_FINGERPRINT_CACHE = _compute()
+    return _VERIFIER_FINGERPRINT_CACHE
+
+
+def _verifier_fingerprint() -> str:
+    return _verifier_fingerprint_cached()
+
+
+def clear_verifier_fingerprint_cache() -> None:
+    global _VERIFIER_FINGERPRINT_CACHE
+    _VERIFIER_FINGERPRINT_CACHE = None
 
 
 def compute_policy_hash(sandbox: bool, sandbox_policy) -> str:

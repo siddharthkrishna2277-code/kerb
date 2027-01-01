@@ -4819,16 +4819,33 @@ fn v_policy_hash(c Compiler) str {
 
 fn v_verifier_fingerprint(c Compiler) str {
     if c.diag.len <= 10 { return "missing" }
-    let path = safe_cat(c.diag[10], "/compiler/verifier.krb")
-    if str_len(path) == 0 { return "missing" }
-    let rr = fs_read(path)
-    let mut txt = ""
-    match rr {
-        ok(t) => { txt = t }
-        err(e) => { return "missing" }
-    }
+    let base = c.diag[10]
+    if str_len(base) == 0 { return "missing" }
+    let compiler_dir = safe_cat(base, "/compiler")
+    // All files that affect proof semantics: lexer, parser, typecheck, verifier
+    let mut files = slice_zeros_str(4)
+    files[0] = "lexer.krb"
+    files[1] = "parser.krb"
+    files[2] = "typecheck.krb"
+    files[3] = "verifier.krb"
     sha_reset(c)
-    sha_feed(c, txt)
+    let mut i = 0
+    while i < 4
+        invariant i >= 0 && i <= 4
+        decreases 4 - i
+    {
+        let path = safe_cat3(compiler_dir, "/", files[i])
+        if str_len(path) > 0 {
+            let rr = fs_read(path)
+            match rr {
+                ok(t) => { sha_feed(c, t) }
+                err(e) => { sha_feed(c, safe_cat("missing:", files[i])) }
+            }
+        } else {
+            sha_feed(c, safe_cat("missing:", files[i]))
+        }
+        i = i + 1
+    }
     return sha_finish(c)
 }
 

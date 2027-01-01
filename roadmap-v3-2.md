@@ -14,9 +14,9 @@
 
 ## Phased Implementation Plan
 
-### Phase 1 — Tamper-Resistant Per-Function Incremental `kerbc check`
+### Phase 1 — Per-Function Incremental `kerbc check` (Fail-Closed Cache)
 
-*Adopts Blood's sub-second incremental feedback loop while eliminating Blood's cache-poisoning and untrusted-checkout execution risks.*
+*Adopts Blood's sub-second incremental feedback loop while eliminating Blood's cache-poisoning and untrusted-checkout execution risks. Receipts are integrity-checked but forgeable by cache-directory writers; `kerbc build`/`run` always bypass the cache.*
 
 **Deliverables:**
 
