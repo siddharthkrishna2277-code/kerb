@@ -226,13 +226,40 @@ def _canon_callee_iface(
     same_scc: bool,
 ) -> str:
     mut_params = []
-    for mask in may_mutate_masks[:16]:
+    for mask in may_mutate_masks:
         mut_params.append(":".join(str((mask >> (8 * ch)) & 0xFF) for ch in range(8)))
     mut_s = ",".join(mut_params)
     return (
         f"{_canon_signature(callee)} {_canon_contracts(callee.contracts)} "
         f"MUT[{mut_s}] SCC[{1 if same_scc else 0}]"
     )
+
+
+def _verifier_fingerprint() -> str:
+    """Hash of the verifier/cache implementation sources (audit finding 3).
+
+    Including the implementation fingerprint in every proof key means a
+    verifier bugfix invalidates receipts issued by the buggy verifier even
+    when VERSION is unchanged.
+    """
+    import functools
+
+    @functools.lru_cache(maxsize=1)
+    def _compute() -> str:
+        h = hashlib.sha256()
+        here = Path(__file__).resolve().parent
+        for name in ("verifier.py", "cache.py"):
+            try:
+                h.update((here / name).read_bytes())
+            except OSError:
+                h.update(b"missing:" + name.encode("utf-8"))
+        return h.hexdigest()
+
+    return _compute()
+
+
+def verifier_fingerprint() -> str:
+    return _verifier_fingerprint()
 
 
 def compute_policy_hash(sandbox: bool, sandbox_policy) -> str:
@@ -391,6 +418,7 @@ def compute_function_proof_key(
         f"solvers:{','.join(solvers)}",
         f"sandbox:{1 if sandbox else 0}",
         f"policy:{compute_policy_hash(sandbox, sandbox_policy)}",
+        f"verifier:{_verifier_fingerprint()}",
         f"fn:{function.name}:{_sha256_hex(_canon_fn_full(function))}",
     ]
     for sname in sorted(need_structs):

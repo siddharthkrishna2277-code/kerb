@@ -268,7 +268,7 @@ fn queue_obligation(v VState, cond_safe str, file str, line int, desc str) int {
 
 fn get_argc_var(v VState) str {
     if vget_int(v, 8) == 0 {
-        let name = safe_cat("kv_argc_", int_to_str(next_fresh_id(v)))
+        let name = safe_cat("kv$argc_", int_to_str(next_fresh_id(v)))
         emit_decl_raw(v, safe_cat3("(declare-const ", name, " Int)\n"))
         emit_fact(v, safe_cat3("(kerb_i64 ", name, ")"))
         emit_fact(v, safe_cat3("(>= ", name, " 0)"))
@@ -1030,6 +1030,10 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
             v_set_fatal(v, "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)")
             return new_sym(v, 2, 0, -1, -1, "false", "")
         }
+        if lk == 3 || sym_kind(v, rs) == 3 {
+            let fb = decl_fresh_const(v, "f32cmp", "Bool")
+            return new_sym(v, 2, 0, -1, -1, fb, "")
+        }
         let mut eq = ""
         if lk == 4 {
             let rhs_eq = safe_cat4(sym_s1(v, rs), ") (= ", sym_s2(v, ls), safe_cat3(" ", sym_s2(v, rs), "))"))
@@ -1046,6 +1050,10 @@ fn eval_binary(c Compiler, v VState, e int, depth int) int
         if vget_int(v, 17) != 0 && (lk == 3 || sym_kind(v, rs) == 3) {
             v_set_fatal(v, "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)")
             return new_sym(v, 2, 0, -1, -1, "false", "")
+        }
+        if lk == 3 || sym_kind(v, rs) == 3 {
+            let fb = decl_fresh_const(v, "f32cmp", "Bool")
+            return new_sym(v, 2, 0, -1, -1, fb, "")
         }
         return new_sym(v, 2, 0, -1, -1, smt_bin_op(op, lv, rv), "")
     }
@@ -3249,7 +3257,7 @@ fn verify_function_z3(c Compiler, fnd int) int {
     return 0
 }
 
-// Phase 1 Tamper-Resistant Per-Function Proof Cache (v3.0)
+// Phase 1 Per-Function Proof Cache (v3.0)
 
 fn u32_norm(v int) int
     ensures result >= 0 && result <= 4294967295
@@ -4785,6 +4793,11 @@ fn v_hash_callee_iface(c Compiler, gnd int, gfi int, same_scc bool) int
         }
         pi = pi + 1
     }
+    if pcnt > 16 {
+        sha_feed(c, " FULL[")
+        v_hash_block(c, node_d(c, gnd), 0)
+        sha_feed_byte(c, 93)
+    }
     if same_scc {
         return sha_feed(c, "] SCC[1]")
     }
@@ -4804,7 +4817,22 @@ fn v_policy_hash(c Compiler) str {
     return sha_finish(c)
 }
 
-fn compute_fn_proof_key(c Compiler, fnd int, pol_hash str, version str, dual bool) str {
+fn v_verifier_fingerprint(c Compiler) str {
+    if c.diag.len <= 10 { return "missing" }
+    let path = safe_cat(c.diag[10], "/compiler/verifier.krb")
+    if str_len(path) == 0 { return "missing" }
+    let rr = fs_read(path)
+    let mut txt = ""
+    match rr {
+        ok(t) => { txt = t }
+        err(e) => { return "missing" }
+    }
+    sha_reset(c)
+    sha_feed(c, txt)
+    return sha_finish(c)
+}
+
+fn compute_fn_proof_key(c Compiler, fnd int, pol_hash str, version str, dual bool, vfinger str) str {
     if c.meta.len <= 39 { return "" }
     if c.meta[36] < 0 || c.meta[36] >= 1000000000 { c.meta[36] = 0 }
     let stamp = c.meta[36] + 1
@@ -4946,6 +4974,8 @@ fn compute_fn_proof_key(c Compiler, fnd int, pol_hash str, version str, dual boo
     if c.meta.len > 16 && c.meta[16] != 0 { sha_feed_byte(c, 49) } else { sha_feed_byte(c, 48) }
     sha_feed(c, "\npolicy:")
     sha_feed(c, pol_hash)
+    sha_feed(c, "\nverifier:")
+    sha_feed(c, vfinger)
     sha_feed(c, "\nfn:")
     sha_feed(c, node_s(c, fnd))
     sha_feed_byte(c, 58)
@@ -5055,7 +5085,8 @@ fn verify_program(c Compiler) int {
     let cache_dir = resolve_cache_dir(allow_ov)
     sha_init_k(c)
     let pol_hash = v_policy_hash(c)
-    let ver = "2.6.3"
+    let vfinger = v_verifier_fingerprint(c)
+    let ver = "3.0.1"
     let mut cell = c.meta[9]
     let mut steps = 0
     while cell >= 0 && steps < 1024 && !has_err(c)
@@ -5065,7 +5096,7 @@ fn verify_program(c Compiler) int {
         let fnd = ls_val(c, cell)
         if !fn_is_spec(c, fnd) {
             let fname = node_s(c, fnd)
-            let pkey = compute_fn_proof_key(c, fnd, pol_hash, ver, dual)
+            let pkey = compute_fn_proof_key(c, fnd, pol_hash, ver, dual, vfinger)
             if str_len(cache_dir) > 0 && is_hex64(pkey) && cache_read_verified(cache_dir, pkey, ver, dual, fname) {
                 cached_cnt = cached_cnt + 1
             } else {

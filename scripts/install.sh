@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_URL="${KERB_REPO_URL:-https://github.com/siddharthkrishna2277-code/kerb.git}"
-DEFAULT_GIT_REF="v2.6.3"
+DEFAULT_GIT_REF="v3.0.1"
 GIT_REF="${KERB_GIT_REF:-$DEFAULT_GIT_REF}"
 PREFIX="$HOME/.kerb"
 BIN_DIR="$HOME/.local/bin"
@@ -145,7 +145,7 @@ if [[ -z "$CC_BIN" ]]; then
 fi
 
 if ! command -v cvc5 >/dev/null 2>&1; then
-    echo "note: optional cvc5 not found (for --dual-solver). Install via: brew install cvc5  OR  download from https://github.com/cvc5/cvc5/releases and add to PATH."
+    echo "note: optional cvc5 not found (for --dual-solver). Kerb pins cvc5 1.1.2: download https://github.com/cvc5/cvc5/releases/download/cvc5-1.1.2/cvc5-Linux-static.zip (Linux) or cvc5-macOS-static.zip (macOS), unzip, and add the cvc5 binary to PATH."
 fi
 
 mkdir -p -- "$PREFIX_CANON" "$BIN_DIR_CANON"

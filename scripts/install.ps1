@@ -29,7 +29,7 @@ if ($Prefix -eq [System.IO.Path]::GetPathRoot($Prefix) -or $Prefix -eq $HomePath
 }
 
 $RepoUrl = if ($env:KERB_REPO_URL) { $env:KERB_REPO_URL } else { "https://github.com/siddharthkrishna2277-code/kerb.git" }
-$DefaultGitRef = "v2.6.3"
+$DefaultGitRef = "v3.0.1"
 $GitRef = if ($env:KERB_GIT_REF) { $env:KERB_GIT_REF } else { $DefaultGitRef }
 $RepoDir = Join-Path $Prefix "repo"
 $VenvDir = Join-Path $Prefix "venv"
@@ -47,7 +47,7 @@ if (-not $GccCmd) {
 }
 
 if (-not (Get-Command "cvc5" -ErrorAction SilentlyContinue)) {
-    Write-Host "note: optional cvc5 not found (for --dual-solver). Download from https://github.com/cvc5/cvc5/releases and add to PATH."
+    Write-Host "note: optional cvc5 not found (for --dual-solver). Kerb pins cvc5 1.1.2: download https://github.com/cvc5/cvc5/releases/download/cvc5-1.1.2/cvc5-Win64-static.zip, unzip, and add the cvc5 binary to PATH."
 }
 
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null

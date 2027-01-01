@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from src.pkg import PackageError, pkg_init, pkg_install, pkg_list, pkg_verify
 from src.typecheck import TypeCheckError, typecheck
 from src.verifier import SandboxPolicy, SandboxPolicyCmd, VerificationError, expr_to_string, verify
 
-VERSION = "2.6.3"
+VERSION = "3.0.1"
 
 _PIPELINE_ERRORS = (LexError, ParseError, PackageError, TypeCheckError, VerificationError, OSError)
 _BAD_PROG_CHARS = set("/\\ \t\r\n\x00;&|$`<>()'\"")
@@ -199,16 +200,33 @@ def _load_verified(
     policy_path=None,
     use_cache: bool = False,
     cache_stats: dict[str, int] | None = None,
+    stage_timings: dict[str, float] | None = None,
+    proof_timings: dict[str, float] | None = None,
+    jobs: int = 1,
+    mem_limit_mb: int = 0,
 ):
+    def _mark(stage: str, t0: float) -> None:
+        if stage_timings is not None:
+            stage_timings[stage] = stage_timings.get(stage, 0.0) + (time.perf_counter() - t0)
+
+    t0 = time.perf_counter()
     policy = _load_policy(policy_path) if policy_path is not None else None
     if policy is not None:
         sandbox = True
     if sandbox and policy is None:
         raise PolicyError("[POLICY ERROR] --sandbox requires --policy <file.toml>")
+    _mark("policy", t0)
+    t0 = time.perf_counter()
     program = parse_file(path)
+    _mark("parse", t0)
     if freeze_ref is not None:
+        t0 = time.perf_counter()
         _check_freeze(parse_file(freeze_ref), program)
+        _mark("freeze", t0)
+    t0 = time.perf_counter()
     typecheck(program, sandbox=sandbox)
+    _mark("typecheck", t0)
+    t0 = time.perf_counter()
     verify(
         program,
         dual_solver=dual_solver,
@@ -218,9 +236,58 @@ def _load_verified(
         use_cache=use_cache,
         cache_stats=cache_stats,
         version=VERSION,
+        jobs=jobs,
+        proof_timings=proof_timings,
+        mem_limit_mb=mem_limit_mb,
     )
+    _mark("verify", t0)
     codegen_policy = (policy.roots, policy.allow_cmds) if policy is not None else None
     return program, codegen_policy
+
+
+def _peak_rss_kib() -> tuple[int | None, int | None]:
+    try:
+        import resource
+
+        self_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        child_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        return int(self_kib), int(child_kib)
+    except Exception:
+        return None, None
+
+
+def _report_timing(
+    stage_timings: dict[str, float],
+    proof_timings: dict[str, float],
+    stage6_timings: dict[str, float] | None = None,
+) -> None:
+    for stage, dur in stage_timings.items():
+        print(f"[TIMING] stage {stage}: {dur:.3f}s", file=sys.stderr)
+    if stage_timings:
+        slowest = max(stage_timings, key=lambda k: stage_timings[k])
+        print(
+            f"[TIMING] slowest stage: {slowest} {stage_timings[slowest]:.3f}s",
+            file=sys.stderr,
+        )
+    if proof_timings:
+        total = sum(proof_timings.values())
+        print(f"[TIMING] proof functions: {len(proof_timings)} total {total:.3f}s", file=sys.stderr)
+        top = sorted(proof_timings.items(), key=lambda kv: kv[1], reverse=True)[:20]
+        print("[TIMING] slowest proof functions:", file=sys.stderr)
+        for i, (name, dur) in enumerate(top, 1):
+            print(f"[TIMING]   {i}. {name}: {dur:.3f}s", file=sys.stderr)
+    if stage6_timings:
+        total6 = sum(stage6_timings.values())
+        print(f"[TIMING] stage6 functions: {len(stage6_timings)} total {total6:.3f}s", file=sys.stderr)
+        top6 = sorted(stage6_timings.items(), key=lambda kv: kv[1], reverse=True)[:20]
+        print("[TIMING] slowest stage6 functions:", file=sys.stderr)
+        for i, (name, dur) in enumerate(top6, 1):
+            print(f"[TIMING]   {i}. {name}: {dur:.3f}s", file=sys.stderr)
+    self_kib, child_kib = _peak_rss_kib()
+    if self_kib is not None:
+        print(f"[TIMING] peak RSS self: {self_kib} KiB", file=sys.stderr)
+    if child_kib:
+        print(f"[TIMING] peak RSS children: {child_kib} KiB", file=sys.stderr)
 
 
 def _resolve_emit_c(args, allow_tool_overrides: bool) -> str | None:
@@ -241,10 +308,17 @@ def _build_tentative(
     *,
     emit_c_path: str | Path | None = None,
     allow_tool_overrides: bool = False,
+    confirm_stage6: bool = True,
+    stage_timings: dict[str, float] | None = None,
+    stage6_timings: dict[str, float] | None = None,
 ) -> None:
     from src.backend import compile_c
-    from src.verify_binary import confirm_binary
 
+    def _mark(stage: str, t0: float) -> None:
+        if stage_timings is not None:
+            stage_timings[stage] = stage_timings.get(stage, 0.0) + (time.perf_counter() - t0)
+
+    t0 = time.perf_counter()
     c_source = generate_c(program, sandbox_policy)
     generated = tentative.with_suffix(".c")
     generated.write_text(c_source, encoding="utf-8")
@@ -253,8 +327,17 @@ def _build_tentative(
         if emit_dest.parent and str(emit_dest.parent) != ".":
             emit_dest.parent.mkdir(parents=True, exist_ok=True)
         emit_dest.write_text(c_source, encoding="utf-8")
+    _mark("codegen", t0)
+    t0 = time.perf_counter()
     compile_c(generated, tentative, allow_tool_overrides=allow_tool_overrides)
-    confirm_binary(tentative, program)
+    _mark("cc", t0)
+    if confirm_stage6:
+        from src.verify_binary import confirm_binary
+
+        t0 = time.perf_counter()
+        confirm_binary(tentative, program, timings=stage6_timings)
+        _mark("angr", t0)
+
 
 
 def _pipeline_errors():
@@ -356,6 +439,9 @@ def cmd_check(args) -> int:
     use_cache = not getattr(args, "no_cache", False)
     emit_c_path = _resolve_emit_c(args, allow_ov)
     cache_stats = {"cached_functions": 0, "checked_functions": 0}
+    stage_timings: dict[str, float] = {}
+    proof_timings: dict[str, float] = {}
+    stage6_timings: dict[str, float] = {}
     try:
         program, codegen_policy = _load_verified(
             args.file,
@@ -366,13 +452,23 @@ def cmd_check(args) -> int:
             policy_path=getattr(args, "policy", None),
             use_cache=use_cache,
             cache_stats=cache_stats,
+            stage_timings=stage_timings,
+            proof_timings=proof_timings,
+            jobs=getattr(args, "jobs", 0),
+            mem_limit_mb=getattr(args, "proof_mem_mb", 2048),
         )
         if emit_c_path:
+            t0 = time.perf_counter()
             emit_dest = Path(emit_c_path)
             if emit_dest.parent and str(emit_dest.parent) != ".":
                 emit_dest.parent.mkdir(parents=True, exist_ok=True)
             emit_dest.write_text(generate_c(program, codegen_policy), encoding="utf-8")
+            stage_timings["codegen"] = stage_timings.get("codegen", 0.0) + (
+                time.perf_counter() - t0
+            )
     except _PIPELINE_ERRORS + (FreezeContractsError, PolicyError) as error:
+        if getattr(args, "timing", False):
+            _report_timing(stage_timings, proof_timings, stage6_timings)
         return _report_failure(args, args.file, error, cache_stats=cache_stats)
     if args.json:
         _json_result(
@@ -385,6 +481,8 @@ def cmd_check(args) -> int:
         )
     else:
         print(f"[VERIFIED] {args.file}")
+    if getattr(args, "timing", False):
+        _report_timing(stage_timings, proof_timings, stage6_timings)
     return 0
 
 
@@ -392,7 +490,11 @@ def cmd_build(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
     sandbox = getattr(args, "sandbox", False)
+    fast = getattr(args, "fast", False)
     emit_c_path = _resolve_emit_c(args, allow_ov)
+    stage_timings: dict[str, float] = {}
+    proof_timings: dict[str, float] = {}
+    stage6_timings: dict[str, float] = {}
     try:
         program, codegen_policy = _load_verified(
             args.file,
@@ -402,6 +504,10 @@ def cmd_build(args) -> int:
             sandbox=sandbox,
             policy_path=getattr(args, "policy", None),
             use_cache=False,
+            stage_timings=stage_timings,
+            proof_timings=proof_timings,
+            jobs=getattr(args, "jobs", 0),
+            mem_limit_mb=getattr(args, "proof_mem_mb", 2048),
         )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
@@ -411,15 +517,30 @@ def cmd_build(args) -> int:
                 codegen_policy,
                 emit_c_path=emit_c_path,
                 allow_tool_overrides=allow_ov,
+                confirm_stage6=not fast,
+                stage_timings=stage_timings,
+                stage6_timings=stage6_timings,
             )
             output = Path(args.output)
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(tentative), str(output))
     except _pipeline_errors() + (FreezeContractsError, PolicyError) as error:
+        if getattr(args, "timing", False):
+            _report_timing(stage_timings, proof_timings, stage6_timings)
         _remove_output(args.output)
         return _report_failure(args, args.file, error)
+    if getattr(args, "timing", False):
+        _report_timing(stage_timings, proof_timings, stage6_timings)
     if args.json:
-        _json_result("verified", 6, args.file, binary_path=args.output, dual_solver=dual)
+        _json_result(
+            "unverified" if fast else "verified",
+            5 if fast else 6,
+            args.file,
+            binary_path=args.output,
+            dual_solver=dual,
+        )
+    elif fast:
+        print(f"[UNVERIFIED-FAST] {args.output} (Stage 6 angr skipped — NOT verified)")
     else:
         print(f"[VERIFIED] {args.output}")
     return 0
@@ -429,7 +550,11 @@ def cmd_run(args) -> int:
     dual = getattr(args, "dual_solver", False)
     allow_ov = getattr(args, "allow_tool_overrides", False)
     sandbox = getattr(args, "sandbox", False)
+    fast = getattr(args, "fast", False)
     emit_c_path = _resolve_emit_c(args, allow_ov)
+    stage_timings: dict[str, float] = {}
+    proof_timings: dict[str, float] = {}
+    stage6_timings: dict[str, float] = {}
     try:
         program, codegen_policy = _load_verified(
             args.file,
@@ -439,7 +564,16 @@ def cmd_run(args) -> int:
             sandbox=sandbox,
             policy_path=getattr(args, "policy", None),
             use_cache=False,
+            stage_timings=stage_timings,
+            proof_timings=proof_timings,
+            jobs=getattr(args, "jobs", 0),
+            mem_limit_mb=getattr(args, "proof_mem_mb", 2048),
         )
+        if fast:
+            print(
+                "[UNVERIFIED-FAST] Stage 6 angr skipped — NOT verified",
+                file=sys.stderr,
+            )
         with tempfile.TemporaryDirectory() as tmp:
             tentative = Path(tmp) / "binary"
             _build_tentative(
@@ -448,10 +582,17 @@ def cmd_run(args) -> int:
                 codegen_policy,
                 emit_c_path=emit_c_path,
                 allow_tool_overrides=allow_ov,
+                confirm_stage6=not fast,
+                stage_timings=stage_timings,
+                stage6_timings=stage6_timings,
             )
+            if getattr(args, "timing", False):
+                _report_timing(stage_timings, proof_timings, stage6_timings)
             result = subprocess.run([str(tentative)])
             return result.returncode
     except _pipeline_errors() + (FreezeContractsError, PolicyError) as error:
+        if getattr(args, "timing", False):
+            _report_timing(stage_timings, proof_timings, stage6_timings)
         print(error, file=sys.stderr)
         return 1
 
@@ -607,6 +748,9 @@ def main(argv=None) -> int:
     check_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     check_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
     check_parser.add_argument("--no-cache", action="store_true", help="disable the per-function incremental proof cache")
+    check_parser.add_argument("--timing", action="store_true", help="report per-stage and per-function proof timings and peak RSS to stderr")
+    check_parser.add_argument("--jobs", type=int, default=0, metavar="N", help="parallel Stage 3 proof workers for the uncached path (0=auto up to 4, 1=sequential)")
+    check_parser.add_argument("--proof-mem-mb", type=int, default=2048, metavar="MB", help="per-worker proof memory limit in MiB for parallel proofs (0=unlimited)")
     check_parser.set_defaults(func=cmd_check)
 
     build_parser = subparsers.add_parser(
@@ -621,6 +765,10 @@ def main(argv=None) -> int:
     build_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     build_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     build_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
+    build_parser.add_argument("--fast", action="store_true", help="UNVERIFIED fast build: skip Stage 6 angr confirmation (release builds must not use this)")
+    build_parser.add_argument("--timing", action="store_true", help="report per-stage and per-function proof timings and peak RSS to stderr")
+    build_parser.add_argument("--jobs", type=int, default=0, metavar="N", help="parallel Stage 3 proof workers for the uncached path (0=auto up to 4, 1=sequential)")
+    build_parser.add_argument("--proof-mem-mb", type=int, default=2048, metavar="MB", help="per-worker proof memory limit in MiB for parallel proofs (0=unlimited)")
     build_parser.set_defaults(func=cmd_build)
 
     run_parser = subparsers.add_parser("run", help="build (Stages 1-6) and execute the verified binary")
@@ -631,6 +779,10 @@ def main(argv=None) -> int:
     run_parser.add_argument("--freeze-contracts", metavar="REF", help="abort if any contract from REF was removed or modified")
     run_parser.add_argument("--sandbox", action="store_true", help="enforce compulsory path_safe/cmd_allowed/argv_allowed guards and recursive decreases")
     run_parser.add_argument("--policy", metavar="FILE", help="host TOML sandbox policy file ([sandbox] / [[sandbox.allow_cmd]]); implies --sandbox")
+    run_parser.add_argument("--fast", action="store_true", help="UNVERIFIED fast run: skip Stage 6 angr confirmation (release builds must not use this)")
+    run_parser.add_argument("--timing", action="store_true", help="report per-stage and per-function proof timings and peak RSS to stderr")
+    run_parser.add_argument("--jobs", type=int, default=0, metavar="N", help="parallel Stage 3 proof workers for the uncached path (0=auto up to 4, 1=sequential)")
+    run_parser.add_argument("--proof-mem-mb", type=int, default=2048, metavar="MB", help="per-worker proof memory limit in MiB for parallel proofs (0=unlimited)")
     run_parser.set_defaults(func=cmd_run)
 
     pkg_parser = subparsers.add_parser("pkg", help="manage verified Kerb packages (kerb.toml / kerb.lock)")

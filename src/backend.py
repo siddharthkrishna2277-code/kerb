@@ -146,14 +146,23 @@ def compile_c(
         tmp = Path(tmp_dir)
         plane_a_obj = tmp / "plane_a.o"
         plane_b_obj = tmp / "plane_b.o"
-        _run_cc(
-            [cc, *plane_a_flags, f"-I{RUNTIME_DIR}", "-c", str(generated_path), "-o", str(plane_a_obj)],
-            output_path,
-        )
-        _run_cc(
-            [cc, *plane_b_flags, f"-I{RUNTIME_DIR}", "-c", str(KERNEL_SOURCE), "-o", str(plane_b_obj)],
-            output_path,
-        )
+        # Plane A and Plane B compilations are independent subprocesses;
+        # run them concurrently (bounded at 2) to cut wall time.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(
+                _run_cc,
+                [cc, *plane_a_flags, f"-I{RUNTIME_DIR}", "-c", str(generated_path), "-o", str(plane_a_obj)],
+                output_path,
+            )
+            fut_b = pool.submit(
+                _run_cc,
+                [cc, *plane_b_flags, f"-I{RUNTIME_DIR}", "-c", str(KERNEL_SOURCE), "-o", str(plane_b_obj)],
+                output_path,
+            )
+            fut_a.result()
+            fut_b.result()
         _run_cc(
             [cc, str(plane_a_obj), str(plane_b_obj), *link_flags, "-o", str(output_path)],
             output_path,

@@ -19,13 +19,13 @@ def test_installers_pin_dependencies_and_harden_ps1():
     assert "z3-solver==" in lock_txt and "angr==" in lock_txt
 
     sh_txt = INSTALL_SH.read_text(encoding="utf-8")
-    assert 'DEFAULT_GIT_REF="v2.6.3"' in sh_txt
+    assert 'DEFAULT_GIT_REF="v3.0.1"' in sh_txt
     assert "--require-hashes" in sh_txt
     assert "KERB_GIT_REF overridden" in sh_txt
     assert "protocol.file.allow=never" in sh_txt
 
     ps1_txt = INSTALL_PS1.read_text(encoding="utf-8")
-    assert '$DefaultGitRef = "v2.6.3"' in ps1_txt
+    assert '$DefaultGitRef = "v3.0.1"' in ps1_txt
     assert "--require-hashes" in ps1_txt
     assert "KERB_GIT_REF overridden" in ps1_txt
     assert "OrdinalIgnoreCase" in ps1_txt
@@ -69,12 +69,12 @@ def test_offline_install_smoke_and_uninstall(tmp_path: Path):
     skill_md = prefix / "SKILL.md"
     assert skill_md.is_file() and skill_md.stat().st_size > 0
     assert str(skill_md) in install.stdout
-    assert "kerbc 2.6.3" in install.stdout
+    assert "kerbc 3.0.1" in install.stdout
     assert "[VERIFIED]" in install.stdout
 
     ver = subprocess.run([str(kerbc), "--version"], capture_output=True, text=True, timeout=30)
     assert ver.returncode == 0, ver.stderr
-    assert ver.stdout.strip() == "kerbc 2.6.3"
+    assert ver.stdout.strip() == "kerbc 3.0.1"
 
     chk = subprocess.run(
         [str(kerbc), "check", str(prefix / "repo" / "examples" / "linear_layer.krb")],

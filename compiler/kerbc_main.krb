@@ -1,4 +1,4 @@
-// Self-hosted Kerb v2.6.3 CLI Driver (Stages 1-6 + kerbc pkg)
+// Self-hosted Kerb v3.0.1 CLI Driver (Stages 1-6 + kerbc pkg)
 
 import "pkg.krb"
 import "codegen_c.krb"
@@ -980,7 +980,7 @@ fn probe_openmp(cc str, td str) bool {
     return exec_argv_status(cc, args, "/dev/null", "/dev/null") == 0
 }
 
-fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
+fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str, fast bool) str {
     let c_path = safe_cat(td, "/gen.c")
     let a_obj = safe_cat(td, "/plane_a.o")
     let b_obj = safe_cat(td, "/plane_b.o")
@@ -1077,6 +1077,7 @@ fn build_tentative(c Compiler, entry_path str, td str, emit_c_path str) str {
     li = li + 1
     l_args[li] = bin_p
     if !run_cc_step(c, cc, l_args, err_f) { return "" }
+    if fast { return bin_p }
 
     let py = c.diag[9]
     let v_out = safe_cat(td, "/v6.out")
@@ -1119,7 +1120,7 @@ fn run_cmd_check(entry_path str, freeze_ref str, emit_c_path str, json_mode bool
     return 0
 }
 
-fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool, policy_path str) int {
+fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, json_mode bool, dual_solver bool, allow_ov bool, sandbox bool, policy_path str, fast bool) int {
     let c = load_and_verify(entry_path, freeze_ref, json_mode, dual_solver, allow_ov, sandbox, policy_path, false, false)
     if has_err(c) {
         remove_file_if_any(out_path)
@@ -1131,7 +1132,7 @@ fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, 
         remove_file_if_any(out_path)
         return report_failure(c, entry_path, json_mode)
     }
-    let bin_p = build_tentative(c, entry_path, td, emit_c_path)
+    let bin_p = build_tentative(c, entry_path, td, emit_c_path, fast)
     if has_err(c) || str_len(bin_p) == 0 {
         cleanup_temp_dir(td)
         remove_file_if_any(out_path)
@@ -1152,14 +1153,20 @@ fn run_cmd_build(entry_path str, out_path str, freeze_ref str, emit_c_path str, 
         return report_failure(c, entry_path, json_mode)
     }
     if json_mode {
-        emit_json_diag("verified", 6, entry_path, false, 0, "", "", "", out_path, "", dual_solver)
+        if fast {
+            emit_json_diag("unverified", 5, entry_path, false, 0, "", "", "", out_path, "", dual_solver)
+        } else {
+            emit_json_diag("verified", 6, entry_path, false, 0, "", "", "", out_path, "", dual_solver)
+        }
+    } else if fast {
+        print(safe_cat3("[UNVERIFIED-FAST] ", out_path, " (Stage 6 angr skipped - NOT verified)\n"))
     } else {
         print(safe_cat3("[VERIFIED] ", out_path, "\n"))
     }
     return 0
 }
 
-fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool, allow_ov bool, sandbox bool, policy_path str) int {
+fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool, allow_ov bool, sandbox bool, policy_path str, fast bool) int {
     let c = load_and_verify(entry_path, freeze_ref, false, dual_solver, allow_ov, sandbox, policy_path, false, false)
     if has_err(c) {
         return report_failure(c, entry_path, false)
@@ -1169,7 +1176,8 @@ fn run_cmd_run(entry_path str, freeze_ref str, emit_c_path str, dual_solver bool
         print("failed to create temporary directory\n")
         return 1
     }
-    let bin_p = build_tentative(c, entry_path, td, emit_c_path)
+    if fast { print("[UNVERIFIED-FAST] Stage 6 angr skipped - NOT verified\n") }
+    let bin_p = build_tentative(c, entry_path, td, emit_c_path, fast)
     if has_err(c) || str_len(bin_p) == 0 {
         cleanup_temp_dir(td)
         return report_failure(c, entry_path, false)
@@ -1261,6 +1269,7 @@ fn main() int {
     let mut allow_ov = false
     let mut sandbox = false
     let mut no_cache = false
+    let mut fast_mode = false
     let mut i = 1
     while i < ac
         invariant i >= 1 && i <= ac && ac == arg_count()
@@ -1268,7 +1277,7 @@ fn main() int {
     {
         let a = arg_at(i)
         if a == "--version" {
-            print("kerbc 2.6.3\n")
+            print("kerbc 3.0.1\n")
             return 0
         }
         if a == "--json" {
@@ -1279,6 +1288,8 @@ fn main() int {
             sandbox = true
         } else if a == "--no-cache" {
             no_cache = true
+        } else if a == "--fast" {
+            fast_mode = true
         } else if a == "--allow-tool-overrides" {
             allow_ov = true
         } else if (a == "-o" || a == "--output") && i + 1 < ac {
@@ -1318,7 +1329,7 @@ fn main() int {
         return run_cmd_cache(file_arg, json_mode, allow_ov)
     }
     if (subcmd != "check" && subcmd != "build" && subcmd != "run") || str_len(file_arg) == 0 {
-        print("usage: kerbc [--version] {check,build,run,pkg,cache} FILE [-o OUTPUT] [--json] [--dual-solver] [--sandbox] [--policy FILE] [--freeze-contracts REF] [--no-cache] [--allow-tool-overrides] [--emit-c PATH]\n")
+        print("usage: kerbc [--version] {check,build,run,pkg,cache} FILE [-o OUTPUT] [--json] [--dual-solver] [--sandbox] [--policy FILE] [--freeze-contracts REF] [--no-cache] [--fast] [--allow-tool-overrides] [--emit-c PATH]\n")
         return 2
     }
     if subcmd == "check" {
@@ -1329,7 +1340,7 @@ fn main() int {
             print("kerbc build: error: the following arguments are required: -o/--output\n")
             return 2
         }
-        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox, policy_arg)
+        return run_cmd_build(file_arg, out_arg, freeze_arg, emit_c_arg, json_mode, dual_solver, allow_ov, sandbox, policy_arg, fast_mode)
     }
-    return run_cmd_run(file_arg, freeze_arg, emit_c_arg, dual_solver, allow_ov, sandbox, policy_arg)
+    return run_cmd_run(file_arg, freeze_arg, emit_c_arg, dual_solver, allow_ov, sandbox, policy_arg, fast_mode)
 }

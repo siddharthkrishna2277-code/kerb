@@ -31,7 +31,7 @@ from .ast_nodes import (
     WeightsType,
 )
 
-VERSION = "2.6.3"
+VERSION = "3.0.1"
 
 _PKG_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _VERSION_RE = re.compile(r"^[0-9A-Za-z._-]+$")

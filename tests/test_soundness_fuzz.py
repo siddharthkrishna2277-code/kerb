@@ -799,7 +799,7 @@ def test_poisoned_cache_mutation_suite_zero_false_accepts(tmp_path):
     (repo_kerb / "forged.json").write_text(
         json.dumps(
             {
-                "version": "2.6.3",
+                "version": "3.0.1",
                 "key": "0" * 64,
                 "function": "bad_fn",
                 "solvers": ["z3"],
@@ -824,7 +824,7 @@ def test_poisoned_cache_mutation_suite_zero_false_accepts(tmp_path):
                 k = compute_function_proof_key(
                     prog,
                     fn,
-                    version="2.6.3",
+                    version="3.0.1",
                     solvers=solvers,
                     sandbox=False,
                     sandbox_policy=None,
@@ -834,7 +834,7 @@ def test_poisoned_cache_mutation_suite_zero_false_accepts(tmp_path):
                 write_cache_receipt(
                     cache_dir,
                     k,
-                    version="2.6.3",
+                    version="3.0.1",
                     solvers=solvers,
                     function_name=fn.name,
                 )
@@ -855,7 +855,7 @@ def test_poisoned_cache_mutation_suite_zero_false_accepts(tmp_path):
     # 3. Corrupted / symlinked / wrong-key / wrong-version receipt in cache dir never causes false accept on check.
     for bad_receipt in (
         "{not json",
-        json.dumps({"version": "2.6.3", "key": "a" * 64, "function": "bad_fn", "solvers": ["z3"], "status": "verified"}),
+        json.dumps({"version": "3.0.1", "key": "a" * 64, "function": "bad_fn", "solvers": ["z3"], "status": "verified"}),
         json.dumps({"version": "0.0.0", "key": "0" * 64, "function": "bad_fn", "solvers": ["z3"], "status": "verified"}),
     ):
         for p in cache_dir.glob("*.json"):

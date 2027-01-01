@@ -317,7 +317,7 @@ def test_cache_tamper_and_out_of_repo_invariants(tmp_path: Path, cname: str):
     (repo_kerb / "poison.json").write_text(
         json.dumps(
             {
-                "version": "2.6.3",
+                "version": "3.0.1",
                 "key": "0" * 64,
                 "function": "broken",
                 "solvers": ["z3"],
@@ -445,7 +445,7 @@ def test_cache_tamper_and_out_of_repo_invariants(tmp_path: Path, cname: str):
                 k = compute_function_proof_key(
                     prog,
                     fn,
-                    version="2.6.3",
+                    version="3.0.1",
                     solvers=solvers,
                     sandbox=False,
                     sandbox_policy=None,
@@ -455,7 +455,7 @@ def test_cache_tamper_and_out_of_repo_invariants(tmp_path: Path, cname: str):
                 write_cache_receipt(
                     cache_dir,
                     k,
-                    version="2.6.3",
+                    version="3.0.1",
                     solvers=solvers,
                     function_name=fn.name,
                 )

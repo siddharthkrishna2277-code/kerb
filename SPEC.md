@@ -1,8 +1,8 @@
-# Kerb (`.krb`) — v2.6.3 Language Specification
+# Kerb (`.krb`) — v3.0.1 Language Specification
 
 ## 1. Overview
 
-This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v2.6.3** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
+This document defines the lexical structure, grammar, static type system, contract verification semantics, and built-in primitives for **Kerb v3.0.1** — a fast, auditable, formally verified Go-lite language built for AI-assisted software development (any project), with first-class AI model (`Tensor`/`Weights`) and coding-agent sandbox primitives.
 
 Kerb is self-hosted in `compiler/*.krb` (`lexer.krb`, `parser.krb`, `typecheck.krb`, `verifier.krb`, `codegen_c.krb`, `kerbc_main.krb`; `kerbc.py` + `src/` remain as the Python bootstrap compiler): Stages 1–2 parse and statically type/purity check `.krb` sources (including pure, non-recursive, ghost-only `spec fn` declarations) → Stage 3 emits portable `(set-logic ALL)` SMT-LIB2 obligations to native `z3` (and independently to `cvc5` when `--dual-solver` is enabled, unfolding `spec fn` calls symbolically and proving all contracts before any C exists) → Stage 4 erases `spec fn`s completely and streams deterministic C99 with zero-cost proven-unchecked slice accessors → Stage 5 compiles with `gcc`/`clang` alongside `runtime/kerb_kernels.c` → Stage 6 invokes external `angr` (`src/verify_binary.py`) to confirm the actual x86-64 ELF (evaluating `spec fn` bodies symbolically and verifying machine-level slice bounds checking). No binary survives a failed gate at any stage.
 
@@ -127,7 +127,7 @@ IndexExpr      ::= Expr "[" Expr "]"
 * **`kerb.toml`** (strict auditable TOML subset, no install hooks or scripts):
   * `[package]` requires `name` (`[a-z][a-z0-9_]*`), `version`, and relative `.krb` `entry`.
   * `[dependencies]` maps `[a-z][a-z0-9_]*` names to either `{ path = "..." }` or `{ git = "<url>", rev = "<40-hex-sha>" }` (floating branches/unpinned tags, duplicate names, dependency cycles, and shell metacharacters are rejected).
-* **`kerb.lock`**: deterministic sorted `[[package]]` entries recording `name`, `version`, `source` (`path:...` or `git+<url>#<rev>`), `entry`, `tree_sha256`, `contracts_sha256` (canonical digest of exported `struct`s, `spec fn`s, and `fn` contracts), and `verified_by` (`z3` or `z3+cvc5` + `kerbc 2.6.3`).
+* **`kerb.lock`**: deterministic sorted `[[package]]` entries recording `name`, `version`, `source` (`path:...` or `git+<url>#<rev>`), `entry`, `tree_sha256`, `contracts_sha256` (canonical digest of exported `struct`s, `spec fn`s, and `fn` contracts), and `verified_by` (`z3` or `z3+cvc5` + `kerbc 3.0.1`).
 * **`kerbc pkg` subcommands** (supporting `--json` and `--dual-solver`):
   * `kerbc pkg init <name>` — scaffolds `kerb.toml` and `src/main.krb` (fails if `kerb.toml` already exists).
   * `kerbc pkg install [--dual-solver] [--json]` — resolves deps (cloning pinned git deps into `.kerb/pkg/<name>@<rev>` with `core.hooksPath=/dev/null` and verifying `HEAD == rev`), runs Stage 1–3 verification on every `.krb` module in each dep, cleans up staged dirs and writes no `kerb.lock` on any failure.
@@ -138,7 +138,7 @@ IndexExpr      ::= Expr "[" Expr "]"
 
 ## 4. Static Type System & Mutability
 
-Kerb v2.6.3 has **no implicit type conversions** and **no `null` / `nil`**.
+Kerb v3.0.1 has **no implicit type conversions** and **no `null` / `nil`**.
 
 **Mutability rules (Stage 2):**
 
@@ -639,9 +639,10 @@ With **`v2.6.0`–`v2.6.3`**, Kerb closes all confirmed findings from the indepe
 * **`f32` exact real model (explicit):** Stage 3 models `f32` values as exact mathematical reals (`z3.Real`) for non-zero divisor checks — **not** bit-exact IEEE-754 floating-point rounding. Equality and relational comparisons on `f32` remain forbidden inside contracts.
 * **Verification status & CI:** Linux x86-64 (`AVX2+FMA+OpenMP` and scalar no-OpenMP fallback, parity `< 1e-6`) is **locally verified**. `.github/workflows/ci.yml` runs the **full** `pytest tests/` suite on `ubuntu-latest`, plus `macos-latest` ARM64 (`NEON` + scalar) and `windows-latest` MinGW (`_WIN32` `AVX2+FMA` + scalar). Optional `dlopen` CUDA/ROCm GPU backends remain unimplemented and **hardware-gated**.
 
-### 8.1 Two-Speed Pipeline & Tamper-Resistant Proof Cache (`v3.0` Phase 1)
+### 8.1 Two-Speed Pipeline & Proof Cache (`v3.0` Phase 1)
 
 * **Out-of-repo proof cache layout:** Per-function Stage 3 receipts live strictly outside project checkouts at `$XDG_CACHE_HOME/kerb/v1` (default `$HOME/.cache/kerb/v1`) on Linux/macOS and `%LOCALAPPDATA%\kerb\cache\v1` on Windows. Repo-committed `.kerb/` directories are **never** read, loaded, or trusted. `KERB_CACHE_DIR` is honored **only** when `--allow-tool-overrides` is explicitly passed.
+* **Integrity-checked, not tamper-proof:** receipts detect corruption and mismatches, but anyone who can write the cache directory can forge a correctly-keyed receipt because the proof key is a public SHA-256 over program data (no secret). `kerbc build`/`run` never read the cache, so release binaries are unaffected; CI and agent workflows that need writer-adversary resistance should use `kerbc build` or `check --no-cache`.
 * **Plain UTF-8 JSON receipts & fail-closed validation:** Each entry `<cache_dir>/<64-hex>.json` is written atomically (temp file + rename) as plain UTF-8 JSON (`{"version", "key", "function", "solvers", "status": "verified"}`) — never code or pickles. On read, `kerbc` rejects symlinks, non-regular files, invalid/trailing JSON, and any mismatch on `key`, `status == "verified"`, `version`, `solvers`, or `function` (treating all anomalies as cache misses).
 * **Canonical per-function SHA-256 key:** Hashes `kerbc` `VERSION`, active solvers (`["z3"]` or `["z3", "cvc5"]`), `--sandbox` flag, canonical `--policy` TOML allowlist hash, span-free normalized AST of function `f`, and transitive hashes of referenced `struct`s, `spec fn` definitions (signature + body), and each callee `g`'s parameter/return types, `requires`/`ensures`/`decreases` contracts, `may_mutate[g]` mask, and intra-SCC cycle status (excluding `g`'s body). Editing `f`'s body re-verifies only `f`; editing a contract/signature/`may_mutate`/`struct`/`spec fn` invalidates dependents.
 * **Two-speed CLI enforcement:** `kerbc check` enables the proof cache by default (`--no-cache` disables it) and includes integer `cached_functions` and `checked_functions` fields in `kerbc check --json`. `kerbc build` and `kerbc run` **always** bypass the cache (`use_cache=False`) and run full Stage 3 + Stage 6 proofs. `kerbc cache status [--json] [--allow-tool-overrides]` and `kerbc cache clear [--json] [--allow-tool-overrides]` inspect and clear cached receipts.

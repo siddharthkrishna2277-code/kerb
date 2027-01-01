@@ -88,6 +88,13 @@ BUILTIN_CALLS = {
     "fs_rename": "kerb_fs_rename",
 }
 
+EFFECTFUL_BUILTINS = {
+    "fs_read", "fs_write", "fs_append", "fs_unlink", "fs_mkdir", "fs_mkdtemp",
+    "fs_rmdir_tree", "fs_copy", "fs_rename", "exec_cmd", "exec_cmd_status",
+    "exec_argv", "exec_argv_status", "print", "tensor_print", "tensor_print_4d",
+    "weights_open",
+}
+
 SLICE_CLONE_CALLS = {
     "int": "kerb_slice_clone_i64",
     "f32": "kerb_slice_clone_f32",
@@ -164,6 +171,8 @@ class CodeGen:
         self.env: list[dict[str, Type]] = []
         self.cenv: list[dict[str, str]] = []
         self.used_cnames: set[str] = set()
+        self.temp_counter = 0
+        self.prelude: list[str] = []
 
     # Types
 
@@ -536,6 +545,8 @@ class CodeGen:
     def gen_function(self, function: FunctionDecl) -> str:
         lines = [f"{self.signature(function)} {{"]
         self.loop_counter = 0
+        self.temp_counter = 0
+        self.prelude = []
         self.env = [{param.name: param.type for param in function.params}, {}]
         self.cenv = [{param.name: f"kv_{param.name}" for param in function.params}, {}]
         self.used_cnames = {f"kv_{param.name}" for param in function.params}
@@ -571,10 +582,16 @@ class CodeGen:
             self.env.pop()
 
     def gen_stmt(self, stmt: Stmt, indent: int) -> list[str]:
+        self.prelude = []
+        lines = self._gen_stmt_body(stmt, indent)
+        prelude, self.prelude = self.prelude, []
+        return prelude + lines
+
+    def _gen_stmt_body(self, stmt: Stmt, indent: int) -> list[str]:
         pad = "    " * indent
         if isinstance(stmt, LetStmt):
             value_type = stmt.type if stmt.type is not None else self.infer(stmt.value)
-            value = self._slice_clone_expr(value_type, stmt.value, self.gen_expr(stmt.value))
+            value = self._slice_clone_expr(value_type, stmt.value, self.seq_expr(stmt.value, indent))
             cname = self.alloc_cname(stmt.name)
             lines = [f"{pad}{self.c_type(value_type)} {cname} = {value};", f"{pad}(void){cname};"]
             self.env[-1][stmt.name] = value_type
@@ -583,7 +600,7 @@ class CodeGen:
         if isinstance(stmt, AssignStmt):
             target_type = self.lookup(stmt.name)
             target_c = self.lookup_cname(stmt.name)
-            val_c = self.gen_expr(stmt.value)
+            val_c = self.seq_expr(stmt.value, indent)
             if not (isinstance(stmt.value, Ident) and stmt.value.name == stmt.name):
                 val_c = self._slice_clone_expr(target_type, stmt.value, val_c)
             return [f"{pad}{target_c} = {val_c};"]
@@ -591,21 +608,34 @@ class CodeGen:
             obj_type = self.lookup(stmt.obj_name)
             assert isinstance(obj_type, StructType)
             field_type = self.struct_fields[obj_type.name][stmt.field]
-            value_c = self._copy_clone_expr(field_type, stmt.value, self.gen_expr(stmt.value))
+            value_c = self._copy_clone_expr(field_type, stmt.value, self.seq_expr(stmt.value, indent))
             return [f"{pad}{self.lookup_cname(stmt.obj_name)}.{self.field_cname(stmt.field)} = {value_c};"]
         if isinstance(stmt, IndexAssignStmt):
             target_type = self.infer(stmt.target)
             assert isinstance(target_type, SliceType) and isinstance(target_type.elem, ScalarType)
+            target_c = self._snap(
+                stmt.target,
+                self.seq_expr(stmt.target, indent),
+                indent,
+                later_effect=self._has_effect(stmt.index) or self._has_effect(stmt.value),
+            )
+            index_c = self._snap(
+                stmt.index,
+                self.seq_expr(stmt.index, indent),
+                indent,
+                later_effect=self._has_effect(stmt.value),
+            )
+            value_c = self.seq_expr(stmt.value, indent)
             return [
                 f"{pad}kerb_slice_set_{target_type.elem.name}_unchecked("
-                f"{self.gen_expr(stmt.target)}, {self.gen_expr(stmt.index)}, {self.gen_expr(stmt.value)});"
+                f"{target_c}, {index_c}, {value_c});"
             ]
         if isinstance(stmt, ReturnStmt):
             ret_type = self.infer(stmt.expr)
-            ret_c = self._slice_clone_expr(ret_type, stmt.expr, self.gen_expr(stmt.expr))
+            ret_c = self._slice_clone_expr(ret_type, stmt.expr, self.seq_expr(stmt.expr, indent))
             return [f"{pad}return {ret_c};"]
         if isinstance(stmt, ExprStmt):
-            return [f"{pad}{self.gen_expr(stmt.expr)};"]
+            return [f"{pad}(void)({self.seq_expr(stmt.expr, indent)});"]
         if isinstance(stmt, IfStmt):
             return self.gen_if(stmt, indent, "if")
         if isinstance(stmt, WhileStmt):
@@ -647,7 +677,13 @@ class CodeGen:
 
     def gen_if(self, stmt: IfStmt, indent: int, leader: str) -> list[str]:
         pad = "    " * indent
-        lines = [f"{pad}{leader} ({self.gen_expr(stmt.cond)}) {{"]
+        if leader == "if":
+            cond_s = self.seq_expr(stmt.cond, indent)
+            prelude, self.prelude = self.prelude, []
+        else:
+            cond_s = self.gen_expr(stmt.cond)
+            prelude = []
+        lines = prelude + [f"{pad}{leader} ({cond_s}) {{"]
         lines.extend(self.gen_block(stmt.then_body, indent + 1))
         if isinstance(stmt.else_body, IfStmt):
             else_lines = self.gen_if(stmt.else_body, indent, "} else if")
@@ -666,7 +702,9 @@ class CodeGen:
         assert isinstance(scrutinee_type, ToolResultType)
         temp = f"__kerb_match_{self.match_counter}"
         self.match_counter += 1
-        lines = [f"{pad}{self.c_type(scrutinee_type)} {temp} = {self.gen_expr(stmt.expr)};"]
+        scrut_c = self.seq_expr(stmt.expr, indent)
+        prelude, self.prelude = self.prelude, []
+        lines = prelude + [f"{pad}{self.c_type(scrutinee_type)} {temp} = {scrut_c};"]
         lines.append(f"{pad}if ({temp}.is_ok) {{")
         ok_c = self.alloc_cname(stmt.ok_param)
         self.env.append({stmt.ok_param: scrutinee_type.inner})
@@ -722,43 +760,54 @@ class CodeGen:
         if isinstance(expr, BinaryOp):
             return self.gen_binary(expr)
         if isinstance(expr, FieldAccess):
-            obj_type = self.infer(expr.obj)
-            if isinstance(obj_type, TensorType):
-                rank = len(obj_type.dims)
-                dim_index = {
-                    "dim0": 0,
-                    "dim1": 1,
-                    "dim2": 2,
-                    "dim3": 3,
-                    "rows": rank - 2,
-                    "cols": rank - 1,
-                }[expr.field]
-                return f"(({self.gen_expr(expr.obj)}).dims[{dim_index}])"
-            if isinstance(obj_type, (SliceType, WeightsType, ToolResultType)):
-                return f"(({self.gen_expr(expr.obj)}).{expr.field})"
-            return f"(({self.gen_expr(expr.obj)}).{self.field_cname(expr.field)})"
+            return self._field_access_str(expr, self.gen_expr(expr.obj))
         if isinstance(expr, StructLit):
             decl = self.structs[expr.name]
             by_name = dict(expr.fields)
-            if decl.fields:
-                inits = ", ".join(
-                    f".{self.field_cname(f.name)} = {self._slice_clone_expr(f.type, by_name[f.name], self.gen_expr(by_name[f.name]))}"
-                    for f in decl.fields
-                )
-            else:
-                inits = "._empty = 0"
-            return f"(KerbStruct_{expr.name}){{ {inits} }}"
+            vals = {
+                f.name: self._slice_clone_expr(f.type, by_name[f.name], self.gen_expr(by_name[f.name]))
+                for f in decl.fields
+            }
+            return self._struct_lit_str(expr, vals)
         if isinstance(expr, IndexExpr):
-            obj_type = self.infer(expr.obj)
-            assert isinstance(obj_type, SliceType) and isinstance(obj_type.elem, ScalarType)
-            return f"kerb_slice_get_{obj_type.elem.name}_unchecked({self.gen_expr(expr.obj)}, {self.gen_expr(expr.index)})"
+            return self._index_str(expr, self.gen_expr(expr.obj), self.gen_expr(expr.index))
         if isinstance(expr, CallExpr):
             return self.gen_call(expr)
         raise AssertionError(f"unknown expression {expr!r}")
 
-    def gen_binary(self, expr: BinaryOp) -> str:
-        left = self.gen_expr(expr.left)
-        right = self.gen_expr(expr.right)
+    def _field_access_str(self, expr: FieldAccess, obj_s: str) -> str:
+        obj_type = self.infer(expr.obj)
+        if isinstance(obj_type, TensorType):
+            rank = len(obj_type.dims)
+            dim_index = {
+                "dim0": 0,
+                "dim1": 1,
+                "dim2": 2,
+                "dim3": 3,
+                "rows": rank - 2,
+                "cols": rank - 1,
+            }[expr.field]
+            return f"(({obj_s}).dims[{dim_index}])"
+        if isinstance(obj_type, (SliceType, WeightsType, ToolResultType)):
+            return f"(({obj_s}).{expr.field})"
+        return f"(({obj_s}).{self.field_cname(expr.field)})"
+
+    def _struct_lit_str(self, expr: StructLit, vals: dict[str, str]) -> str:
+        decl = self.structs[expr.name]
+        if decl.fields:
+            inits = ", ".join(
+                f".{self.field_cname(f.name)} = {vals[f.name]}" for f in decl.fields
+            )
+        else:
+            inits = "._empty = 0"
+        return f"(KerbStruct_{expr.name}){{ {inits} }}"
+
+    def _index_str(self, expr: IndexExpr, obj_s: str, index_s: str) -> str:
+        obj_type = self.infer(expr.obj)
+        assert isinstance(obj_type, SliceType) and isinstance(obj_type.elem, ScalarType)
+        return f"kerb_slice_get_{obj_type.elem.name}_unchecked({obj_s}, {index_s})"
+
+    def _binary_str(self, expr: BinaryOp, left: str, right: str) -> str:
         if expr.op in ("==", "!="):
             left_type = self.infer(expr.left)
             if isinstance(left_type, ScalarType) and left_type.name == "str":
@@ -787,6 +836,118 @@ class CodeGen:
                         seen_slice_idents.add(arg.name)
             parts.append(arg_c)
         return f"{c_name}({', '.join(parts)})"
+
+    def gen_binary(self, expr: BinaryOp) -> str:
+        return self._binary_str(expr, self.gen_expr(expr.left), self.gen_expr(expr.right))
+
+    # Sequenced evaluation (audit finding 1): in statement contexts, every
+    # call is stored in a fresh temporary in left-to-right source order
+    # before the containing statement, so GCC cannot reorder side effects.
+    # Short-circuit RHS operands and while/else-if conditions stay inline
+    # (C guarantees &&/|| sequencing; while conditions re-evaluate).
+
+    def _emit_temp(self, type_: Type, inline_c: str, indent: int) -> str:
+        tname = self.alloc_cname(f"__t{self.temp_counter}")
+        self.temp_counter += 1
+        pad = "    " * indent
+        self.prelude.append(f"{pad}{self.c_type(type_)} {tname} = {inline_c};")
+        return tname
+
+    def seq_expr(self, expr: Expr, indent: int) -> str:
+        if isinstance(expr, CallExpr):
+            return self.seq_call(expr, indent)
+        if isinstance(expr, BinaryOp):
+            return self.seq_binary(expr, indent)
+        if isinstance(expr, StructLit):
+            decl = self.structs[expr.name]
+            field_types = {f.name: f.type for f in decl.fields}
+            vals: dict[str, str] = {}
+            written = list(expr.fields)
+            for i, (fname, fexpr) in enumerate(written):
+                later = any(self._has_effect(fe) for _, fe in written[i + 1:])
+                fv = self._snap(fexpr, self.seq_expr(fexpr, indent), indent, later_effect=later)
+                vals[fname] = self._slice_clone_expr(field_types[fname], fexpr, fv)
+            return self._struct_lit_str(expr, vals)
+        if isinstance(expr, IndexExpr):
+            obj_s = self._snap(
+                expr.obj,
+                self.seq_expr(expr.obj, indent),
+                indent,
+                later_effect=self._has_effect(expr.index),
+            )
+            return self._index_str(expr, obj_s, self.seq_expr(expr.index, indent))
+        if isinstance(expr, FieldAccess):
+            return self._field_access_str(expr, self.seq_expr(expr.obj, indent))
+        if isinstance(expr, UnaryOp):
+            return f"({expr.op}({self.seq_expr(expr.operand, indent)}))"
+        return self.gen_expr(expr)
+
+    def _is_effectful_call(self, expr: CallExpr) -> bool:
+        return expr.name not in BUILTINS or expr.name in EFFECTFUL_BUILTINS
+
+    def _has_effect(self, expr: Expr) -> bool:
+        if isinstance(expr, CallExpr):
+            if self._is_effectful_call(expr):
+                return True
+            return any(self._has_effect(a) for a in expr.args)
+        if isinstance(expr, BinaryOp):
+            return self._has_effect(expr.left) or self._has_effect(expr.right)
+        if isinstance(expr, UnaryOp):
+            return self._has_effect(expr.operand)
+        if isinstance(expr, IndexExpr):
+            return self._has_effect(expr.obj) or self._has_effect(expr.index)
+        if isinstance(expr, FieldAccess):
+            return self._has_effect(expr.obj)
+        if isinstance(expr, StructLit):
+            return any(self._has_effect(fe) for _, fe in expr.fields)
+        return False
+
+    def seq_binary(self, expr: BinaryOp, indent: int) -> str:
+        left = self._snap(
+            expr.left,
+            self.seq_expr(expr.left, indent),
+            indent,
+            later_effect=self._has_effect(expr.right),
+        )
+        if expr.op in ("&&", "||"):
+            right = self.gen_expr(expr.right)
+        else:
+            right = self.seq_expr(expr.right, indent)
+        return self._binary_str(expr, left, right)
+
+    def _snap(self, expr: Expr, s: str, indent: int, *, later_effect: bool = False) -> str:
+        if not later_effect:
+            return s
+        if isinstance(expr, (Ident, IntLit, FloatLit, BoolLit, StrLit)):
+            return s
+        if isinstance(expr, CallExpr) and self._is_effectful_call(expr):
+            return s
+        return self._emit_temp(self.infer(expr), s, indent)
+
+    def seq_call(self, expr: CallExpr, indent: int) -> str:
+        if expr.name == "str_len":
+            return f"(({self.seq_expr(expr.args[0], indent)}).len)"
+        is_user = expr.name not in BUILTINS
+        c_name = BUILTIN_CALLS.get(expr.name, self.c_function_name(expr.name))
+        parts: list[str] = []
+        seen_slice_idents: set[str] = set()
+        for i, arg in enumerate(expr.args):
+            later = any(self._has_effect(a) for a in expr.args[i + 1:])
+            arg_c = self._snap(arg, self.seq_expr(arg, indent), indent, later_effect=later)
+            if is_user and isinstance(arg, FieldAccess):
+                arg_c = self._slice_clone_expr(self.infer(arg), arg, arg_c)
+            elif is_user and isinstance(arg, Ident):
+                arg_type = self.infer(arg)
+                if self._type_contains_slice(arg_type):
+                    if arg.name in seen_slice_idents:
+                        arg_c = self._clone_call_for_type(arg_type, arg_c)
+                    else:
+                        seen_slice_idents.add(arg.name)
+            parts.append(arg_c)
+        inline = f"{c_name}({', '.join(parts)})"
+        if self._is_effectful_call(expr):
+            return self._emit_temp(self.infer(expr), inline, indent)
+        return inline
 
 
 def generate_c(program: Program, sandbox_policy=None) -> str:

@@ -47,11 +47,13 @@ kerbc cache clear [--json]                       # clear all cached proof receip
 kerbc build --dual-solver <file.krb> -o <out>    # Stages 1-6 (ALWAYS uncached) with dual SMT consensus
 kerbc build --json <file.krb> -o <out>           # Stages 1-6, JSON diagnostics
 kerbc run <file.krb>                             # build (Stages 1-6, ALWAYS uncached) and execute
+kerbc build --fast <file.krb> -o <out>           # UNVERIFIED dev build: skips Stage 6 angr (never for releases)
+kerbc check --timing --jobs 0 <file.krb>        # per-stage + per-function proof timings, peak RSS (stderr); --jobs = parallel proof workers
 kerbc check --freeze-contracts <ref.krb> <file.krb>
 kerbc run --dual-solver --freeze-contracts <ref.krb> <file.krb>
 kerbc check --sandbox --policy <policy.toml> --dual-solver <file.krb>  # host policy + dual SMT
 kerbc build --sandbox --policy <policy.toml> --dual-solver <file.krb> -o <out>
-kerbc --version                                  # kerbc 2.6.3
+kerbc --version                                  # kerbc 3.0.1
 kerbc pkg init <name>                            # scaffold kerb.toml + src/main.krb
 kerbc pkg install --dual-solver                  # verify (Stages 1-3) & lock deps in kerb.lock
 kerbc pkg verify --dual-solver                   # re-hash & re-verify locked deps
@@ -66,11 +68,11 @@ Exit code is `1` on any failure. With `--json` the single stdout object has
 `solvers` (`["z3"]` or `["z3", "cvc5"]`), plus `cached_functions` and
 `checked_functions` integers on `kerbc check --json`. Parse JSON instead of scraping stderr in automation.
 
-## Two-speed pipeline & tamper-resistant proof cache (`v3.0` Phase 1)
+## Two-speed pipeline & proof cache (`v3.0` Phase 1)
 
 - **Fast inner loop (`kerbc check`):** Caches per-function Stage 3 proof receipts out-of-repo (`$XDG_CACHE_HOME/kerb/v1` or `~/.cache/kerb/v1` on Linux/macOS; `%LOCALAPPDATA%\kerb\cache\v1` on Windows) unless `--no-cache` is passed.
 - **Canonical SHA-256 proof key per function:** Covers `kerbc` version, active solvers, `--sandbox` + canonical `--policy` allowlist hash, span-free normalized function AST, and transitive hashes of referenced `struct`s, `spec fn`s, and callee signatures/contracts/`may_mutate` masks/SCC cycle bits (excluding callee bodies). Editing a function body re-verifies only that function; editing a contract, signature, `may_mutate` mask, `struct`, or `spec fn` invalidates dependents.
-- **Security invariants:** Repo-local `.kerb/` directories are **never** read or trusted; cache receipts are plain UTF-8 JSON (`version`, `key`, `function`, `solvers`, `status`) written atomically and validated fail-closed; `KERB_CACHE_DIR` requires `--allow-tool-overrides`.
+- **Security invariants:** Receipts are integrity-checked, **not tamper-proof** — anyone who can write the cache directory can forge a correctly-keyed receipt, so use `kerbc build` or `check --no-cache` in CI/agent workflows. Repo-local `.kerb/` directories are **never** read or trusted; cache receipts are plain UTF-8 JSON (`version`, `key`, `function`, `solvers`, `status`) written atomically and validated fail-closed; `KERB_CACHE_DIR` requires `--allow-tool-overrides`.
 - **Uncached release gate (`kerbc build` / `kerbc run`):** Always passes `use_cache=False` and runs a full Stage 3 + Stage 6 proof so a poisoned or stale cache can never produce a binary.
 
 ## Writing contracts

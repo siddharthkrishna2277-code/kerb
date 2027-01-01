@@ -11,7 +11,7 @@
  * Single-threaded execution model: the runtime arena tables (weights,
  * tensors, slices, and interned strings) use unsynchronized static globals
  * bounded by fixed process-lifetime caps (KERB_MAX_WEIGHTS=256,
- * KERB_MAX_TENSORS=16384, KERB_MAX_SLICES=131072, KERB_MAX_STRINGS=262144);
+ * KERB_MAX_TENSORS=16384, KERB_MAX_SLICES=131072, KERB_MAX_STRINGS=4194304);
  * generated Kerb programs must not spawn threads calling runtime APIs, and
  * arena slots are reclaimed only at process exit. */
 typedef struct {

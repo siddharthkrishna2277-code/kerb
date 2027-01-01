@@ -46,6 +46,10 @@ fi
 "$z3_bin" --version
 cvc5_version="$("$cvc5_bin" --version)"
 printf '%s\n' "${cvc5_version%%$'\n'*}"
+case "$cvc5_version" in
+  *"1.1.2"*) ;;
+  *) fail "cvc5 1.1.2 binary required (found: ${cvc5_version%%$'\n'*}); download https://github.com/cvc5/cvc5/releases/download/cvc5-1.1.2/cvc5-Linux-static.zip, unzip, and put the cvc5 binary on PATH (pip cvc5 may not provide a binary)" ;;
+esac
 "$python" -c "import z3; print('z3-solver ' + z3.get_version_string())" || fail "Python package 'z3-solver' is missing. Run: pip install -r scripts/requirements.lock"
 "$python" -c "import angr; print('angr ' + angr.__version__)" || fail "Python package 'angr' is missing. Run: pip install -r scripts/requirements.lock"
 cc_version="$("$cc" --version)"

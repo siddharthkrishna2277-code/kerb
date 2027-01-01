@@ -1334,7 +1334,7 @@ KerbStr kerb_arg_at(int64_t i) {
     }
     return kerb_str_literal("");
 }
-#define KERB_MAX_STRINGS 1048576
+#define KERB_MAX_STRINGS 4194304
 static char *g_strings[KERB_MAX_STRINGS];
 static int64_t g_string_count = 0;
 static KerbStr kerb_intern_owned(char *buf, int64_t len) {

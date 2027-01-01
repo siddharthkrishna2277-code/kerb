@@ -1,5 +1,6 @@
 import os
 import shutil
+import time
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -240,7 +241,10 @@ class Verifier:
         sandbox_policy: SandboxPolicy | None = None,
         use_cache: bool = False,
         cache_stats: dict[str, int] | None = None,
-        version: str = "2.6.3",
+        version: str = "3.0.1",
+        jobs: int = 1,
+        proof_timings: dict[str, float] | None = None,
+        mem_limit_mb: int = 0,
     ):
         self.program = program
         self.timeout_ms = timeout_ms
@@ -251,6 +255,9 @@ class Verifier:
         self.use_cache = use_cache
         self.cache_stats = cache_stats
         self.version = version
+        self.jobs = jobs
+        self.proof_timings = proof_timings
+        self.mem_limit_mb = mem_limit_mb
         self._may_mutate: dict[str, list[int]] = {}
         self.cvc5_bin: str | None = None
         self.functions: dict[str, FunctionDecl] = dict(BUILTINS)
@@ -299,7 +306,7 @@ class Verifier:
 
     def _get_argc(self) -> z3.ArithRef:
         if self.argc_var is None:
-            self.argc_var = self.fresh_int("__argc")
+            self.argc_var = self.fresh_int("$argc")
             self.add_fact(self.argc_var >= 0)
             self.register_display(self.argc_var, "arg_count()")
         return self.argc_var
@@ -907,12 +914,15 @@ class Verifier:
             self.cvc5_bin = self._resolve_cvc5_bin()
             self._probe_cvc5_sanity(self.cvc5_bin)
         if not self.use_cache:
-            for function in self.program.functions:
-                if function.is_spec:
-                    continue
+            fns = [f for f in self.program.functions if not f.is_spec]
+            workers = self.jobs if self.jobs > 0 else min(4, os.cpu_count() or 1)
+            if self.jobs != 1 and workers > 1 and len(fns) >= 8:
+                self._verify_program_parallel(fns, workers)
+                return
+            for function in fns:
                 if self.cache_stats is not None:
                     self.cache_stats["checked_functions"] += 1
-                self.verify_function(function)
+                self._timed_verify(function)
             return
 
         cache_dir = resolve_cache_dir(self.allow_tool_overrides)
@@ -942,7 +952,7 @@ class Verifier:
                 continue
             if self.cache_stats is not None:
                 self.cache_stats["checked_functions"] += 1
-            self.verify_function(function)
+            self._timed_verify(function)
             write_cache_receipt(
                 cache_dir,
                 key,
@@ -950,6 +960,78 @@ class Verifier:
                 solvers=solvers,
                 function_name=function.name,
             )
+
+    def _timed_verify(self, function: FunctionDecl) -> None:
+        t0 = time.perf_counter()
+        try:
+            self.verify_function(function)
+        finally:
+            if self.proof_timings is not None:
+                self.proof_timings[function.name] = time.perf_counter() - t0
+
+    def _verify_program_parallel(self, fns, workers: int) -> None:
+        import multiprocessing as mp
+
+        workers = max(1, min(workers, len(fns)))
+        kwargs = dict(
+            timeout_ms=self.timeout_ms,
+            dual_solver=self.dual_solver,
+            allow_tool_overrides=self.allow_tool_overrides,
+            sandbox=self.sandbox,
+            sandbox_policy=self.sandbox_policy,
+            use_cache=False,
+            cache_stats=None,
+            version=self.version,
+        )
+        ctx = mp.get_context("fork")
+        errors: dict[str, tuple] = {}
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        executor = ProcessPoolExecutor(
+            workers,
+            mp_context=ctx,
+            initializer=_proof_worker_init,
+            initargs=(self.program, kwargs, self.mem_limit_mb),
+        )
+        try:
+            futs = {executor.submit(_proof_worker, f.name): f.name for f in fns}
+            for fut in as_completed(futs):
+                name, dur, err = fut.result()
+                if self.proof_timings is not None:
+                    self.proof_timings[name] = dur
+                if self.cache_stats is not None:
+                    self.cache_stats["checked_functions"] += 1
+                if err is not None:
+                    errors[name] = err
+        except VerificationError:
+            raise
+        except Exception as exc:
+            # Worker OOM/crash/broken pool must fail closed as a Stage 3
+            # verification failure, never fall through to success.
+            span = fns[0].span if fns else Span("<program>", 1, 1)
+            raise VerificationError(
+                span,
+                "<parallel-proof>",
+                f"parallel proof worker failed (OOM/crash): {type(exc).__name__}: {exc}",
+                timed_out=True,
+            ) from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        if errors:
+            for function in fns:
+                if function.name in errors:
+                    file, line, col, fn_name, desc, cex, timed_out, label, note = errors[
+                        function.name
+                    ]
+                    raise VerificationError(
+                        Span(file, line, col),
+                        fn_name,
+                        desc,
+                        counterexample=cex,
+                        timed_out=timed_out,
+                        solver_label=label,
+                        extra_note=note,
+                    )
 
     def verify_function(self, function: FunctionDecl):
         self.current_function = function.name
@@ -1597,6 +1679,12 @@ class Verifier:
                     expr_to_string(expr),
                     "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)",
                 )
+            if isinstance(left, SymFloat) or isinstance(right, SymFloat):
+                # f32 is modelled as exact reals; in code (not contracts) a
+                # float comparison must be treated as unknown (audit finding
+                # 4) so neither branch is provable from the real model.
+                self.fresh_counter += 1
+                return SymBool(z3.Bool(f"f32cmp#{self.fresh_counter}"))
             return SymBool(self.eval_equality(left, right, op))
 
         if op in ("<", "<=", ">", ">="):
@@ -1606,6 +1694,9 @@ class Verifier:
                     expr_to_string(expr),
                     "f32 comparisons are forbidden inside contracts (Kerb contracts prove exact integer/bool/shape/bounds/sandbox properties, not IEEE-754 floating-point equalities)",
                 )
+            if isinstance(left, SymFloat) or isinstance(right, SymFloat):
+                self.fresh_counter += 1
+                return SymBool(z3.Bool(f"f32cmp#{self.fresh_counter}"))
             lv, rv = self.scalar_value(left), self.scalar_value(right)
             if op == "<":
                 return SymBool(lv < rv)
@@ -1971,6 +2062,66 @@ class Verifier:
             self.result_sym = outer_result
 
 
+_proof_worker_state: dict = {}
+
+
+def _proof_worker_init(program, kwargs, mem_limit_mb: int) -> None:
+    v = Verifier(program, **kwargs)
+    v._compute_sccs()
+    v._compute_may_mutate()
+    if v.dual_solver:
+        v.cvc5_bin = v._resolve_cvc5_bin()
+        v._probe_cvc5_sanity(v.cvc5_bin)
+    _proof_worker_state["v"] = v
+    _proof_worker_state["fns"] = {f.name: f for f in program.functions}
+    # Apply the address-space cap only after the worker is fully built, so
+    # an OOM surfaces inside a proof task (converted to a Stage 3 failure)
+    # instead of killing the pool initializer and hanging the parent.
+    if mem_limit_mb and mem_limit_mb > 0:
+        try:
+            import resource
+
+            limit = int(mem_limit_mb) << 20
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        except (ImportError, OSError, ValueError):
+            pass
+
+
+def _proof_worker(name: str):
+    v = _proof_worker_state["v"]
+    fn = _proof_worker_state["fns"][name]
+    t0 = time.perf_counter()
+    try:
+        v.verify_function(fn)
+        return (name, time.perf_counter() - t0, None)
+    except MemoryError:
+        err = (
+            fn.span.file,
+            fn.span.line,
+            fn.span.col,
+            "<parallel-proof>",
+            "parallel proof worker out of memory",
+            {},
+            True,
+            "Z3",
+            None,
+        )
+        return (name, time.perf_counter() - t0, err)
+    except VerificationError as e:
+        err = (
+            e.span.file,
+            e.span.line,
+            e.span.col,
+            fn.name,
+            e.description,
+            dict(e.counterexample),
+            e.timed_out,
+            getattr(e, "solver_label", "Z3"),
+            getattr(e, "extra_note", None),
+        )
+        return (name, time.perf_counter() - t0, err)
+
+
 def verify(
     program: Program,
     timeout_ms: int = 5000,
@@ -1980,7 +2131,10 @@ def verify(
     sandbox_policy: SandboxPolicy | None = None,
     use_cache: bool = False,
     cache_stats: dict[str, int] | None = None,
-    version: str = "2.6.3",
+    version: str = "3.0.1",
+    jobs: int = 1,
+    proof_timings: dict[str, float] | None = None,
+    mem_limit_mb: int = 0,
 ) -> None:
     Verifier(
         program,
@@ -1992,6 +2146,9 @@ def verify(
         use_cache=use_cache,
         cache_stats=cache_stats,
         version=version,
+        jobs=jobs,
+        proof_timings=proof_timings,
+        mem_limit_mb=mem_limit_mb,
     ).verify_program()
 
 

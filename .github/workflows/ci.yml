@@ -17,7 +17,16 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install z3-solver cvc5 angr pytest
+          pip install z3-solver angr pytest
+      - name: Install pinned cvc5 1.1.2 binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/cvc5dl"
+          curl -fsSL -o "$RUNNER_TEMP/cvc5.zip" https://github.com/cvc5/cvc5/releases/download/cvc5-1.1.2/cvc5-Linux-static.zip
+          unzip -q "$RUNNER_TEMP/cvc5.zip" -d "$RUNNER_TEMP/cvc5dl"
+          find "$RUNNER_TEMP/cvc5dl" -name cvc5 -type f -exec cp {} "$RUNNER_TEMP/bin/cvc5" \;
+          chmod +x "$RUNNER_TEMP/bin/cvc5"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/cvc5" --version
       - name: Compile and run Plane B kernel tests (AVX2+FMA+OpenMP)
         run: |
           gcc -std=c99 -O3 -mavx2 -mfma -fopenmp -Wall -Werror -Iruntime runtime/kerb_kernels.c tests/test_kernels.c -lm -o /tmp/test_kernels_avx2

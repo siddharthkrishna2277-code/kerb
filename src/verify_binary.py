@@ -1,4 +1,5 @@
 import struct
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -314,7 +315,9 @@ def _c_name(name: str) -> str:
 
 
 class BinaryVerifier:
-    def __init__(self, binary_path: Path, program: Program):
+    def __init__(self, binary_path: Path, program: Program, timings: dict[str, float] | None = None):
+        self.timings = timings
+        self.timing_current = ""
         self.binary_path = binary_path
         self.program = program
         self.project = None
@@ -2089,7 +2092,14 @@ class BinaryVerifier:
         for function in self.program.functions:
             if function.is_spec:
                 continue
-            self.verify_function(function)
+            self.timing_current = function.name
+            _t0 = time.perf_counter()
+            try:
+                self.verify_function(function)
+            finally:
+                if self.timings is not None:
+                    self.timings[function.name] = time.perf_counter() - _t0
+            self.timing_current = ""
 
 
 _SPAN = Span("<verify_binary>", 1, 1)
@@ -2100,9 +2110,11 @@ TOOL_STR = ToolResultType(STR_TYPE, _SPAN)
 TOOL_BOOL = ToolResultType(ScalarType("bool", _SPAN), _SPAN)
 
 
-def confirm_binary(binary_path: str | Path, program: Program) -> None:
+def confirm_binary(
+    binary_path: str | Path, program: Program, timings: dict[str, float] | None = None
+) -> None:
     binary_path = Path(binary_path)
-    verifier = BinaryVerifier(binary_path, program)
+    verifier = BinaryVerifier(binary_path, program, timings=timings)
     try:
         verifier.confirm()
     except BinaryVerificationError:

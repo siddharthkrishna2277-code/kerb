@@ -193,13 +193,13 @@ To achieve both **source-level proof** and **machine-code confirmation** plus **
 ```text
 kerb/
 ├── ARCHITECTURE.md           # System architecture (this file)
-├── SPEC.md                   # Formal v2.6.3 language specification
-├── ROADMAP.md                # Implementation roadmap (v1.0.0–v2.6.3 & hardware-gated GPU future work)
+├── SPEC.md                   # Formal v3.0.1 language specification
+├── ROADMAP.md                # Implementation roadmap (v1.0.0–v3.0.1 & hardware-gated GPU future work)
 ├── README.md                 # Project overview, quickstart, verified metrics, TCB boundary
 ├── SKILL.md                  # Coding-agent guide (contracts, --sandbox --policy, exec_argv, spec fn, kerbc pkg, --freeze-contracts)
-├── kerbc.py                  # Python bootstrap CLI driver (v2.6.3)
+├── kerbc.py                  # Python bootstrap CLI driver (v3.0.1)
 ├── .github/workflows/ci.yml  # Cross-platform CI matrix (ubuntu-latest full pytest, macos-latest, windows-latest)
-├── compiler/                 # Self-hosted Kerb v2.6.3 compiler written in Kerb
+├── compiler/                 # Self-hosted Kerb v3.0.1 compiler written in Kerb
 │   ├── lexer.krb             # Verified tokenizer & 4-slice Compiler arena state (131,072 tokens)
 │   ├── parser.krb            # Recursive-descent parser, module loader & lockfile-verified pkg imports
 │   ├── typecheck.krb         # Static type, mutability, struct/slice/tensor, & purity checker (1,024 fns)
@@ -257,6 +257,7 @@ kerb/
     ├── test_hardening_v262.py # v2.6.2 duplicate-arg clone, weights_open/env_get policy, ASan leaks & subcmd (4 tests)
     ├── test_hardening_v263.py # v2.6.3 loop callee-mutation, ToolResult Err-clone/match isolation & LSan I/O (3 tests)
     ├── test_incremental_cache.py # v3.0 Phase 1 incremental kerbc check, tamper resistance & latency (4 tests)
+    ├── test_audit_v300.py        # v3.0.0 audit regressions: eval order, >16-param cache masks, f32 branches, __argc collision (9 tests)
     └── test_soundness_fuzz.py # Adversarial soundness fuzzing suite across Stages 1/3/6, pkg, policy & cache
 ```
 
@@ -264,17 +265,17 @@ kerb/
 
 ## 6. Trusted Computing Base (TCB) & Self-Hosting Architecture
 
-Kerb is transparent about what is machine-checked versus what is trusted in v2.6.3:
+Kerb is transparent about what is machine-checked versus what is trusted in v3.0.1:
 
 * **Machine-Checked:**
   * All function contracts, loop invariants/termination (`decreases`), slice bounds (`0 <= idx < s.len`), string byte/slice bounds (`0 <= i < str_len(s)` and `0 <= start <= end <= str_len(s)`), CLI argument bounds (`0 <= i < arg_count()`), struct field invariants, 2D/3D/4D tensor shape invariants, weight byte-bounds, and `int64_t` overflow safety at source level (Z3, or dual-solver `z3` + `cvc5` consensus under `--dual-solver` in Stage 3) — including the self-hosted `compiler/*.krb` compiler itself.
   * All compiled Kerb functions' real x86-64 machine code against the same contracts, loop cut-points, and proven-unchecked slice backing-buffer bounds, with no reachable crash/invalid path (`angr`, Stage 6) — including `build/kerbc-stage1` and `build/kerbc-stage2`.
-* **Trusted / Manually Audited in v2.6.3:**
+* **Trusted / Manually Audited in v3.0.1:**
   1. `compiler/*.krb` (verified through Stages 1–6 via fixed-point bootstrap) and the thin Python bootstrap/Stage 6 driver (`src/verify_binary.py`, `kerbc.py`).
   2. `kerb_kernels.{h,c}` (compact C99/AVX2/OpenMP math, unchecked inline slice accessors + slice arena, CLI/env/string stdlib & scanning, POSIX/`_WIN32` syscalls with `GetFinalPathNameByHandleA` + `FILE_ATTRIBUTE_REPARSE_POINT` symlink protection and `CreatePipe`/`CreateProcessA` stdout capture on `_WIN32`, `kerb_intern_owned` arena-tracked I/O results, and baked read-only `KerbPolicyCmd` / `kerb_policy_roots[]` sandbox enforcement with zero-leak pre-alloc policy checks, `weights_open` root checks, forbidden `env_get`, required subcommands, and `EINTR`-safe `waitpid`) — trusted in Stage 6 by hooking kernel calls as contracts and verifying slice memory bounds on inlined `g_kerb_slice_ptrs` loads/stores. Its fixed-capacity arenas (`64` weights / `1024` tensors / `65536` slices / `1048576` allocated strings, never freed during a process) are part of this trusted assumption; slice and string OOM or arena exhaustion fails closed via immediate `abort()`.
   3. Native `z3` solver (and optional `cvc5` solver under `--dual-solver`), the system C compiler/linker (`gcc`/`clang` + OpenMP `libgomp`), and `angr`'s symbolic execution engine.
 * **Fixed-Point Self-Hosting Bootstrap, Dual-Solver & Proven-Unchecked Lowering (`v2.0`–`v2.6.3`):** `compiler/*.krb` implements Stages 1–5 natively in verified Kerb (emitting portable `(set-logic ALL)` SMT-LIB2 to the native `z3` CLI — and independently to `cvc5` under `--dual-solver` — for Stage 3, streaming deterministic C99 with zero-cost `kerb_slice_{get,set}_*_unchecked` accessors for Stage 4, and invoking `cc` for Stage 5) and calls external `python -m src.verify_binary` (`angr`) for Stage 6, eliminating Python from compiled `kerbc` runtime Stages 1–5 while verifying byte-for-byte identical Stage 4 C99 (`sha256sum`) across bootstrap stages.
-* **Two-Speed Verification & Out-of-Repo Proof Cache (`v3.0` Phase 1):** `kerbc check` caches per-function Stage 3 verification receipts in `$XDG_CACHE_HOME/kerb/v1` (default `$HOME/.cache/kerb/v1`) on Linux/macOS or `%LOCALAPPDATA%\kerb\cache\v1` on Windows (`KERB_CACHE_DIR` honored only with `--allow-tool-overrides`; repo-local `.kerb/` directories are never read). Each entry is a plain UTF-8 JSON receipt keyed by a canonical SHA-256 over version, active solvers, sandbox/policy hash, span-free normalized function AST, and transitive `struct`/`spec fn`/callee-interface/`may_mutate`/SCC hashes (excluding callee bodies). `kerbc build` and `kerbc run` always pass `use_cache=False`, guaranteeing full uncached Stage 3 + Stage 6 verification before any binary is emitted or executed.
+* **Two-Speed Verification & Out-of-Repo Proof Cache (`v3.0` Phase 1):** `kerbc check` caches per-function Stage 3 verification receipts in `$XDG_CACHE_HOME/kerb/v1` (default `$HOME/.cache/kerb/v1`) on Linux/macOS or `%LOCALAPPDATA%\kerb\cache\v1` on Windows (`KERB_CACHE_DIR` honored only with `--allow-tool-overrides`; repo-local `.kerb/` directories are never read). Each entry is a plain UTF-8 JSON receipt keyed by a canonical SHA-256 over version, verifier-source fingerprint, active solvers, sandbox/policy hash, span-free normalized function AST, and transitive `struct`/`spec fn`/callee-interface/`may_mutate`/SCC hashes (excluding callee bodies). Receipts are integrity-checked against corruption/mismatch but are **not tamper-proof** against writers of the cache directory (the key is public); `kerbc build` bypasses the cache entirely. `kerbc build` and `kerbc run` always pass `use_cache=False`, guaranteeing full uncached Stage 3 + Stage 6 verification before any binary is emitted or executed.
 
 ---
 
